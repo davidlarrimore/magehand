@@ -1302,10 +1302,15 @@ STOP_WORDS = {'the', 'and', 'for', 'how', 'can', 'what', 'with', 'app', 'apps', 
 
 
 def sections(text):
-    """[(heading, body)] of a Markdown page, split at its ## and ### headings (the intro is "")."""
-    out, heading, lines = [], '', []
+    """[(heading, body)] of a Markdown page, split at its ## and ### headings (the intro is ""). A heading inside
+    a fenced code block is an example's text, not the page's: the development model's Spec section shows a spec's
+    own "## Spec", which used to cut that section off before its sizing rule (homelab#754)."""
+    out, heading, lines, fence = [], '', [], None
     for line in text.splitlines():
-        if re.match(r'#{2,3} ', line):
+        marker = re.match(r'\s*(`{3,}|~{3,})', line)
+        if marker and (fence is None or marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence)):
+            fence = marker.group(1) if fence is None else None
+        if fence is None and not marker and re.match(r'#{2,3} ', line):
             out.append((heading, '\n'.join(lines).strip()))
             heading, lines = line.lstrip('#').strip(), []
         else:
@@ -5776,6 +5781,42 @@ def stale_agents(max_pages=10):
     return stale, None
 
 
+# A PR line cap written in an app's own files (homelab#754: the platform sizes a PR by what it delivers, never by a
+# line count). Agents follow what the repo says, so a stale copy brings the cap back (elvis#40, 2026-11-29). A cap
+# word and a line count, with "PR" on that line or the one before: a file's own length ("SKILL.md under 500
+# lines") is not a PR's.
+PR_LINE_CAP = re.compile(r'\b(?:under|below|less than|at most|no more than|max(?:imum)?|limit(?:ed)? to|cap(?:ped)? at)'
+                         r'\s+(?:about\s+|roughly\s+|around\s+)?~?\s*\d{3,4}\s*(?:changed\s+|added\s+|new\s+)?lines\b'
+                         r'|~\s*\d{3,4}[- ](?:changed[- ])?lines?\b', re.IGNORECASE)
+PR_WORD = re.compile(r'\bPRs?\b|pull requests?', re.IGNORECASE)
+
+
+def check_pr_line_caps(root):
+    """Warnings for the app's own Markdown (git-tracked, .claude/ skills and agents included) that caps a PR's
+    changed lines. Outside an app's own checkout, or without git, nothing."""
+    if not is_app_checkout(root):
+        return []
+    try:
+        out = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--', '*.md'], capture_output=True,
+                             text=True, timeout=10, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for rel in sorted(n for n in out.split('\0') if n and not n.startswith(('.magehand/', 'node_modules/'))):
+        try:
+            lines = (pathlib.Path(root) / rel).read_text(errors='replace').splitlines()
+        except OSError:
+            continue
+        for n, line in enumerate(lines):
+            cap = PR_LINE_CAP.search(line)
+            if cap and (PR_WORD.search(line) or (n and PR_WORD.search(lines[n - 1]))):
+                found.append(finding('warning', f'{rel}:{n + 1}', f'sets a PR line cap ("{cap.group(0).strip()}"): the '
+                                     'platform sizes a PR by what it delivers, never by a line count, and agents '
+                                     'follow what this file says; point it at the platform\'s rule instead',
+                                     'development-model "Spec"'))
+    return found
+
+
 def check_merged_branch(root):
     """A warning when the checked-out branch already had a pull request merged (squash merges keep other
     hashes, so `git log main..` still lists its commits) and has gone on since: new work on a merged branch
@@ -6079,7 +6120,8 @@ def cmd_check(a):
                              'README "How an app is put together"'))
     skipped = [s for s in skipped if s not in hard]
     if not manifests_only:
-        found += check_code(root, app, catalog) + check_agents_drift(root) + check_merged_branch(root)
+        found += (check_code(root, app, catalog) + check_agents_drift(root) + check_merged_branch(root)
+                  + check_pr_line_caps(root))
     errors = sum(f['level'] == 'error' for f in found)
     step = ('fix the errors, then `magehand check` again' if errors else
             'fix each warning or say in the PR why it is fine, then push' if found else
