@@ -8008,7 +8008,6 @@ LLM_USAGE_ENVS = ('dev', 'prod')
 LLM_USAGE_BY = ('kind', 'model', 'stage', 'prompt')
 LLM_USAGE_FIELDS = ('requests', 'failed_requests', 'input_tokens', 'cached_tokens', 'output_tokens',
                     'reasoning_tokens', 'search_queries', 'images', 'cost_usd')
-LLM_USAGE_SEE = 'blocks "LLM usage"'
 
 
 def llm_blocks(app):
@@ -8061,7 +8060,8 @@ def llm_usage_connection(app, block, env, token):
     if status == 404:
         if env == 'prod':
             return None, f'not in production (no release of {app["name"]} with this block yet)'
-        return None, no_llm_key(app['name'], block, path, status)
+        return None, (f'no dev key yet, so no usage to read: block {block} gets its key once it is deployed to '
+                      'dev (`magehand app` shows the state)')
     if status != 200:
         return None, f'cannot read its {env} key (HTTP {status}); `magehand login` and try again'
     conn = (body.get('data') or {}).get('data') or {}
@@ -8078,9 +8078,13 @@ def llm_combined(entries):
     read = [e for e in entries if 'usage' in e]
     if any('error' in e and not e.get('absent') for e in entries) or not read:
         return None
-    total = {'llm_cost_usd': round(sum(e['usage'].get('llm_cost_usd') or 0 for e in read), 6)}
+    figures = [e['usage'].get('llm_cost_usd') for e in read]
+    figures += [e['usage']['total'].get(field) for e in read for field in LLM_USAGE_FIELDS]
+    if any(not isinstance(v, (int, float)) or isinstance(v, bool) for v in figures):
+        return None  # a figure the platform didn't give is unknown, not 0
+    total = {'llm_cost_usd': round(sum(e['usage']['llm_cost_usd'] for e in read), 6)}
     for field in LLM_USAGE_FIELDS:
-        total[field] = sum(e['usage']['total'].get(field) or 0 for e in read)
+        total[field] = sum(e['usage']['total'][field] for e in read)
     total['cost_usd'] = round(total['cost_usd'], 6)
     return total
 
@@ -8155,8 +8159,8 @@ def print_llm_usage(name, rows, by):
         if row['combined']:
             print(f"  both: {money(row['combined']['llm_cost_usd'])} this budget period; "
                   f"{usage_figures(row['combined'])}")
-        elif len(row['envs']) > 1 and any('error' in e and not e.get('absent') for e in row['envs']):
-            print('  both: unknown (one environment could not be read)')
+        elif len(row['envs']) > 1 and any('usage' in e for e in row['envs']):
+            print('  both: unknown (an environment or a figure could not be read)')
 
 
 def cmd_llm(a):
@@ -8173,7 +8177,6 @@ def cmd_llm(a):
             die(f'{name} has no llm block: request one with `type: llm` in deploy/app.yaml '
                 f'(`magehand guide blocks`)')
         rows = llm_usage_rows(app, (a.env,) if a.env else LLM_USAGE_ENVS, params)
-    read = any('usage' in e for row in rows for e in row['envs'])
     failed = [e for row in rows for e in row['envs'] if 'error' in e and not e.get('absent')]
     signin = any('magehand login' in e['error'] for e in failed)
     step = (None if not failed else '`magehand login`, then run it again' if signin

@@ -9677,8 +9677,7 @@ class LlmUsage(unittest.TestCase):
                 ('scoped_app', lambda command, asked=None, **k: asked or 'demo'),
                 ('valid_token', lambda: 'bao-tok'),
                 ('AGENT_TOKEN', None), ('install_method', lambda *a: 'uv'),
-                ('bao', self.fake_bao), ('no_redirect_open', self.fake_open),
-                ('no_llm_key', lambda name, block, path, status: f'no dev key for {block} yet')):
+                ('bao', self.fake_bao), ('no_redirect_open', self.fake_open)):
             patch = mock.patch.object(magehand, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -9755,7 +9754,7 @@ class LlmUsage(unittest.TestCase):
         self.answers['sk-test-prod'] = (503, {'error': "usage is unavailable: LiteLLM's database could not be read"})
         out, _ = self.run_cmd(code=1)  # a partial answer is not a success (code review)
         self.assertIn('prod: the platform answered HTTP 503', out)
-        self.assertIn('both: unknown (one environment could not be read)', out)
+        self.assertIn('both: unknown (an environment or a figure could not be read)', out)
         self.assertNotIn('$0.00', out, 'never $0 for unknown')
         data = json.loads(self.run_cmd('--json', code=1)[0])
         self.assertIsNone(data['blocks'][0]['combined'])
@@ -9770,6 +9769,20 @@ class LlmUsage(unittest.TestCase):
         out, _ = self.run_cmd()
         self.assertIn('prod: not in production', out)
         self.assertIn('both: $1.50', out, 'absent from production is nothing there, not unknown')
+
+    def test_a_missing_figure_makes_the_total_unknown(self):
+        """A null the platform gives is unknown: no 'both' figure that counts it as 0 (code review)."""
+        self.both()
+        self.answers['sk-test-prod'][1]['llm_cost_usd'] = None
+        out, _ = self.run_cmd()
+        self.assertIn('both: unknown', out)
+        self.assertIsNone(json.loads(self.run_cmd('--json')[0])['blocks'][0]['combined'])
+
+    def test_no_dev_key_yet(self):
+        """A read-only query says why there is no usage, not `run`'s advice to mock the LLM (code review)."""
+        with mock.patch.object(magehand, 'no_llm_key', mock.Mock(side_effect=AssertionError('run advice'))):
+            out, _ = self.run_cmd('--env', 'dev', code=1)
+        self.assertIn('no dev key yet, so no usage to read', out)
 
     def test_several_blocks_separately(self):
         self.services['search'] = {'type': 'llm'}
