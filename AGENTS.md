@@ -13,6 +13,12 @@
   external`. And one more: `magehand bucket` talks to the S3 endpoint the platform
   hands the app for *its own* bucket (R2 for dev and prod, the local
   Garage for `--env local`), because that is where the app's data is.
+  `setup`, `upgrade` and `skill --install` download the pinned design skills
+  (homelab#832) from GitHub: Impeccable's release zip
+  (`github.com/pbakaus/impeccable/releases`, served from GitHub's release
+  storage) and frontend-design's files at a pinned commit of
+  `anthropics/claude-plugins-official`, each checked against its sha256 before
+  anything is written; a pin change is a reviewed PR here.
   `verify` (and the pre-push hook) runs the platform's checks as CI does:
   pre-commit installs each pinned hook's tool from GitHub and PyPI into its
   own cache (`~/.cache/pre-commit`), pre-commit itself comes from PyPI by

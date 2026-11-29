@@ -28,6 +28,7 @@ import mimetypes
 import hmac
 import http.client
 import http.server
+import io
 import json
 import os
 import pathlib
@@ -41,6 +42,7 @@ import struct
 import subprocess  # nosec B404  # runs docker, git, gh and the user's own command
 import sys
 import tempfile
+import zipfile
 import threading
 import time
 import urllib.error
@@ -6938,10 +6940,149 @@ def install_skill():
     return paths
 
 
+# --- design skills: Impeccable and frontend-design for UI work (homelab#832) -------------------------------------
+# Installed beside the homelab-app skill, machine-wide (the owner, 2026-11-29: one place to update, never a copy in
+# each app repo), pinned by sha256: a release we didn't pin is never written. Impeccable's launcher downloads its
+# engine on first use and checks it against engine-checksums.txt inside the pinned skill, so this pin pins the
+# engine too. Its project hooks (auto-running the detector after every edit) are not installed.
+IMPECCABLE_VERSION = '4.12.0'
+IMPECCABLE_ZIP = (f'https://github.com/pbakaus/impeccable/releases/download/skill-v{IMPECCABLE_VERSION}/universal.zip',
+                  'b8bc3b6056ad6ebeebbb35cd7790a2328d5ad04bbcf7e45d1f45b593cb3a3b33')
+FRONTEND_DESIGN = ('anthropics/claude-plugins-official', '30202c767cfaf325212b3921ab484f83adaec850',
+                   'plugins/frontend-design/skills/frontend-design',
+                   {'SKILL.md': 'd91970639e9f5c37682ac7ab60094d35f1c7c1f38d731bd56396563aee10c1d3',
+                    'LICENSE.txt': '0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594'})
+DESIGN_MARKER = '.magehand-pin'   # in each folder magehand wrote: what it pinned, and that it may replace it
+DESIGN_ZIP_MAX = 64 * 1024 * 1024
+
+
+def design_pins():
+    return {'impeccable': f'impeccable {IMPECCABLE_VERSION} {IMPECCABLE_ZIP[1]}',
+            'frontend-design': f'frontend-design {FRONTEND_DESIGN[1]}'}
+
+
+def fetch_pinned(url, sha256):
+    """The bytes at `url` if their sha256 is `sha256`; anything else is an error, never written."""
+    req = urllib.request.Request(url, headers={'User-Agent': 'magehand'})
+    with urllib.request.urlopen(req, timeout=60) as resp:  # nosec B310  # a fixed https GitHub release URL
+        data = resp.read(DESIGN_ZIP_MAX + 1)
+    if len(data) > DESIGN_ZIP_MAX:
+        raise ValueError(f'{url}: larger than {DESIGN_ZIP_MAX // 2**20} MiB')
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError(f'{url}: checksum mismatch (pinned {sha256[:12]}…); nothing written')
+    return data
+
+
+def zip_members(archive, prefix):
+    """[(relative path, info)] of the files under `prefix` in the zip; a path that could leave it is an error."""
+    found = []
+    for info in archive.infolist():
+        if not info.filename.startswith(prefix) or info.is_dir():
+            continue
+        rel = pathlib.PurePosixPath(info.filename[len(prefix):])
+        if rel.is_absolute() or '..' in rel.parts or not rel.parts:
+            raise ValueError(f'unsafe path in the archive: {info.filename!r}')
+        found.append((rel, info))
+    return found
+
+
+def replace_dir(target, files, pin):
+    """Write `files` ({relative path: (bytes, mode)}) as the folder `target`, via a sibling temp folder renamed into
+    place, so a failure leaves the old one. A folder magehand didn't write (no marker) is left alone: False."""
+    if target.exists() and not (target / DESIGN_MARKER).is_file():
+        return False
+    if (target / DESIGN_MARKER).is_file() and (target / DESIGN_MARKER).read_text().strip() == pin:
+        return True   # already this pin
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix=f'.{target.name}.', dir=target.parent))
+    try:
+        for rel, (data, mode) in files.items():
+            path = tmp / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            path.chmod(0o755 if mode & 0o111 else 0o644)
+        (tmp / DESIGN_MARKER).write_text(pin + '\n')
+        old = target.with_name(f'.{target.name}.old')
+        if target.exists():
+            shutil.rmtree(old, ignore_errors=True)
+            target.rename(old)
+        tmp.rename(target)
+        shutil.rmtree(old, ignore_errors=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return True
+
+
+def impeccable_files(data, prefix):
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return {rel: (archive.read(info), info.external_attr >> 16) for rel, info in zip_members(archive, prefix)}
+
+
+def install_design_skills():
+    """Install or refresh the pinned design skills in every skills folder (Claude Code, Codex when installed) and
+    Impeccable's sub-agents for Claude Code. Returns (written paths, problems); a problem never stops setup."""
+    written, problems = [], []
+    pins = design_pins()
+    zip_data = None
+    for base in skill_dirs():
+        codex = base.parent == codex_dir()
+        target = base / 'impeccable'
+        if not ((target / DESIGN_MARKER).is_file() and (target / DESIGN_MARKER).read_text().strip() == pins['impeccable']):
+            try:
+                zip_data = zip_data or fetch_pinned(*IMPECCABLE_ZIP)
+                files = impeccable_files(zip_data, '.codex/skills/impeccable/' if codex else '.claude/skills/impeccable/')
+                if not replace_dir(target, files, pins['impeccable']):
+                    problems.append(f'{target}: not written by magehand; left as it is')
+                else:
+                    written.append(target)
+            except (OSError, ValueError, zipfile.BadZipFile, urllib.error.URLError) as error:
+                problems.append(f'impeccable {IMPECCABLE_VERSION}: {error}')
+        repo, ref, folder, hashes = FRONTEND_DESIGN
+        target = base / 'frontend-design'
+        if not ((target / DESIGN_MARKER).is_file() and (target / DESIGN_MARKER).read_text().strip() == pins['frontend-design']):
+            try:
+                files = {}
+                for name, sha in hashes.items():
+                    text = github_file(repo, f'{folder}/{name}', ref=ref)
+                    if hashlib.sha256(text.encode()).hexdigest() != sha:
+                        raise ValueError(f'{name}: checksum mismatch (pinned {sha[:12]}…); nothing written')
+                    files[pathlib.PurePosixPath(name)] = (text.encode(), 0o644)
+                if not replace_dir(target, files, pins['frontend-design']):
+                    problems.append(f'{target}: not written by magehand; left as it is')
+                else:
+                    written.append(target)
+            except (OSError, ValueError, urllib.error.URLError, SystemExit) as error:
+                problems.append(f'frontend-design: {error}')
+    # Impeccable's sub-agents (critique, documenter, ...): Claude Code reads them from ~/.claude/agents/.
+    agents = claude_dir() / 'agents' / 'impeccable'
+    if not ((agents / DESIGN_MARKER).is_file() and (agents / DESIGN_MARKER).read_text().strip() == pins['impeccable']):
+        try:
+            zip_data = zip_data or fetch_pinned(*IMPECCABLE_ZIP)
+            files = impeccable_files(zip_data, '.claude/agents/')
+            if files and replace_dir(agents, files, pins['impeccable']):
+                written.append(agents)
+            elif files:
+                problems.append(f'{agents}: not written by magehand; left as it is')
+        except (OSError, ValueError, zipfile.BadZipFile, urllib.error.URLError) as error:
+            problems.append(f'impeccable agents: {error}')
+    return written, problems
+
+
+def report_design_skills():
+    """Install the design skills and say what happened; a problem is a warning (stderr), never a failure."""
+    written, problems = install_design_skills()
+    for path in written:
+        print(f'    ok: {path}')
+    for problem in problems:
+        print(f'magehand: warning: design skills: {problem}', file=sys.stderr)
+    return not problems
+
+
 def cmd_skill(a):
     if a.install:
         for path in install_skill():
             print(f'installed {path}')
+        report_design_skills()
         return
     print(SKILL)
 
@@ -7369,9 +7510,11 @@ def cmd_setup(a):
         print('    ok (already signed in)')
     else:
         cmd_login(None)
-    print('5/6 the homelab-app skill for coding agents (Claude Code, Codex)')
+    print('5/6 the homelab-app skill and the design skills (Impeccable, frontend-design) for coding agents '
+          '(Claude Code, Codex)')
     for path in install_skill():
         print(f'    ok: {path}')
+    report_design_skills()
     print('6/6 pre-approved commands for Claude Code and Codex (read-only magehand and gh; merges, releases '
           'and tag pushes refused)')
     rejected = None
@@ -7392,6 +7535,7 @@ def setup_refresh(host):
     if skill_installed():
         install_skill()
         print('refreshed the homelab-app skill')
+        report_design_skills()
     rejected = None
     if approvals_installed():
         rejected = next((problem for _, problem in install_approvals() if problem), None)

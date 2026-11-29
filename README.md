@@ -47,7 +47,7 @@ runtime this machine has (only needed for database blocks; see `magehand
 runtime` below), makes sure the homelab's `*.lab`
 names resolve (if they don't, it asks for the homelab's DNS address, your home
 gateway, and points only `*.lab` lookups at it; `magehand setup --undo`
-reverses that; when the names resolve but macOS's Local Network privacy blocks magehand's Python (Homebrew's or uv's: Apple's own is exempt), it reinstalls magehand on Apple's `/usr/bin/python3` with uv and carries on, or, without the Xcode Command Line Tools, names the setting to change), then signs you in and installs the `homelab-app` skill for Claude Code (and Codex). Last, it
+reverses that; when the names resolve but macOS's Local Network privacy blocks magehand's Python (Homebrew's or uv's: Apple's own is exempt), it reinstalls magehand on Apple's `/usr/bin/python3` with uv and carries on, or, without the Xcode Command Line Tools, names the setting to change), then signs you in and installs the `homelab-app` skill for Claude Code (and Codex), with the two design skills for UI work: [Impeccable](https://github.com/pbakaus/impeccable) (critique, audit, polish, and `impeccable detect`, a deterministic anti-pattern detector) and Anthropic's `frontend-design`, each pinned by sha256 and never written over a folder magehand didn't write (homelab#832; Impeccable's auto-run hooks are not installed). Last, it
 pre-approves commands for Claude Code and Codex from one list, so their routine commands need no prompt. That covers
 magehand's read-only commands, `magehand pr ready` and `pr watch`, and `gh`'s read-only `pr`, `run`, `issue` and `repo` commands.
 `gh pr merge`, `gh release create|edit|delete|upload`, `gh repo delete` and `git push --tags` are refused (an agent
@@ -165,7 +165,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | `magehand setup` | Set this machine up (once) |
 | `magehand doctor` | Check this machine, the sign-in and this app repo's setup |
 | `magehand hooks install / status / remove` | The pre-push hook that runs `verify` |
-| `magehand upgrade` | Upgrade magehand, its skill and approvals |
+| `magehand upgrade` | Upgrade magehand, its skills (homelab-app and the pinned design skills) and approvals |
 | `magehand rules` | Write the platform's working rules for agents (`magehand guide workflow`) into this app checkout as `.magehand/workflow.md`, which its CLAUDE.md imports; kept out of Git. `status`, `check`, `verify`, `new` and a new Claude Code session do it too; run it before a headless agent run on a fresh clone |
 | `magehand update-agents, skill, version, help` | Rarely needed: refresh AGENTS.md from the template (and CLAUDE.md's import of the rules), print the skill, the version, help |
 
