@@ -6891,7 +6891,10 @@ says a newer magehand is available, tell the user (`magehand upgrade`).
    AGENTS.md above its `## This app` heading: that edit is lost.
 
 Facts that override habits: no direct calls to AI or search providers (the
-llm block's base_url and search_url); no own login or passwords (authentik
+llm block's base_url and search_url); an app's token use and LLM cost come
+from the platform (`magehand llm usage`, `--by prompt`; tag calls with
+`x-litellm-tags: stage:<step>,prompt:<id>`), never from a ledger or price
+table of the app's own; no own login or passwords (authentik
 adds X-authentik-* headers); the root filesystem is read-only (state goes in
 a block); a block key is never `optional: true`; merging code deploys dev by
 itself, `deploy/` included (never pin images by hand); the code calls only
@@ -7495,6 +7498,8 @@ MANAGED_REFUSALS = {
             'browser check on every push', '`magehand check`, then push'),
     'dev': (f"no local blocks here: {NOT_IN_VM}. The app's dev deploy has real ones", '`magehand check`, then push'),
     'bucket': (f"can't reach the app's bucket here: {NOT_IN_VM} for its keys", 'ask the owner to run it'),
+    'llm': (f"can't read the app's LLM usage here: {NOT_IN_VM} for its keys (a lab agent with "
+            "MAGEHAND_AGENT_TOKEN sees its own key's usage)", 'ask the owner to run it'),
     'login': ("nothing to sign in to here: only the owner's passkey signs in, and the platform gives the app its "
               'keys itself', None),
     'check --ui': (f"can't run the browser check here: {NOT_IN_VM}. CI runs it on every push",
@@ -7993,6 +7998,187 @@ def cmd_bucket(a):
         verb = 'would upload' if a.dry_run else 'uploaded'
         print(f'{verb} {sent} file(s), {skipped} unchanged, in {block}/{prefix} ({env})')
         return
+
+
+# --- llm usage: an llm block's tokens and LLM cost, from the platform (homelab#699) --------------------------
+# The platform answers GET <usage_url> (https://llm.<lab>/llm/usage, in every llm connection) for the key it is
+# sent, and for that key only. magehand reads the app's dev and production connections with the sign-in `run`
+# and `bucket` use, and sends each key only to that host, in a header, never following a redirect with it.
+LLM_USAGE_ENVS = ('dev', 'prod')
+LLM_USAGE_BY = ('kind', 'model', 'stage', 'prompt')
+LLM_USAGE_FIELDS = ('requests', 'failed_requests', 'input_tokens', 'cached_tokens', 'output_tokens',
+                    'reasoning_tokens', 'search_queries', 'images', 'cost_usd')
+LLM_USAGE_SEE = 'blocks "LLM usage"'
+
+
+def llm_blocks(app):
+    return sorted(block for block, svc in app['services'].items() if (svc or {}).get('type') == 'llm')
+
+
+def llm_usage_url_ok(url):
+    """True only for the platform's own usage endpoint: a key is never sent anywhere else."""
+    try:
+        parts = urllib.parse.urlsplit(url or '')
+        port = parts.port
+    except ValueError:
+        return False
+    return (parts.scheme == 'https' and parts.hostname == f'llm.{LAB}' and port is None and not parts.username
+            and parts.path == '/llm/usage' and not parts.query and not parts.fragment)
+
+
+def llm_usage_call(url, key, params):
+    """(the platform's answer, None) or (None, why it couldn't be read). Never zeros for unknown."""
+    if not llm_usage_url_ok(url):
+        return None, f"its usage_url isn't the platform's usage endpoint (https://llm.{LAB}/llm/usage); not sent"
+    query = urllib.parse.urlencode({k: v for k, v in params.items() if v})
+    req = urllib.request.Request(url + (f'?{query}' if query else ''), headers={
+        'Authorization': f'Bearer {key}', 'Accept': 'application/json', 'User-Agent': 'magehand'})
+    try:
+        resp = no_redirect_open(req, timeout=20)
+        status, raw = resp.status if hasattr(resp, 'status') else resp.code, resp.read()
+    except (urllib.error.URLError, OSError) as error:
+        return None, f'the usage endpoint is unreachable ({getattr(error, "reason", error)})'
+    if 300 <= status < 400:
+        return None, f'the usage endpoint redirected (HTTP {status}); not following it with the key'
+    try:
+        body = json.loads(raw or b'null')
+    except ValueError:
+        body = None
+    if status != 200 or not isinstance(body, dict) or not isinstance(body.get('total'), dict):
+        why = body.get('error') if isinstance(body, dict) and body.get('error') else 'no usable answer'
+        return None, f'the platform answered HTTP {status}: {why}'
+    return body, None
+
+
+def llm_usage_connection(app, block, env, token):
+    """(the env's connection, None) or (None, why there is none) from OpenBao, as the app's pod gets it."""
+    namespace = f'{app["name"]}-dev' if env == 'dev' else app['name']
+    path = f'apps/data/{namespace}/llm-{block}'
+    status, body = bao('GET', path, token)
+    if status == 404:
+        if env == 'prod':
+            return None, f'not in production (no release of {app["name"]} with this block yet)'
+        return None, no_llm_key(app['name'], block, path, status)
+    if status != 200:
+        return None, f'cannot read its {env} key (HTTP {status}); `magehand login` and try again'
+    conn = (body.get('data') or {}).get('data') or {}
+    if not conn.get('api_key'):
+        return None, f'its {env} connection has no key yet; try again in a few minutes'
+    if not conn.get('usage_url'):
+        return None, "the platform doesn't provide usage for this key yet (its connection has no usage_url)"
+    return conn, None
+
+
+def llm_combined(entries):
+    """The sum of every environment's figures, or None when any of them couldn't be read: never a total that
+    leaves out what is unknown. A block not in production counts as nothing there, not as unknown."""
+    read = [e for e in entries if 'usage' in e]
+    if any('error' in e and not e.get('absent') for e in entries) or not read:
+        return None
+    total = {'llm_cost_usd': round(sum(e['usage'].get('llm_cost_usd') or 0 for e in read), 6)}
+    for field in LLM_USAGE_FIELDS:
+        total[field] = sum(e['usage']['total'].get(field) or 0 for e in read)
+    total['cost_usd'] = round(total['cost_usd'], 6)
+    return total
+
+
+def llm_usage_rows(app, envs, params):
+    """[{block, envs: [{env, usage} or {env, error}], combined}] for each llm block of the app."""
+    rows, token = [], valid_token()  # once: it reports the sign-in's time left
+    for block in llm_blocks(app):
+        entries = []
+        for env in envs:
+            conn, why = llm_usage_connection(app, block, env, token)
+            entry = {'env': env}
+            if conn:
+                usage, why = llm_usage_call(conn['usage_url'], conn['api_key'], params)
+                if usage is not None:
+                    entry['usage'] = usage
+            if why:
+                entry['error'] = why
+                entry['absent'] = why.startswith('not in production')
+            entries.append(entry)
+        rows.append({'block': block, 'envs': entries, 'combined': llm_combined(entries) if len(envs) > 1 else None})
+    return rows
+
+
+def llm_agent_rows(params):
+    """A lab agent (the builder) has no OpenBao sign-in: it reads its own key's usage, never an app's."""
+    if not AGENT_LLM_KEY:
+        die("a lab agent reads its own model key's usage (MAGEHAND_AGENT_LLM_KEY), which isn't set; tell the owner")
+    try:
+        key = pathlib.Path(AGENT_LLM_KEY).read_text().strip()
+    except OSError as error:
+        die(f"can't read the agent's model key ({type(error).__name__}); tell the owner")
+    usage, why = llm_usage_call(f'https://llm.{LAB}/llm/usage', key, params)
+    entry = {'env': 'agent', **({'usage': usage} if usage is not None else {'error': why})}
+    return [{'block': None, 'envs': [entry], 'combined': None}]
+
+
+def money(value):
+    return '$?' if value is None else f'${value:,.4f}' if 0 < value < 0.01 else f'${value:,.2f}'
+
+
+def usage_figures(total):
+    """One line of a total's figures (the platform's fields, in words)."""
+    tokens = (f"{total.get('input_tokens', 0):,} in ({total.get('cached_tokens', 0):,} cached), "
+              f"{total.get('output_tokens', 0):,} out ({total.get('reasoning_tokens', 0):,} reasoning)")
+    extra = [f"{total[k]:,} {label}" for k, label in (('search_queries', 'searches'), ('images', 'images'))
+             if total.get(k)]
+    failed = f", {total['failed_requests']:,} failed" if total.get('failed_requests') else ''
+    return (f"{total.get('requests', 0):,} calls{failed}; {tokens}" + (f"; {', '.join(extra)}" if extra else '')
+            + f"; {money(total.get('cost_usd'))}")
+
+
+def print_llm_usage(name, rows, by):
+    for row in rows:
+        print(f"{name} llm block {row['block']}:" if row['block'] else 'your own model key (not an app\'s):')
+        for entry in row['envs']:
+            if 'error' in entry:
+                print(f"  {entry['env']}: {entry['error']}")
+                continue
+            u = entry['usage']
+            budget = '' if u.get('llm_budget_usd') is None else f" of {money(u['llm_budget_usd'])}"
+            resets = (u.get('llm_budget_resets_at') or '')[:10]
+            print(f"  {entry['env']}: {money(u.get('llm_cost_usd'))}{budget} this budget period"
+                  + (f' (resets {resets})' if resets else ''))
+            print(f"    {(u.get('since') or '')[:16].replace('T', ' ')} to {(u.get('until') or '')[:16].replace('T', ' ')}"
+                  f" UTC: {usage_figures(u['total'])}")
+            if not u.get('complete', True):
+                print(f"    partial: LiteLLM's logs start {(u.get('logs_since') or '?')[:10]}, this key "
+                      f"{(u.get('key_created_at') or '?')[:10]}")
+            for group in u.get('groups') or []:
+                print(f"    {group.get(by) or '?'}: {usage_figures(group)}")
+        if row['combined']:
+            print(f"  both: {money(row['combined']['llm_cost_usd'])} this budget period; "
+                  f"{usage_figures(row['combined'])}")
+        elif len(row['envs']) > 1 and any('error' in e and not e.get('absent') for e in row['envs']):
+            print('  both: unknown (one environment could not be read)')
+
+
+def cmd_llm(a):
+    params = {'by': a.by, 'since': a.since, 'until': a.until}
+    if AGENT_TOKEN:  # the builder: no OpenBao sign-in, its own key only
+        if a.env or a.app_flag:
+            usage('llm', "a lab agent sees its own model key's usage only: --env and --app don't apply")
+        name, rows = None, llm_agent_rows(params)
+    else:
+        refuse_if_managed('llm')
+        app = app_here(scoped_app('llm', a.app_flag, why="its keys and budget are that app's"))
+        name = app['name']
+        if not llm_blocks(app):
+            die(f'{name} has no llm block: request one with `type: llm` in deploy/app.yaml '
+                f'(`magehand guide blocks`)')
+        rows = llm_usage_rows(app, (a.env,) if a.env else LLM_USAGE_ENVS, params)
+    read = any('usage' in e for row in rows for e in row['envs'])
+    step = None if read else '`magehand login`, then run it again' if not AGENT_TOKEN else 'tell the owner'
+    if a.json:
+        print(json.dumps({'app': name, 'by': a.by, 'blocks': rows, 'next': step}, indent=1))
+    else:
+        print_llm_usage(name, rows, a.by)
+        print(next_line(step))
+    if not read:
+        sys.exit(1)
 
 
 # --- job: scheduled work, a CronJob in the app's own deploy/base ---------------------------
@@ -9684,7 +9870,7 @@ def cmd_job(a):
 # The root help groups commands by task, most used first (each line from the
 # command's short help).
 GROUPS = (('start an app', ('new', 'icon')),
-          ('learn the platform and check an app', ('guide', 'app', 'status', 'check', 'verify', 'api')),
+          ('learn the platform and check an app', ('guide', 'app', 'status', 'check', 'verify', 'api', 'llm')),
           ('ship an app', ('spec', 'pr', 'release', 'job', 'fetch')),
           ('run an app locally', ('run', 'dev', 'bucket', 'runtime', 'login')),
           ('this machine', ('setup', 'doctor', 'hooks', 'upgrade')))
@@ -10131,6 +10317,29 @@ def build_parser():
     q = bsub.add_parser('url', help='the public URL of an object')
     q.add_argument('target', metavar='BUCKET/KEY')
     q.add_argument('--json', action='store_true', help='print a JSON object')
+    p = command('llm', cmd_llm, "the app's LLM tokens and cost, dev and prod", "the app's LLM usage: tokens, "
+                'calls and LLM cost of each llm block, from the platform',
+                "The platform's own figures (LiteLLM, the gateway that bills the budget): the budget period's\n"
+                'cost, the budget and when it resets, and for a range the calls, input (cached) and output\n'
+                '(reasoning) tokens, searches, images and cost. Dev and production are shown apart, with a total\n'
+                "for both only when both could be read. Read-only: no model call, nothing sent to the app. The\n"
+                "keys come from OpenBao (`magehand login`) and go only to the platform's usage endpoint.\n"
+                'Tag calls with `x-litellm-tags: stage:<step>,prompt:<id>` to group by them\n'
+                '(`magehand guide blocks "LLM usage"`). A lab agent sees its own model key\'s usage only.\n\n'
+                'examples:\n'
+                '  magehand llm usage                     dev and prod, this budget period\n'
+                '  magehand llm usage --env dev --by prompt\n'
+                '  magehand llm usage --by model --since 2026-11-01 --until 2026-11-15\n'
+                '  magehand llm usage --json              for agents')
+    lsub = p.add_subparsers(dest='llm_action', metavar='ACTION', required=True, parser_class=Parser)
+    q = lsub.add_parser('usage', help='tokens and LLM cost of each llm block, dev and prod')
+    app_option(q, positional=False)
+    q.add_argument('--env', choices=LLM_USAGE_ENVS, help='one environment (default: dev and prod)')
+    q.add_argument('--by', choices=LLM_USAGE_BY, help='group the range by kind, model or the stage:/prompt: tag')
+    q.add_argument('--since', metavar='DATE', help='YYYY-MM-DD (UTC) or an ISO time with a zone (default: the '
+                   'start of the budget period)')
+    q.add_argument('--until', metavar='DATE', help='YYYY-MM-DD (its whole day, UTC) or an ISO time (default: now)')
+    json_option(q)
     p = command('run', cmd_run, "run a command or the app's image with its pod's env", "run a command, or the app's image, with the env the app's pod gets",
                 'Secrets come from OpenBao and local containers, never from disk. A proxy on 127.0.0.1:8080\n'
                 'adds the X-authentik-* headers Traefik would, as you.\n\n'

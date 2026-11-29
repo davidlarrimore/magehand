@@ -9659,3 +9659,232 @@ class PrReadyNeedsVerify(unittest.TestCase):
             code, _, writes = self.run_pr()
         self.assertEqual(code, 0)
         self.assertFalse(any(w[:2] == ('pr', 'comment') for w in writes))
+
+
+class LlmUsage(unittest.TestCase):
+    """`magehand llm usage` (magehand#129): an app's llm blocks' usage from the platform's GET <usage_url>, dev and
+    prod apart, with fake keys and a fake OpenBao; the key goes only to the platform's usage host, in a header."""
+
+    URL = f'https://llm.{magehand.LAB}/llm/usage'
+
+    def setUp(self):
+        self.vault = {}      # OpenBao path -> (status, connection)
+        self.answers = {}    # key -> (status, body)
+        self.sent = []       # (url, headers) of each usage call
+        self.services = {'ai': {'type': 'llm'}, 'db': {'type': 'postgres'}}
+        for name, value in (
+                ('app_here', lambda name=None: {'name': 'demo', 'services': self.services}),
+                ('scoped_app', lambda command, asked=None, **k: asked or 'demo'),
+                ('valid_token', lambda: 'bao-tok'),
+                ('AGENT_TOKEN', None), ('install_method', lambda *a: 'uv'),
+                ('bao', self.fake_bao), ('no_redirect_open', self.fake_open),
+                ('no_llm_key', lambda name, block, path, status: f'no dev key for {block} yet')):
+            patch = mock.patch.object(magehand, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def fake_bao(self, method, path, token=None, body=None, soft=False):
+        self.assertEqual((method, token), ('GET', 'bao-tok'))
+        status, conn = self.vault.get(path, (404, None))
+        return status, ({'data': {'data': conn}} if conn is not None else {})
+
+    def fake_open(self, req, timeout=30):
+        headers = {k.lower(): v for k, v in req.header_items()}
+        self.sent.append((req.full_url, headers))
+        key = headers['authorization'].split(' ', 1)[1]
+        status, body = self.answers.get(key, (401, {'error': 'not a current llm block key'}))
+        resp = mock.Mock(status=status)
+        resp.read.return_value = body if isinstance(body, bytes) else json.dumps(body).encode()
+        return resp
+
+    def conn(self, env, key, url=None, block='ai'):
+        ns = 'demo-dev' if env == 'dev' else 'demo'
+        self.vault[f'apps/data/{ns}/llm-{block}'] = (200, {'api_key': key, 'base_url': 'x', 'models': 'm',
+                                                           'usage_url': self.URL if url is None else url})
+
+    @staticmethod
+    def answer(env, spent, cost, requests, groups=None):
+        total = {f: 0 for f in magehand.LLM_USAGE_FIELDS}
+        total.update(requests=requests, cost_usd=cost, input_tokens=10 * requests)
+        body = {'app': 'demo', 'env': env, 'block': 'ai', 'llm_cost_usd': spent, 'llm_budget_usd': 5.0,
+                'llm_budget_resets_at': '2026-12-01T00:00:00Z', 'since': '2026-11-01T00:00:00Z',
+                'until': '2026-11-28T12:00:00Z', 'complete': True, 'total': total}
+        if groups:
+            body.update(by='prompt', groups=groups)
+        return 200, body
+
+    def run_cmd(self, *argv, code=None):
+        args = magehand.build_parser().parse_args(['llm', 'usage', *argv])
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            if code is None:
+                args.func(args)
+            else:
+                with self.assertRaises(SystemExit) as caught:
+                    args.func(args)
+                self.assertEqual(caught.exception.code, code)
+        return out.getvalue(), err.getvalue()
+
+    def both(self):
+        self.conn('dev', 'sk-test-dev')
+        self.conn('prod', 'sk-test-prod')
+        self.answers['sk-test-dev'] = self.answer('dev', 1.5, 1.25, 40)
+        self.answers['sk-test-prod'] = self.answer('prod', 0.5, 0.5, 10)
+
+    def test_dev_and_prod_apart_with_a_total(self):
+        self.both()
+        out, _ = self.run_cmd()
+        self.assertIn('dev: $1.50 of $5.00 this budget period (resets 2026-12-01)', out)
+        self.assertIn('prod: $0.50 of $5.00', out)
+        self.assertIn('both: $2.00 this budget period; 50 calls', out)
+        self.assertTrue(out.rstrip().endswith('next: nothing'))
+
+    def test_json_has_the_apis_fields(self):
+        self.both()
+        data = json.loads(self.run_cmd('--json')[0])
+        dev = data['blocks'][0]['envs'][0]
+        self.assertEqual((data['app'], data['blocks'][0]['block'], dev['env']), ('demo', 'ai', 'dev'))
+        for field in ('llm_cost_usd', 'llm_budget_usd', 'llm_budget_resets_at', 'total'):
+            self.assertIn(field, dev['usage'])
+        self.assertEqual(data['blocks'][0]['combined']['llm_cost_usd'], 2.0)
+        self.assertEqual(data['blocks'][0]['combined']['requests'], 50)
+        self.assertIsNone(data['next'])
+
+    def test_one_environment_unreadable_gives_no_total(self):
+        self.both()
+        self.answers['sk-test-prod'] = (503, {'error': "usage is unavailable: LiteLLM's database could not be read"})
+        out, _ = self.run_cmd()
+        self.assertIn('prod: the platform answered HTTP 503', out)
+        self.assertIn('both: unknown (one environment could not be read)', out)
+        self.assertNotIn('$0.00', out, 'never $0 for unknown')
+        data = json.loads(self.run_cmd('--json')[0])
+        self.assertIsNone(data['blocks'][0]['combined'])
+        self.vault['apps/data/demo/llm-ai'] = (500, None)
+        self.assertIn('cannot read its prod key (HTTP 500)', self.run_cmd()[0])
+
+    def test_not_in_production(self):
+        self.conn('dev', 'sk-test-dev')
+        self.answers['sk-test-dev'] = self.answer('dev', 1.5, 1.25, 40)
+        out, _ = self.run_cmd()
+        self.assertIn('prod: not in production', out)
+        self.assertIn('both: $1.50', out, 'absent from production is nothing there, not unknown')
+
+    def test_several_blocks_separately(self):
+        self.services['search'] = {'type': 'llm'}
+        self.both()
+        self.conn('dev', 'sk-test-sdev', block='search')
+        self.answers['sk-test-sdev'] = self.answer('dev', 0.25, 0.25, 3)
+        data = json.loads(self.run_cmd('--json', '--env', 'dev')[0])
+        self.assertEqual([(b['block'], b['envs'][0]['usage']['llm_cost_usd']) for b in data['blocks']],
+                         [('ai', 1.5), ('search', 0.25)])
+        self.assertIsNone(data['blocks'][0]['combined'], 'one environment asked: no combined total')
+
+    def test_no_usage_url_yet(self):
+        self.vault['apps/data/demo-dev/llm-ai'] = (200, {'api_key': 'sk-test-dev', 'base_url': 'x', 'models': 'm'})
+        out, _ = self.run_cmd('--env', 'dev', code=1)
+        self.assertIn("the platform doesn't provide usage for this key yet", out)
+        self.assertIn('next: `magehand login`, then run it again', out)
+        self.assertEqual(self.sent, [])
+
+    def test_not_signed_in(self):
+        with mock.patch.object(magehand, 'valid_token',
+                               lambda: magehand.die('not signed in, or the token expired: run `magehand login`')):
+            with self.assertRaises(SystemExit) as caught:
+                self.run_cmd()
+        self.assertIn('magehand login', str(caught.exception.code))
+
+    def test_no_llm_block(self):
+        self.services = {'db': {'type': 'postgres'}}
+        with self.assertRaises(SystemExit) as caught:
+            self.run_cmd()
+        self.assertIn('has no llm block', str(caught.exception.code))
+
+    def test_key_only_in_a_header_to_the_usage_host(self):
+        self.both()
+        self.run_cmd('--by', 'prompt', '--since', '2026-11-01')
+        for url, headers in self.sent:
+            self.assertTrue(url.startswith(self.URL + '?'), url)
+            self.assertIn('by=prompt', url)
+            self.assertIn('since=2026-11-01', url)
+            self.assertNotIn('sk-test', url)
+            self.assertTrue(headers['authorization'].startswith('Bearer sk-test-'))
+
+    def test_never_sent_elsewhere(self):
+        for bad in ('http://llm.lab.davidlarrimore.com/llm/usage', 'https://example.com/llm/usage',
+                    'https://llm.lab.davidlarrimore.com.example.com/llm/usage',
+                    'https://llm.lab.davidlarrimore.com:8443/llm/usage', 'https://u@llm.lab.davidlarrimore.com/llm/usage',
+                    'https://llm.lab.davidlarrimore.com/v1/usage', 'https://llm.lab.davidlarrimore.com/llm/usage?key=x',
+                    'not a url', ''):
+            self.assertFalse(magehand.llm_usage_url_ok(bad), bad)
+        self.assertTrue(magehand.llm_usage_url_ok(self.URL))
+        self.conn('dev', 'sk-test-dev', url='https://example.com/llm/usage')
+        out, _ = self.run_cmd('--env', 'dev', code=1)
+        self.assertIn('not sent', out)
+        self.assertEqual(self.sent, [])
+
+    def test_a_redirect_is_not_followed(self):
+        self.conn('dev', 'sk-test-dev')
+        self.answers['sk-test-dev'] = (302, b'')
+        out, _ = self.run_cmd('--env', 'dev', code=1)
+        self.assertIn('redirected (HTTP 302); not following it with the key', out)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_unusable_answers_are_errors(self):
+        self.conn('dev', 'sk-test-dev')
+        for answer, words in (((200, b'not json'), 'no usable answer'), ((200, {'app': 'demo'}), 'no usable answer'),
+                              ((400, {'error': "unknown parameter 'key'"}), "unknown parameter 'key'")):
+            self.answers['sk-test-dev'] = answer
+            self.assertIn(words, self.run_cmd('--env', 'dev', code=1)[0])
+        with mock.patch.object(magehand, 'no_redirect_open',
+                               mock.Mock(side_effect=urllib.error.URLError('timed out'))):
+            self.assertIn('unreachable (timed out)', self.run_cmd('--env', 'dev', code=1)[0])
+
+    def test_groups_and_partial(self):
+        self.conn('dev', 'sk-test-dev')
+        status, body = self.answer('dev', 1.5, 1.25, 40, groups=[
+            {'prompt': 'writer-2', **{f: 1 for f in magehand.LLM_USAGE_FIELDS}},
+            {'prompt': 'untagged', **{f: 0 for f in magehand.LLM_USAGE_FIELDS}}])
+        body.update(complete=False, logs_since='2026-09-26T20:41:15Z', key_created_at='2026-11-05T16:36:01Z')
+        self.answers['sk-test-dev'] = (status, body)
+        out, _ = self.run_cmd('--env', 'dev', '--by', 'prompt')
+        self.assertIn('writer-2: 1 calls', out)
+        self.assertIn('untagged: 0 calls', out)
+        self.assertIn("partial: LiteLLM's logs start 2026-09-26, this key 2026-11-05", out)
+
+    def test_another_apps_name_is_refused_in_a_checkout(self):
+        real = LlmUsage.real_scoped_app
+        with mock.patch.object(magehand, 'app_checkout', lambda root=None: 'demo'), \
+                mock.patch.object(magehand, 'scoped_app', real):
+            with self.assertRaises(SystemExit) as caught:
+                self.run_cmd('-a', 'other')
+        self.assertIn("acts on demo only, not other", str(caught.exception.code))
+
+    def test_a_lab_agent_sees_its_own_key_only(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        keyfile = pathlib.Path(tmp.name, 'llm')
+        keyfile.write_text('sk-test-agent\n')
+        self.answers['sk-test-agent'] = self.answer('agent', 0.0, 0.0, 73)
+        with mock.patch.object(magehand, 'AGENT_TOKEN', '/run/agent.json'), \
+                mock.patch.object(magehand, 'AGENT_LLM_KEY', str(keyfile)), \
+                mock.patch.object(magehand, 'bao', mock.Mock(side_effect=AssertionError('no OpenBao for an agent'))):
+            out, _ = self.run_cmd()
+            self.assertIn("your own model key (not an app's):", out)
+            self.assertIn('agent: $0.00 of $5.00', out)
+            self.assertEqual(self.sent[-1][0], self.URL)
+            with self.assertRaises(SystemExit) as caught:
+                self.run_cmd('--env', 'prod')
+            self.assertEqual(caught.exception.code, 2)
+        with mock.patch.object(magehand, 'AGENT_TOKEN', '/run/agent.json'), \
+                mock.patch.object(magehand, 'AGENT_LLM_KEY', None):
+            with self.assertRaises(SystemExit) as caught:
+                self.run_cmd()
+            self.assertIn('MAGEHAND_AGENT_LLM_KEY', str(caught.exception.code))
+
+    def test_refused_in_openclaws_vm_without_an_agent_token(self):
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'managed'):
+            _, err = self.run_cmd(code=1)
+        self.assertIn("can't read the app's LLM usage here", err)
+
+
+LlmUsage.real_scoped_app = magehand.scoped_app
