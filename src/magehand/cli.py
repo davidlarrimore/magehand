@@ -8062,7 +8062,7 @@ def llm_usage_connection(app, block, env, token):
         if env == 'prod':
             return None, f'not in production (no release of {app["name"]} with this block yet)'
         return None, (f'not deployed to dev yet, so no usage to read: block {block} gets its key once it is '
-                      'merged and dev deploys (`magehand app` shows the state)')
+                      'merged and dev deploys, about 2 minutes after the deploy (`magehand app` shows the state)')
     if status != 200:
         return None, f'cannot read its {env} key (HTTP {status}); `magehand login` and try again'
     conn = (body.get('data') or {}).get('data') or {}
@@ -8173,7 +8173,9 @@ def llm_usage_date(text, option):
         return None
     try:
         if re.fullmatch(r'\d{4}-\d{2}-\d{2}', text):
-            return datetime.datetime.strptime(text, '%Y-%m-%d').replace(tzinfo=datetime.timezone.utc)
+            day = datetime.datetime.strptime(text, '%Y-%m-%d').replace(tzinfo=datetime.timezone.utc)
+            # As the platform reads it: an --until date counts its whole day (#152's review).
+            return day + datetime.timedelta(days=1) if option == '--until' else day
         moment = datetime.datetime.fromisoformat(text.replace('Z', '+00:00'))
     except ValueError:
         moment = None
@@ -8202,12 +8204,17 @@ def cmd_llm(a):
         rows = llm_usage_rows(app, (a.env,) if a.env else LLM_USAGE_ENVS, params)
     failed = [e for row in rows for e in row['envs'] if 'error' in e and not e.get('absent')]
     signin = any('magehand login' in e['error'] for e in failed)
+    key_refused = any('answered HTTP 401' in e['error'] for e in failed)
     refused = any('answered HTTP 4' in e['error'] for e in failed)
+    no_url = any("doesn't provide usage" in e['error'] for e in failed)
     undeployed = any(e.get('error', '').startswith('not deployed to dev yet') for row in rows for e in row['envs'])
     step = ('`magehand login`, then run it again' if signin else 'tell the owner' if failed and AGENT_TOKEN
+            else 'run it again (a key replaced since it was read); if it stays, tell the owner' if key_refused
             else 'check the options against `magehand help llm`' if refused
+            else "tell the owner: the platform's key broker isn't handing out usage_url" if no_url
             else 'run it again in a few minutes (what failed is above)' if failed
-            else f'merge the llm block to deploy dev (`magehand app {name}` shows the state)' if undeployed else None)
+            else (f'merge the llm block to deploy dev, or if it is deployed, run it again in 2 minutes '
+                  f'(`magehand app {name}` shows the state)') if undeployed else None)
     if a.json:
         print(json.dumps({'app': name, 'by': a.by, 'blocks': rows, 'next': step}, indent=1))
     else:

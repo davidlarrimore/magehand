@@ -9783,7 +9783,7 @@ class LlmUsage(unittest.TestCase):
         with mock.patch.object(magehand, 'no_llm_key', mock.Mock(side_effect=AssertionError('run advice'))):
             out, _ = self.run_cmd('--env', 'dev')
         self.assertIn('not deployed to dev yet, so no usage to read', out)
-        self.assertIn('next: merge the llm block to deploy dev (`magehand app demo` shows the state)', out,
+        self.assertIn('next: merge the llm block to deploy dev, or if it is deployed, run it again in 2 minutes', out,
                       'not "run it again": that would not help (developer-experience review)')
 
     def test_bad_dates_are_usage_errors(self):
@@ -9796,12 +9796,19 @@ class LlmUsage(unittest.TestCase):
             self.assertEqual(caught.exception.code, 2, argv)
         self.assertEqual(self.sent, [])
         self.run_cmd('--since', '2026-11-01T09:00:00-05:00', '--until', '2026-11-02')
+        # One day, as the platform reads it: an --until date counts its whole day (#152's review).
+        self.run_cmd('--since', '2026-11-27', '--until', '2026-11-27')
+        self.run_cmd('--since', '2026-11-27T12:00:00Z', '--until', '2026-11-27')
+        self.assertIn('until=2026-11-27', self.sent[-1][0], 'sent as given: the platform adds the day itself')
 
     def test_a_refused_option_says_to_check_the_options(self):
         self.conn('dev', 'sk-test-dev')
         self.answers['sk-test-dev'] = (400, {'error': 'by: one of kind, model, stage, prompt'})
         out, _ = self.run_cmd('--env', 'dev', code=1)
         self.assertIn('next: check the options against `magehand help llm`', out)
+        self.answers['sk-test-dev'] = (401, {'error': 'not a current llm block (or builder) key'})
+        out, _ = self.run_cmd('--env', 'dev', code=1)
+        self.assertIn('next: run it again (a key replaced since it was read)', out, 'a 401 is the key, not the options')
 
     def test_several_blocks_separately(self):
         self.services['search'] = {'type': 'llm'}
@@ -9817,7 +9824,8 @@ class LlmUsage(unittest.TestCase):
         self.vault['apps/data/demo-dev/llm-ai'] = (200, {'api_key': 'sk-test-dev', 'base_url': 'x', 'models': 'm'})
         out, _ = self.run_cmd('--env', 'dev', code=1)
         self.assertIn("the platform doesn't provide usage for this key yet", out)
-        self.assertIn('next: run it again in a few minutes', out, 'signing in would not help (code review)')
+        self.assertIn("next: tell the owner: the platform's key broker isn't handing out usage_url", out,
+                      'neither signing in nor waiting would help (code review, #152)')
         self.assertEqual(self.sent, [])
 
     def test_not_signed_in(self):
