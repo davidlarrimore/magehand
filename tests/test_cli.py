@@ -10121,3 +10121,61 @@ class FetchPinned(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             self.fetch(b'x' * 11, hashlib.sha256(b'x' * 11).hexdigest(), cap=10)
         self.assertIn('larger than', str(caught.exception))
+
+
+class PrLineCaps(unittest.TestCase):
+    """An app's own Markdown that caps a PR's lines is a warning (homelab#754: a PR is sized by what it delivers;
+    elvis#40 followed a stale cap in its own charter)."""
+
+    def repo(self, files):
+        root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        subprocess.run(['git', 'init', '-q', str(root)], check=True)
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+        subprocess.run(['git', '-C', str(root), 'add', '-A'], check=True)
+        return root
+
+    def check(self, root):
+        with mock.patch.object(magehand, 'is_app_checkout', lambda r: True):
+            return magehand.check_pr_line_caps(root)
+
+    def test_the_stale_copies_are_found(self):
+        root = self.repo({
+            'docs/DESIGN-CHARTER.md': 'Each phase gets its own branch, issue and\nPR, kept under about 500 changed lines.\n',
+            '.claude/skills/spec-issue/SKILL.md': 'One PR is roughly one screen, under ~400 changed lines and at most 10\n',
+            'AGENTS.md': 'Keep a PR under ~500 changed lines.\n'})
+        found = self.check(root)
+        self.assertEqual(sorted(f['where'] for f in found),
+                         ['.claude/skills/spec-issue/SKILL.md:1', 'AGENTS.md:1', 'docs/DESIGN-CHARTER.md:2'])
+        self.assertTrue(all(f['level'] == 'warning' for f in found), 'a warning: the wording is heuristic')
+        self.assertIn('development-model', found[0]['see'])
+
+    def test_what_is_not_a_pr_cap(self):
+        root = self.repo({
+            'docs/skills.md': 'Keep SKILL.md under 500 lines; add a layer past that.\n',
+            'ARCHITECTURE.md': '`server.js` (about 115 lines) exports `app`.\n',
+            'docs/rules.md': 'One PR is one screen and at most 10 Behaviour items, never by a line count.\n',
+            '.magehand/workflow.md': 'Keep a PR under ~500 changed lines.\n',   # magehand's own copy: refreshed, not the app's
+            'notes.txt': 'PR under 500 lines\n'})                                # not Markdown
+        self.assertEqual(self.check(root), [])
+
+    def test_outside_an_app_checkout_nothing(self):
+        root = self.repo({'AGENTS.md': 'Keep a PR under ~500 changed lines.\n'})
+        with mock.patch.object(magehand, 'is_app_checkout', lambda r: False):
+            self.assertEqual(magehand.check_pr_line_caps(root), [])
+
+
+class GuideSections(unittest.TestCase):
+    def test_a_heading_in_a_code_block_is_not_a_section(self):
+        """The development model's Spec section shows a spec's own "## Spec" in a fence; before, the guide's Spec
+        section stopped there and lost its sizing rule (homelab#754)."""
+        page = ('# Model\n\n## Spec\n\nThe issue\'s spec:\n\n```markdown\n## Spec\n\n**Goal:** why.\n```\n\n'
+                '- **Size it both ways, by what it delivers.**\n\n~~~\n### not a heading\n~~~\n\n## Check\n\nIs it ready?\n')
+        found = magehand.sections(page)
+        self.assertEqual([h for h, _ in found], ['', 'Spec', 'Check'])
+        spec = dict(found)['Spec']
+        self.assertIn('Size it both ways', spec)
+        self.assertIn('## Spec', spec, 'the example keeps its own heading line')
+        self.assertIn('### not a heading', spec)
