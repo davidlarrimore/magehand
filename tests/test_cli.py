@@ -9753,14 +9753,16 @@ class LlmUsage(unittest.TestCase):
     def test_one_environment_unreadable_gives_no_total(self):
         self.both()
         self.answers['sk-test-prod'] = (503, {'error': "usage is unavailable: LiteLLM's database could not be read"})
-        out, _ = self.run_cmd()
+        out, _ = self.run_cmd(code=1)  # a partial answer is not a success (code review)
         self.assertIn('prod: the platform answered HTTP 503', out)
         self.assertIn('both: unknown (one environment could not be read)', out)
         self.assertNotIn('$0.00', out, 'never $0 for unknown')
-        data = json.loads(self.run_cmd('--json')[0])
+        data = json.loads(self.run_cmd('--json', code=1)[0])
         self.assertIsNone(data['blocks'][0]['combined'])
+        self.assertIsNotNone(data['next'])
         self.vault['apps/data/demo/llm-ai'] = (500, None)
-        self.assertIn('cannot read its prod key (HTTP 500)', self.run_cmd()[0])
+        self.assertIn('cannot read its prod key (HTTP 500)', self.run_cmd(code=1)[0])
+        self.assertIn('next: `magehand login`', self.run_cmd(code=1)[0])
 
     def test_not_in_production(self):
         self.conn('dev', 'sk-test-dev')
@@ -9783,7 +9785,7 @@ class LlmUsage(unittest.TestCase):
         self.vault['apps/data/demo-dev/llm-ai'] = (200, {'api_key': 'sk-test-dev', 'base_url': 'x', 'models': 'm'})
         out, _ = self.run_cmd('--env', 'dev', code=1)
         self.assertIn("the platform doesn't provide usage for this key yet", out)
-        self.assertIn('next: `magehand login`, then run it again', out)
+        self.assertIn('next: run it again in a few minutes', out, 'signing in would not help (code review)')
         self.assertEqual(self.sent, [])
 
     def test_not_signed_in(self):

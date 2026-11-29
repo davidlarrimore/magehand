@@ -8035,8 +8035,11 @@ def llm_usage_call(url, key, params):
         'Authorization': f'Bearer {key}', 'Accept': 'application/json', 'User-Agent': 'magehand'})
     try:
         resp = no_redirect_open(req, timeout=20)
-        status, raw = resp.status if hasattr(resp, 'status') else resp.code, resp.read()
-    except (urllib.error.URLError, OSError) as error:
+        try:
+            status, raw = resp.status if hasattr(resp, 'status') else resp.code, resp.read()
+        finally:
+            resp.close()
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
         return None, f'the usage endpoint is unreachable ({getattr(error, "reason", error)})'
     if 300 <= status < 400:
         return None, f'the usage endpoint redirected (HTTP {status}); not following it with the key'
@@ -8171,13 +8174,16 @@ def cmd_llm(a):
                 f'(`magehand guide blocks`)')
         rows = llm_usage_rows(app, (a.env,) if a.env else LLM_USAGE_ENVS, params)
     read = any('usage' in e for row in rows for e in row['envs'])
-    step = None if read else '`magehand login`, then run it again' if not AGENT_TOKEN else 'tell the owner'
+    failed = [e for row in rows for e in row['envs'] if 'error' in e and not e.get('absent')]
+    signin = any('magehand login' in e['error'] for e in failed)
+    step = (None if not failed else '`magehand login`, then run it again' if signin
+            else 'tell the owner' if AGENT_TOKEN else 'run it again in a few minutes (what failed is above)')
     if a.json:
         print(json.dumps({'app': name, 'by': a.by, 'blocks': rows, 'next': step}, indent=1))
     else:
         print_llm_usage(name, rows, a.by)
         print(next_line(step))
-    if not read:
+    if failed:  # a partial answer is not a success: scripts and agents read the exit status
         sys.exit(1)
 
 
