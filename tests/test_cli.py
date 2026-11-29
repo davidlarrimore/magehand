@@ -9969,16 +9969,17 @@ class DesignSkills(unittest.TestCase):
 
         def fetch(url, sha):
             self.fetches.append(url)
-            if hashlib.sha256(self.zip).hexdigest() != sha:
+            data = self.zip if url.endswith('.zip') else self.fd[url.rsplit('/', 1)[1]].encode()
+            if hashlib.sha256(data).hexdigest() != sha:
                 raise ValueError(f'{url}: checksum mismatch (pinned {sha[:12]}…); nothing written')
-            return self.zip
+            return data
         repo, ref, folder, _ = magehand.FRONTEND_DESIGN
         hashes = {n: hashlib.sha256(t.encode()).hexdigest() for n, t in self.fd.items()}
         for name, value in (('claude_dir', lambda: self.tmp / 'claude'), ('codex_dir', lambda: self.tmp / 'codex'),
                             ('fetch_pinned', fetch),
                             ('IMPECCABLE_ZIP', ('https://github.com/x/releases/u.zip', hashlib.sha256(self.zip).hexdigest())),
                             ('FRONTEND_DESIGN', (repo, ref, folder, hashes)),
-                            ('github_file', lambda r, path, required=True, ref='main': self.fd[path.rsplit('/', 1)[1]])):
+                            ('github_file', mock.Mock(side_effect=AssertionError('no token needed: raw host')))):
             patch = mock.patch.object(magehand, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -9996,7 +9997,9 @@ class DesignSkills(unittest.TestCase):
         self.assertFalse((claude / 'settings.json').exists(), "Impeccable's project hooks are not installed")
         self.assertFalse((claude / 'skills/impeccable/.cursor').exists())
         self.assertEqual(len(written), 5)
-        self.assertEqual(len(self.fetches), 1, 'the zip is downloaded once')
+        self.assertEqual(sum(u.endswith('.zip') for u in self.fetches), 1, 'the zip is downloaded once')
+        self.assertTrue(all(u.startswith('https://raw.githubusercontent.com/anthropics/claude-plugins-official/')
+                            for u in self.fetches if not u.endswith('.zip')))
 
     def test_a_second_run_writes_nothing(self):
         magehand.install_design_skills()
@@ -10015,22 +10018,51 @@ class DesignSkills(unittest.TestCase):
         self.assertFalse((self.tmp / 'claude/skills/impeccable/stale.md').exists(), 'the folder is replaced whole')
 
     def test_a_folder_magehand_did_not_write_is_left_alone(self):
-        own = self.tmp / 'claude/skills/impeccable'
-        own.mkdir(parents=True)
-        (own / 'SKILL.md').write_text('installed by hand')
+        for base in ('claude', 'codex'):
+            own = self.tmp / base / 'skills/impeccable'
+            own.mkdir(parents=True)
+            (own / 'SKILL.md').write_text('installed by hand')
         _, problems = magehand.install_design_skills()
-        self.assertEqual((own / 'SKILL.md').read_text(), 'installed by hand')
+        self.assertEqual((self.tmp / 'claude/skills/impeccable/SKILL.md').read_text(), 'installed by hand')
         self.assertTrue(any('not written by magehand; left as it is' in p for p in problems), problems)
+        self.assertFalse(any(u.endswith('.zip') for u in self.fetches), 'nothing downloaded for a folder it keeps')
+        self.assertFalse((self.tmp / 'claude/agents/impeccable').exists(),
+                         'no sub-agents beside an Impeccable installed some other way')
+
+    def test_an_interrupted_run_leaves_nothing_behind(self):
+        skills = self.tmp / 'claude/skills'
+        (skills / '.impeccable.abc123').mkdir(parents=True)
+        (skills / '.impeccable.abc123/SKILL.md').write_text('a half-written copy')
+        (skills / '.impeccable.old').mkdir()
+        magehand.install_design_skills()
+        self.assertEqual(sorted(p.name for p in skills.iterdir()), ['frontend-design', 'impeccable'])
+
+    def test_a_failed_swap_puts_the_old_folder_back(self):
+        magehand.install_design_skills()
+        target = self.tmp / 'claude/skills/impeccable'
+        (target / magehand.DESIGN_MARKER).write_text('impeccable 0.0.1 old\n')
+        real_rename = pathlib.Path.rename
+
+        def rename(self_, dest):
+            if pathlib.Path(dest) == target and self_.name.startswith('.impeccable.') and self_.name != '.impeccable.old':
+                raise OSError('disk full')
+            return real_rename(self_, dest)
+        with mock.patch.object(pathlib.Path, 'rename', rename):
+            _, problems = magehand.install_design_skills()
+        self.assertTrue(any('disk full' in p for p in problems), problems)
+        self.assertEqual((target / magehand.DESIGN_MARKER).read_text(), 'impeccable 0.0.1 old\n', 'the old one is back')
 
     def test_a_checksum_mismatch_writes_nothing(self):
         with mock.patch.object(magehand, 'IMPECCABLE_ZIP', ('https://github.com/x/releases/u.zip', '0' * 64)):
             written, problems = magehand.install_design_skills()
         self.assertFalse((self.tmp / 'claude/skills/impeccable').exists())
         self.assertTrue(any('checksum mismatch' in p for p in problems), problems)
-        self.fd['SKILL.md'] = 'tampered'
-        magehand.install_design_skills()
-        self.assertFalse((self.tmp / 'codex/skills/frontend-design').exists() and
-                         (self.tmp / 'codex/skills/frontend-design/SKILL.md').read_text() == 'tampered')
+        shutil.rmtree(self.tmp / 'claude/skills/frontend-design', ignore_errors=True)
+        shutil.rmtree(self.tmp / 'codex/skills/frontend-design', ignore_errors=True)
+        self.fd['SKILL.md'] = 'tampered'   # fetched fresh: its sha256 no longer matches the pin
+        _, problems = magehand.install_design_skills()
+        self.assertTrue(any(p.startswith('frontend-design:') and 'checksum mismatch' in p for p in problems), problems)
+        self.assertFalse((self.tmp / 'claude/skills/frontend-design').exists())
 
     def test_a_path_leaving_the_folder_is_refused(self):
         self.zip = self.zipped(extra=[('.claude/skills/impeccable/../../../evil', 'x')])

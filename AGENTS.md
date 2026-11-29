@@ -17,8 +17,11 @@
   (homelab#832) from GitHub: Impeccable's release zip
   (`github.com/pbakaus/impeccable/releases`, served from GitHub's release
   storage) and frontend-design's files at a pinned commit of
-  `anthropics/claude-plugins-official`, each checked against its sha256 before
-  anything is written; a pin change is a reviewed PR here.
+  `anthropics/claude-plugins-official` (`raw.githubusercontent.com`, no
+  token), each checked against its sha256 before anything is written; a pin
+  change is a reviewed PR here. Impeccable's launcher later downloads its
+  engine from the same releases and checks it against the skill's checksums
+  (an engine already on the machine it runs unhashed).
   `verify` (and the pre-push hook) runs the platform's checks as CI does:
   pre-commit installs each pinned hook's tool from GitHub and PyPI into its
   own cache (`~/.cache/pre-commit`), pre-commit itself comes from PyPI by
