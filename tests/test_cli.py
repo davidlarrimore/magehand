@@ -39,6 +39,9 @@ os.environ['MAGEHAND_NO_UPDATE_CHECK'] = '1'  # tests never ask GitHub for the l
 # tests the real one.
 REFRESH_WORKFLOW = magehand.refresh_workflow
 magehand.refresh_workflow = lambda root=None: None
+# setup, setup --refresh and skill --install install the design skills from GitHub: never in a test (no network).
+# DesignSkills tests the installer itself, with its downloads faked.
+magehand.report_design_skills = lambda: True
 
 APP = {
     'name': 'demo',
@@ -10090,3 +10093,31 @@ class DesignSkills(unittest.TestCase):
 
 
 DesignSkills.real_zip, DesignSkills.real_fd = magehand.IMPECCABLE_ZIP, magehand.FRONTEND_DESIGN
+
+
+class FetchPinned(unittest.TestCase):
+    """The real fetch_pinned (#153's review): bytes only when their sha256 is the pin, and no more than the cap."""
+
+    def fetch(self, body, sha, cap=None):
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.side_effect = lambda n=-1: body if n < 0 else body[:n]
+        patches = [mock.patch.object(magehand.urllib.request, 'urlopen', mock.Mock(return_value=resp))]
+        if cap:
+            patches.append(mock.patch.object(magehand, 'DESIGN_ZIP_MAX', cap))
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            return magehand.fetch_pinned('https://github.com/x/releases/u.zip', sha)
+
+    def test_matching(self):
+        self.assertEqual(self.fetch(b'skill', hashlib.sha256(b'skill').hexdigest()), b'skill')
+
+    def test_mismatch(self):
+        with self.assertRaises(ValueError) as caught:
+            self.fetch(b'tampered', hashlib.sha256(b'skill').hexdigest())
+        self.assertIn('checksum mismatch', str(caught.exception))
+
+    def test_oversized(self):
+        with self.assertRaises(ValueError) as caught:
+            self.fetch(b'x' * 11, hashlib.sha256(b'x' * 11).hexdigest(), cap=10)
+        self.assertIn('larger than', str(caught.exception))
