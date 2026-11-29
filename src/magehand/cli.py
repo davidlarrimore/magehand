@@ -6892,7 +6892,8 @@ says a newer magehand is available, tell the user (`magehand upgrade`).
 
 Facts that override habits: no direct calls to AI or search providers (the
 llm block's base_url and search_url); an app's token use and LLM cost come
-from the platform (`magehand llm usage`, `--by prompt`; tag calls with
+from the platform (`magehand llm usage`, `--by prompt`; a lab agent sees its
+own key's only; tag calls with
 `x-litellm-tags: stage:<step>,prompt:<id>`), never from a ledger or price
 table of the app's own; no own login or passwords (authentik
 adds X-authentik-* headers); the root filesystem is read-only (state goes in
@@ -8060,8 +8061,8 @@ def llm_usage_connection(app, block, env, token):
     if status == 404:
         if env == 'prod':
             return None, f'not in production (no release of {app["name"]} with this block yet)'
-        return None, (f'no dev key yet, so no usage to read: block {block} gets its key once it is deployed to '
-                      'dev (`magehand app` shows the state)')
+        return None, (f'not deployed to dev yet, so no usage to read: block {block} gets its key once it is '
+                      'merged and dev deploys (`magehand app` shows the state)')
     if status != 200:
         return None, f'cannot read its {env} key (HTTP {status}); `magehand login` and try again'
     conn = (body.get('data') or {}).get('data') or {}
@@ -8103,7 +8104,7 @@ def llm_usage_rows(app, envs, params):
                     entry['usage'] = usage
             if why:
                 entry['error'] = why
-                entry['absent'] = why.startswith('not in production')
+                entry['absent'] = why.startswith(('not in production', 'not deployed to dev yet'))
             entries.append(entry)
         rows.append({'block': block, 'envs': entries, 'combined': llm_combined(entries) if len(envs) > 1 else None})
     return rows
@@ -8130,10 +8131,11 @@ def usage_figures(total):
     """One line of a total's figures (the platform's fields, in words)."""
     tokens = (f"{total.get('input_tokens', 0):,} in ({total.get('cached_tokens', 0):,} cached), "
               f"{total.get('output_tokens', 0):,} out ({total.get('reasoning_tokens', 0):,} reasoning)")
-    extra = [f"{total[k]:,} {label}" for k, label in (('search_queries', 'searches'), ('images', 'images'))
-             if total.get(k)]
+    extra = [f"{total[k]:,} {one if total[k] == 1 else many}"
+             for k, one, many in (('search_queries', 'search', 'searches'), ('images', 'image', 'images')) if total.get(k)]
     failed = f", {total['failed_requests']:,} failed" if total.get('failed_requests') else ''
-    return (f"{total.get('requests', 0):,} calls{failed}; {tokens}" + (f"; {', '.join(extra)}" if extra else '')
+    calls = total.get('requests', 0)
+    return (f"{calls:,} call{'' if calls == 1 else 's'}{failed}; {tokens}" + (f"; {', '.join(extra)}" if extra else '')
             + f"; {money(total.get('cost_usd'))}")
 
 
@@ -8152,18 +8154,39 @@ def print_llm_usage(name, rows, by):
             print(f"    {(u.get('since') or '')[:16].replace('T', ' ')} to {(u.get('until') or '')[:16].replace('T', ' ')}"
                   f" UTC: {usage_figures(u['total'])}")
             if not u.get('complete', True):
-                print(f"    partial: LiteLLM's logs start {(u.get('logs_since') or '?')[:10]}, this key "
-                      f"{(u.get('key_created_at') or '?')[:10]}")
+                print(f"    partial: no figures before {(u.get('logs_since') or '?')[:10]} (LiteLLM's first logged call)")
+            if (u.get('key_created_at') or '') > (u.get('since') or ''):
+                print(f"    counted from {u['key_created_at'][:10]}, when this key was made (an earlier key's calls "
+                      'are not included)')
             for group in u.get('groups') or []:
                 print(f"    {group.get(by) or '?'}: {usage_figures(group)}")
         if row['combined']:
-            print(f"  both: {money(row['combined']['llm_cost_usd'])} this budget period; "
+            print(f"  both: {money(row['combined']['llm_cost_usd'])} this budget period; for the range: "
                   f"{usage_figures(row['combined'])}")
         elif len(row['envs']) > 1 and any('usage' in e for e in row['envs']):
             print('  both: unknown (an environment or a figure could not be read)')
 
 
+def llm_usage_date(text, option):
+    """The datetime of a --since/--until value (as the platform reads it), or a usage error (exit 2)."""
+    if text is None:
+        return None
+    try:
+        if re.fullmatch(r'\d{4}-\d{2}-\d{2}', text):
+            return datetime.datetime.strptime(text, '%Y-%m-%d').replace(tzinfo=datetime.timezone.utc)
+        moment = datetime.datetime.fromisoformat(text.replace('Z', '+00:00'))
+    except ValueError:
+        moment = None
+    if moment is None or moment.tzinfo is None:
+        usage('llm', f'{option} {text!r}: use YYYY-MM-DD (UTC) or an ISO time with a zone, '
+                     'e.g. 2026-11-01 or 2026-11-01T09:00:00-05:00')
+    return moment
+
+
 def cmd_llm(a):
+    since, until = llm_usage_date(a.since, '--since'), llm_usage_date(a.until, '--until')
+    if since and until and since >= until:
+        usage('llm', f'--since {a.since} is not before --until {a.until}')
     params = {'by': a.by, 'since': a.since, 'until': a.until}
     if AGENT_TOKEN:  # the builder: no OpenBao sign-in, its own key only
         if a.env or a.app_flag:
@@ -8179,8 +8202,12 @@ def cmd_llm(a):
         rows = llm_usage_rows(app, (a.env,) if a.env else LLM_USAGE_ENVS, params)
     failed = [e for row in rows for e in row['envs'] if 'error' in e and not e.get('absent')]
     signin = any('magehand login' in e['error'] for e in failed)
-    step = (None if not failed else '`magehand login`, then run it again' if signin
-            else 'tell the owner' if AGENT_TOKEN else 'run it again in a few minutes (what failed is above)')
+    refused = any('answered HTTP 4' in e['error'] for e in failed)
+    undeployed = any(e.get('error', '').startswith('not deployed to dev yet') for row in rows for e in row['envs'])
+    step = ('`magehand login`, then run it again' if signin else 'tell the owner' if failed and AGENT_TOKEN
+            else 'check the options against `magehand help llm`' if refused
+            else 'run it again in a few minutes (what failed is above)' if failed
+            else f'merge the llm block to deploy dev (`magehand app {name}` shows the state)' if undeployed else None)
     if a.json:
         print(json.dumps({'app': name, 'by': a.by, 'blocks': rows, 'next': step}, indent=1))
     else:

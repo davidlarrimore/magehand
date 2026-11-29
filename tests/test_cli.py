@@ -9735,7 +9735,7 @@ class LlmUsage(unittest.TestCase):
         out, _ = self.run_cmd()
         self.assertIn('dev: $1.50 of $5.00 this budget period (resets 2026-12-01)', out)
         self.assertIn('prod: $0.50 of $5.00', out)
-        self.assertIn('both: $2.00 this budget period; 50 calls', out)
+        self.assertIn('both: $2.00 this budget period; for the range: 50 calls', out)
         self.assertTrue(out.rstrip().endswith('next: nothing'))
 
     def test_json_has_the_apis_fields(self):
@@ -9781,8 +9781,27 @@ class LlmUsage(unittest.TestCase):
     def test_no_dev_key_yet(self):
         """A read-only query says why there is no usage, not `run`'s advice to mock the LLM (code review)."""
         with mock.patch.object(magehand, 'no_llm_key', mock.Mock(side_effect=AssertionError('run advice'))):
-            out, _ = self.run_cmd('--env', 'dev', code=1)
-        self.assertIn('no dev key yet, so no usage to read', out)
+            out, _ = self.run_cmd('--env', 'dev')
+        self.assertIn('not deployed to dev yet, so no usage to read', out)
+        self.assertIn('next: merge the llm block to deploy dev (`magehand app demo` shows the state)', out,
+                      'not "run it again": that would not help (developer-experience review)')
+
+    def test_bad_dates_are_usage_errors(self):
+        """Checked here, exit 2: never a call that can't work followed by "run it again" (developer-experience review)."""
+        self.both()
+        for argv in (('--since', '2026-13-01'), ('--since', '2026-11-20T09:00:00'), ('--until', 'yesterday'),
+                     ('--since', '2026-11-20', '--until', '2026-11-10')):
+            with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(io.StringIO()):
+                self.run_cmd(*argv)
+            self.assertEqual(caught.exception.code, 2, argv)
+        self.assertEqual(self.sent, [])
+        self.run_cmd('--since', '2026-11-01T09:00:00-05:00', '--until', '2026-11-02')
+
+    def test_a_refused_option_says_to_check_the_options(self):
+        self.conn('dev', 'sk-test-dev')
+        self.answers['sk-test-dev'] = (400, {'error': 'by: one of kind, model, stage, prompt'})
+        out, _ = self.run_cmd('--env', 'dev', code=1)
+        self.assertIn('next: check the options against `magehand help llm`', out)
 
     def test_several_blocks_separately(self):
         self.services['search'] = {'type': 'llm'}
@@ -9862,9 +9881,11 @@ class LlmUsage(unittest.TestCase):
         body.update(complete=False, logs_since='2026-09-26T20:41:15Z', key_created_at='2026-11-05T16:36:01Z')
         self.answers['sk-test-dev'] = (status, body)
         out, _ = self.run_cmd('--env', 'dev', '--by', 'prompt')
-        self.assertIn('writer-2: 1 calls', out)
         self.assertIn('untagged: 0 calls', out)
-        self.assertIn("partial: LiteLLM's logs start 2026-09-26, this key 2026-11-05", out)
+        self.assertIn("partial: no figures before 2026-09-26 (LiteLLM's first logged call)", out)
+        self.assertIn('counted from 2026-11-05, when this key was made', out,
+                      'a key newer than the range says where its count starts (developer-experience review)')
+        self.assertIn('writer-2: 1 call, 1 failed; 1 in (1 cached), 1 out (1 reasoning); 1 search, 1 image;', out)
 
     def test_another_apps_name_is_refused_in_a_checkout(self):
         real = LlmUsage.real_scoped_app
