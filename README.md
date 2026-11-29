@@ -71,7 +71,7 @@ with examples, and is where the detail lives. `update-agents`, `skill`, `version
 `help` are named only on its `also:` line: you rarely need them.
 
 In OpenClaw's VM (the copy the platform installs and pins), `run`, `dev`,
-`bucket`, `login` and `setup` can't work: it has no container runtime, no
+`bucket`, `llm`, `login` and `setup` can't work (`llm usage` does for the builder: its own key's usage): it has no container runtime, no
 route to OpenBao and no passkey. They exit 1 with why and what does the job
 instead (CI's tests and browser check, or the owner). `doctor` there checks
 only GitHub and the repo, and `app` shows no sign-in line. Nothing OpenClaw
@@ -91,7 +91,7 @@ directory inside it), never from a setting or a file of its own:
 2. The app is `deploy/app.yaml`'s `app:` when it sets a valid name, else REPO.
 
 **In an app checkout, every app command acts on that app only.** `app`,
-`status`, `check`, `release`, `dev`, `run`, `bucket`, `job`, `fetch` and
+`status`, `check`, `release`, `dev`, `run`, `bucket`, `llm`, `job`, `fetch` and
 `icon` refuse another app's name (exit 1), so nothing run in one app's
 directory reaches another app's keys, data, release or deployment. (`check`
 also takes the repo's own name, for a repo whose `app:` names its app
@@ -135,6 +135,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | `magehand check [APP] [--ui]` | Check the app against the platform's rules, `build.yaml` exactly the template's included (before every push; `--ui` runs CI's browser check) |
 | `magehand verify` | Run the platform's static checks on what you'll push, as CI does |
 | `magehand api PATH [--prod]` | Call the app's API on dev or production, as you |
+| `magehand llm usage [--env dev\|prod] [--by kind\|model\|stage\|prompt] [--since D] [--until D]` | The app's LLM tokens and cost from the platform: each llm block, dev and prod apart, the budget and its reset date; a lab agent sees its own key's |
 
 **Ship an app**
 
