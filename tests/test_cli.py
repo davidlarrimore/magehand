@@ -2797,6 +2797,7 @@ class AppNameOverride(unittest.TestCase):
         """Returning early for "no Deployment yet" must not skip the app-name rules."""
         for app_yaml, why in (('app: Lab\nservices: {}\n', 'not an app name'),
                               ('app: litellm\nservices: {}\n', 'reserved'),
+                              ('app: auth\nservices: {}\n', 'reserved'),
                               ('app: lab-dev\nservices: {}\n', 'not an app name'),
                               ('app: lab-fetch\nservices: {}\n', 'not an app name'),
                               ('app: [x\n', 'not valid YAML')):
@@ -3601,7 +3602,8 @@ class New(unittest.TestCase):
 
     def test_bad_and_reserved_names(self):
         self.fake()
-        for name in ('Elvis', '-x', 'a' * 41, 'litellm', 'homelab-apps', 'crawl-fetch'):
+        for name in ('Elvis', '-x', 'a' * 41, 'litellm', 'homelab-apps', 'crawl-fetch',
+                     'auth', 'object-storage', 'files', 'files-dev'):  # homelab-apps' list too (homelab#790)
             with self.assertRaises(SystemExit) as ctx:
                 self.run_new(name)
             self.assertEqual(ctx.exception.code, 2, name)
