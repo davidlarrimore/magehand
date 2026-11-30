@@ -134,7 +134,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | `magehand status [APP] [--watch]` | Where the app is: set up, registered, built, on dev and prod |
 | `magehand check [APP] [--ui]` | Check the app against the platform's rules, `build.yaml` exactly the template's included (before every push; `--ui` runs CI's browser check) |
 | `magehand verify` | Run the platform's static checks on what you'll push, as CI does |
-| `magehand api PATH [--prod]` | Call the app's API on dev or production, as you |
+| `magehand api PATH [--prod]` | Call the app's API on dev or production, as you (a write carries the app's own `Origin`, as a browser's does) |
 | `magehand llm usage [--env dev\|prod] [--by kind\|model\|stage\|prompt] [--since D] [--until D]` | The app's LLM tokens and cost from the platform: each llm block, dev and prod apart, the budget and its reset date; a lab agent sees its own key's |
 
 **Ship an app**
