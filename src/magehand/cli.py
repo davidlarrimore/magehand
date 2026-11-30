@@ -2575,10 +2575,12 @@ OWNER = APPS_REPO.split('/')[0]
 TEMPLATE_REPO = f'{OWNER}/homelab-app-template'
 BOT = 'davidlarrimore-bot'
 APP_NAME = re.compile(r'^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$')  # homelab-apps validate.yaml
-# Platform Applications (homelab-apps validate.yaml) and the platform's own repos.
+# Platform Applications and names (homelab-apps validate.yaml) and the platform's own repos. object-storage, files
+# and files-dev: the bucket broker and the public bucket host; auth: its dev host would be the dev apps' sign-in
+# host (homelab#790).
 RESERVED = {'argocd', 'authentik', 'cloudflared', 'external-secrets', 'ingress', 'kyverno', 'litellm', 'monitoring',
-            'openbao', 'openclaw', 'agent-app-groups', 'homelab', 'homelab-apps', 'homelab-app-template',
-            'homelab-events', 'magehand'}
+            'openbao', 'openclaw', 'agent-app-groups', 'object-storage', 'files', 'files-dev', 'auth',
+            'homelab', 'homelab-apps', 'homelab-app-template', 'homelab-events', 'magehand'}
 
 
 GITHUB_API = 'https://api.github.com/'
