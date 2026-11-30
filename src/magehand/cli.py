@@ -1203,6 +1203,11 @@ def cmd_api(a):
         print(f'magehand: {method} to production: this changes {name}\'s real data, as you', file=sys.stderr)
     # Cloudflare (public production hosts) refuses Python's default User-Agent with a 403.
     headers = dict({'User-Agent': 'magehand'}, **extra)
+    # Apps refuse a write whose Origin isn't their own host (the platform's CSRF rule), and a browser always sends
+    # one: send the app's own, as a browser on its page would (magehand#158). A caller's -H Origin wins.
+    if method not in ('GET', 'HEAD', 'OPTIONS', 'TRACE') and not any(k.lower() == 'origin' for k in extra):
+        where = urllib.parse.urlsplit(url)
+        headers['Origin'] = f'{where.scheme}://{where.netloc}'
     failed = []
     token = api_session_token(failed=failed)[0]
     started = time.monotonic()
@@ -10492,15 +10497,18 @@ def build_parser():
                 'X-authentik-* headers. A sleeping dev app is woken first (its waiting page is never the answer).\n'
                 'The body goes to stdout and a status line to stderr; exit 0 on 2xx/3xx, 1 otherwise (--json\n'
                 'says why: signed_out, asleep, unreachable). Redirects are not followed. In an app\'s checkout it\n'
-                'calls that app only. *.lab hosts need the home network.\n\n'
+                'calls that app only. *.lab hosts need the home network. A write (POST, PUT, PATCH, DELETE)\n'
+                'carries the app\'s own Origin, as a browser on its page would: apps refuse writes without it\n'
+                '(-H "Origin: ..." replaces it).\n\n'
                 'examples:\n  magehand api /api/health\n  magehand api -a career-scout /api/jobs --json\n'
                 "  magehand api /api/items -d '{\"name\": \"x\"}'          POST, JSON\n"
                 '  magehand api /api/items/7 -X DELETE\n'
                 '  magehand api /api/import -d @items.json --prod     production: real data\n\n'
                 'Your own HTTP client (curl, requests, a test suite): `magehand api token` prints the access\n'
                 'token (1h, renewed first so 10+ minutes are left; the same for every app). Send it as\n'
-                '`Authorization: Bearer TOKEN` to the app\'s URL (`magehand app` lists them); get a new one\n'
-                'when it expires. Keep it out of files, logs and commits.\n'
+                '`Authorization: Bearer TOKEN` to the app\'s URL (`magehand app` lists them), and on a write\n'
+                '`Origin: https://APP-HOST` too; get a new token when it expires. Keep it out of files, logs\n'
+                'and commits.\n'
                 '  curl -H "Authorization: Bearer $(magehand api token)" https://APP-dev.lab.davidlarrimore.com/api/x\n'
                 '  magehand api token --json                          {token, expires_at, seconds_left}')
     p.add_argument('path', metavar='PATH', help="the path on the app, from / (with any ?query); or `token`")

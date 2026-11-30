@@ -7015,6 +7015,35 @@ class AppApi(unittest.TestCase):
         self.assertEqual((method, headers['Content-Type'], body), ('POST', 'application/json', b'{"name": "x"}'))
         self.assertEqual(json.loads(out)['status'], 201)
 
+    def test_a_write_sends_the_apps_own_origin(self):  # magehand#158: apps refuse a write with no Origin
+        for argv, method, origin in (
+                (('-d', '{}'), 'POST', 'https://demo-dev.lab.davidlarrimore.com'),
+                (('-X', 'put', '-d', '{}'), 'PUT', 'https://demo-dev.lab.davidlarrimore.com'),
+                (('-X', 'patch', '-d', '{}'), 'PATCH', 'https://demo-dev.lab.davidlarrimore.com'),
+                (('-X', 'delete'), 'DELETE', 'https://demo-dev.lab.davidlarrimore.com'),
+                (('-X', 'post', '-H', 'origin: https://example.com'), 'POST', None)):
+            self.calls, self.replies = [], [(200, {}, b'')]
+            code, _, _ = self.run_main('api', '-a', 'demo', '/api/items', *argv)
+            _, sent, headers, _ = self.calls[0]
+            self.assertEqual((code, sent), (0, method))
+            if origin:
+                self.assertEqual(headers['Origin'], origin)
+            else:  # the caller's own Origin wins, sent once
+                self.assertEqual([(k, v) for k, v in headers.items() if k.lower() == 'origin'],
+                                 [('origin', 'https://example.com')])
+
+    def test_a_write_to_production_sends_its_public_origin(self):
+        self.replies = [(200, {}, b'')]
+        with mock.patch.object(magehand, 'file_at', lambda repo, path, ref: ('demo:\n  exposure: external\n', None)):
+            code, _, _ = self.run_main('api', '-a', 'demo', '/x', '--prod', '-X', 'post')
+        self.assertEqual((code, self.calls[0][2]['Origin']), (0, 'https://demo.davidlarrimore.com'))
+
+    def test_a_read_sends_no_origin(self):
+        for method in ('get', 'head', 'options'):
+            self.calls, self.replies = [], [(200, {}, b'')]
+            self.run_main('api', '-a', 'demo', '/api/items', '-X', method)
+            self.assertFalse(any(k.lower() == 'origin' for k in self.calls[0][2]), method)
+
     def test_a_sleeping_dev_is_woken_not_returned(self):
         waiting = (200, {'Content-Type': 'text/html'}, b'<html><head><title>Sablier</title>')
         self.replies = [waiting, waiting, (200, {}, b'real')]
