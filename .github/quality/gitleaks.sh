@@ -9,8 +9,8 @@
 # - with no pre-commit range (--all-files), also every tracked file at HEAD, export-ignore or not.
 #
 # gitleaks itself: its release binary from GitHub, checked against the sha256 pinned below, kept in
-# ~/.cache/platform-checks (no Go toolchain, no module proxy). To bump: the version and the four sums from the
-# release's gitleaks_<version>_checksums.txt.
+# ~/.cache/platform-checks (no Go toolchain, no module proxy); on the build VM, fetched through its `ci-cache`.
+# To bump: the version and the four sums from the release's gitleaks_<version>_checksums.txt.
 # A false positive: `gitleaks:allow` in a comment on its line, or a `path:rule:line` line in the repo's .gitleaksignore:
 # the fingerprint gitleaks prints without its leading `<commit>:` (that form silences only the commit scan, and a
 # squash merge drops the commit; homelab-apps#561's review).
@@ -34,9 +34,20 @@ cache="${XDG_CACHE_HOME:-$HOME/.cache}/platform-checks/gitleaks-$version-$asset"
 gitleaks="$cache/gitleaks"
 if [ ! -x "$gitleaks" ]; then
   download=$(mktemp -d); scratch+=("$download")
-  # Bounded: a stalled connection must not hold a push open (about 3 minutes at most, retries included).
-  curl -fsSL --connect-timeout 10 --max-time 60 --retry 2 --retry-max-time 150 -o "$download/gitleaks.tar.gz" \
-    "https://github.com/gitleaks/gitleaks/releases/download/v$version/gitleaks_${version}_$asset.tar.gz"
+  url="https://github.com/gitleaks/gitleaks/releases/download/v$version/gitleaks_${version}_$asset.tar.gz"
+  if command -v ci-cache >/dev/null 2>&1; then
+    # On the build VM: its pool's download cache (homelab platform/ci "Download cache"), which serves the file whose
+    # sha256 is $sum or downloads it (retried, signed in to github.com only); still checked below.
+    ci-cache fetch "$sum" "$download/gitleaks.tar.gz" "$url"
+  else
+    # Bounded: a stalled connection must not hold a push open (about 3 minutes at most, retries included).
+    # --retry-all-errors: GitHub's brief "618 jwt:expired" on release downloads isn't one curl retries by itself.
+    # Only where curl has it (7.71+; Ubuntu 20.04 ships 7.68, which would reject the whole command line).
+    all_errors=()
+    if curl --retry-all-errors --version >/dev/null 2>&1; then all_errors=(--retry-all-errors); fi
+    curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 --retry-max-time 150 \
+      ${all_errors[@]+"${all_errors[@]}"} -o "$download/gitleaks.tar.gz" "$url"  # bash 3.2: an empty array under set -u
+  fi
   got=$(sha256 "$download/gitleaks.tar.gz" | cut -d' ' -f1)
   if [ "$got" != "$sum" ]; then
     echo "gitleaks: the download's sha256 is $got, not the pinned $sum: not used" >&2
