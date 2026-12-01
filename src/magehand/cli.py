@@ -938,6 +938,21 @@ def agent_token():
     return (token, left) if isinstance(token, str) and token and left > 0 else (None, 0)
 
 
+def agent_token_problem():
+    """Why there is no agent token, never quoting MAGEHAND_AGENT_TOKEN: it names a file, and a mistake that puts the
+    token itself there would otherwise print a credential (#160)."""
+    value = AGENT_TOKEN.strip()
+    # A JWT (base64url JSON, so 'eyJ', in three parts) or a long opaque string with no path in it.
+    if (value.startswith('eyJ') and value.count('.') == 2) or (os.sep not in value and len(value) > 64):
+        return ('MAGEHAND_AGENT_TOKEN holds what looks like a token itself: it must name the token file the lab '
+                'renews (in an agent\'s VM, /run/homelab-agents/<agent>.json), never the token')
+    if not os.path.isfile(value):
+        return ("the agent's dev token file (the file MAGEHAND_AGENT_TOKEN names) isn't there: the lab writes it every "
+                '5 minutes (homelab-agent-token.timer in its VM); if it stays missing, tell the owner')
+    return ("the agent's dev token is unreadable or expired: the lab replaces it every 5 minutes "
+            '(homelab-agent-token.timer in its VM); if it stays that way, tell the owner')
+
+
 def agent_refuses(command, what):
     """An agent's command that is the owner's alone: exit before anything is sent."""
     if AGENT_TOKEN:
@@ -1041,8 +1056,7 @@ def api_session_token(below=API_RENEW_BELOW, need=0, failed=None):
     if AGENT_TOKEN:
         token, left = agent_token()
         if not token:
-            die(f"the agent's dev token ({AGENT_TOKEN}) is missing or expired: the lab replaces it every 5 minutes "
-                '(homelab-agent-token.timer in its VM); if it stays missing, tell the owner')
+            die(agent_token_problem())
         if left < need:
             die(f"the agent's dev token has only {minutes(left)} left: the lab replaces it (homelab-agent-token.timer); "
                 'try again shortly, and if it stays short, tell the owner')
