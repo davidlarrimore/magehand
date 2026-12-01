@@ -3295,8 +3295,9 @@ def production_steps(repo, production):
         return [f"do:    fix the ruleset '{name}' in the repo's Settings > Rules: only the admin role and {BOT} may "
                 f'create, move or remove the {PRODUCTION_BRANCH} branch (magehand leaves an existing ruleset alone)']
     if production == 'failed':
+        # --host railway: until the register lists the app, a rerun without it would resolve to the lab and skip this.
         return [f"do:    add the ruleset '{name}' (only an admin can): run `magehand new {repo.split('/', 1)[1]} "
-                "--no-clone` again, or add it in Settings > Rules"]
+                "--host railway --no-clone` again, or add it in Settings > Rules"]
     if production == 'unknown':
         return [f"run:   magehand new {repo.split('/', 1)[1]} --no-clone --host railway   # its rulesets could not be "
                 f"read just now: this reads them again and adds '{name}' only if it is missing"]

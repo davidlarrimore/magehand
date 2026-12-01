@@ -10805,6 +10805,10 @@ class NewRailway(unittest.TestCase):
         self.assertIn({'actor_id': 42, 'actor_type': 'User', 'bypass_mode': 'always'}, production[0]['bypass_actors'])
         self.assertIn('production register', report['next'])
 
+    def test_a_failed_production_ruleset_names_the_rerun_with_its_host(self):
+        steps = magehand.production_steps('davidlarrimore/elvis', 'failed')
+        self.assertIn('magehand new elvis --host railway --no-clone', steps[0])
+
     def test_a_lab_app_gets_no_production_ruleset(self):
         self.fake()
         report = self.run_json('elvis', '--no-clone')
