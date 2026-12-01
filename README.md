@@ -122,7 +122,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 
 | Command | What it does |
 | --- | --- |
-| `magehand new REPO` | Create an app's repo for the platform, or repair one |
+| `magehand new REPO` | Create an app's repo for the platform, or repair one (private, the bot with write, the approval and checks rulesets, security alerts on) |
 | `magehand icon set FILE / icon generate` | Set the app's icon (its tile in the app library) |
 
 **Learn the platform and check an app**

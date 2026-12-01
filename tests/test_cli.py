@@ -3191,6 +3191,45 @@ class New(unittest.TestCase):
         self.run_new('elvis')
         self.assertIn(('api', '-X', 'POST', 'repos/davidlarrimore/elvis/rulesets', '--input', '-'), self.calls)
 
+    def test_turns_on_the_security_alerts(self):
+        """Renovate's security PRs read GitHub's alerts, and a new repo starts with them off (cross-spawn,
+        2026-12-01): `new` turns them on (alerts only, never Dependabot's update PRs), also when repairing."""
+        for exists in (None, 'true'):
+            self.calls.clear()
+            self.fake(exists=exists, collaborator=True)
+            saved = magehand.gh_cli
+
+            def gh(*args, saved=saved, **kw):  # alerts off: GitHub's 404
+                if args[:2] == ('api', 'repos/davidlarrimore/elvis/vulnerability-alerts'):
+                    self.calls.append(args)
+                    return 1, '', 'gh: Not Found (HTTP 404)'
+                return saved(*args, **kw)
+            magehand.gh_cli = gh
+            self.run_new('elvis')
+            self.assertIn(('api', '-X', 'PUT', 'repos/davidlarrimore/elvis/vulnerability-alerts'), self.calls)
+            self.assertFalse([c for c in self.calls if 'automated-security-fixes' in ' '.join(c)])
+
+    def test_alerts_it_cannot_turn_on_are_a_step_not_a_failure(self):
+        import contextlib
+        import io
+        self.fake(exists='true', collaborator=True)
+        saved = magehand.gh_cli
+
+        def gh(*args, **kw):
+            if args[:2] == ('api', 'repos/davidlarrimore/elvis/vulnerability-alerts'):
+                return 1, '', 'gh: Not Found (HTTP 404)'
+            if args[:4] == ('api', '-X', 'PUT', 'repos/davidlarrimore/elvis/vulnerability-alerts'):
+                return 1, '', 'gh: Must have admin rights to Repository. (HTTP 403)'
+            return saved(*args, **kw)
+        magehand.gh_cli = gh
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.run_new('elvis', '--no-clone')
+        self.assertIn('could not turn on security alerts', err.getvalue())
+        self.assertEqual(magehand.alerts_steps('davidlarrimore/elvis', 'failed'),
+                         ['run:   gh api -X PUT repos/davidlarrimore/elvis/vulnerability-alerts   '
+                          '# security alerts (only an admin can)'])
+
     def test_a_weakened_ruleset_is_reported_not_called_fine_and_not_changed(self):
         import contextlib
         import io
@@ -4271,6 +4310,42 @@ class RepoConformance(unittest.TestCase):
             state = self.with_gh({'/rulesets': (code, '', err), BOT_PATH: (code, '', err), '': (code, '', err)})
             self.assertEqual((state['ruleset'], state['bot'], state['private']), (None, None, None), err)
 
+    def test_security_alerts_off_only_for_an_admin(self):
+        """GitHub answers 404 for alerts that are off and for an account that may not read the setting: only an
+        admin's 404 is 'off'; anyone else's is unknown, never a false alarm."""
+        off = (1, '', 'gh: Not Found (HTTP 404)')
+
+        def repo(is_admin):  # repos/o/r: private, not archived, and whether this account is an admin
+            def answer(args):
+                return 0, 'main\n' if '.default_branch' in args else f'true\nfalse\n{is_admin}\n', ''
+            return answer
+        state = self.with_gh(dict(self.answers(), **{'': repo('true'), '/vulnerability-alerts': off}))
+        self.assertEqual(state['alerts'], 'off')
+        state = self.with_gh(dict(self.answers(), **{'': repo('true'), '/vulnerability-alerts': (0, '', '')}))
+        self.assertEqual(state['alerts'], 'on')
+        state = self.with_gh(dict(self.answers(), **{'': repo('false'), '/vulnerability-alerts': off}))
+        self.assertIsNone(state['alerts'])
+        unavailable = (1, '', 'gh: Service Unavailable (HTTP 503)')
+        state = self.with_gh(dict(self.answers(), **{'': repo('true'), '/vulnerability-alerts': unavailable}))
+        self.assertIsNone(state['alerts'])  # a failed read is not "off"
+
+    def test_unreadable_alerts_keep_the_repo_stage_from_reading_set_up(self):
+        state = {'bot': 'write', 'ruleset': 'ok', 'ruleset_detail': '', 'checks': 'ok', 'checks_detail': '',
+                 'private': True, 'archived': False, 'alerts': None}
+        with mock.patch.object(magehand, 'repo_state', lambda repo: state), \
+                mock.patch.object(magehand, 'registration_lookup', lambda name: (None, 'x')), \
+                mock.patch.object(magehand, 'github_listing', lambda repo, path: ([], None)):
+            stage = REAL_LIFECYCLE('o/r', 'r')[0]  # the module stubs lifecycle_stages for status tests
+        self.assertEqual(stage['state'], 'unknown')
+        self.assertIn('security alerts', stage['text'])
+        state['alerts'] = 'off'
+        with mock.patch.object(magehand, 'repo_state', lambda repo: state), \
+                mock.patch.object(magehand, 'registration_lookup', lambda name: (None, 'x')), \
+                mock.patch.object(magehand, 'github_listing', lambda repo, path: ([], None)):
+            stage = REAL_LIFECYCLE('o/r', 'r')[0]  # the module stubs lifecycle_stages for status tests
+        self.assertEqual(stage['state'], 'failed')
+        self.assertIn('security alerts are off', stage['text'])
+
     def test_repo_state_without_gh_is_unknown_not_a_crash(self):
         saved = magehand.gh_cli
 
@@ -4314,7 +4389,7 @@ class RepoConformance(unittest.TestCase):
                 setattr(magehand, n, f)
             magehand.urllib.request.urlopen = saved_urlopen
         report = json.loads(out.getvalue())
-        self.assertEqual([c['ok'] for c in report['checks'] if 'elvis' in c['check']], [None] * 4)
+        self.assertEqual([c['ok'] for c in report['checks'] if 'elvis' in c['check']], [None] * 5)  # bot, 2 rulesets, private, alerts
         self.assertEqual(len(calls), 1)  # only the (mocked, failing) OpenBao health probe was attempted
 
 
@@ -7490,7 +7565,7 @@ class Status(unittest.TestCase):
     def lifecycle(self, repo=None, files=('app.yaml', 'base', 'dev'), registered=True, unreadable=None):
         """REAL_LIFECYCLE for demo, with its repo's setup, the deploy/ files on main and registration given."""
         state = dict({'bot': 'write', 'ruleset': 'ok', 'ruleset_detail': '', 'checks': 'ok', 'checks_detail': '',
-                      'private': True, 'archived': False},
+                      'private': True, 'archived': False, 'alerts': 'on'},
                      **(repo or {}))
         main = {'deploy': ['app.yaml'] if 'app.yaml' in files else [],
                 'deploy/base': ['deployment.yaml'] if 'base' in files else [],
