@@ -2069,7 +2069,8 @@ def lifecycle_stages(repo, name):
         (state['bot'] == 'read', f'{BOT} can only read'),
         (state['ruleset'] == 'missing', f"no ruleset '{RULESET['name']}'"),
         (state['checks'] == 'missing', f"no ruleset '{CHECKS_RULESET['name']}' (failing checks don't stop a merge)"),
-        (state['private'] is False, 'it is public')) if bad]
+        (state['private'] is False, 'it is public'),
+        (state.get('alerts') == 'off', "security alerts are off (Renovate's security PRs read them)")) if bad]
     if state['archived']:
         repo_stage = {'state': 'unknown', 'text': 'archived (a retired app)'}
     elif problems:
@@ -3040,6 +3041,44 @@ def ensure_checks(repo):
     return 'failed'
 
 
+# GitHub's security alerts (Dependabot alerts only, never its update PRs: Renovate is the one source of dependency
+# PRs). Renovate's `vulnerabilityAlerts` reads them, transitive lockfile entries included, and opens a fix at once,
+# outside its schedule; with them off an advisory reaches nobody until a scan fails the builds (homelab, cross-spawn,
+# 2026-12-01). A repo starts with them off.
+def ensure_alerts(repo):
+    """Make sure the repo's security alerts are on: 'exists', 'enabled' or 'failed' (a warning, as for the
+    rulesets: only an admin can). Read first, so a re-run changes nothing."""
+    code, _, err = gh_cli('api', f'repos/{repo}/vulnerability-alerts')
+    if code == 0:
+        print(f'{repo}: security alerts already on', file=sys.stderr)
+        return 'exists'
+    code, _, err = gh_cli('api', '-X', 'PUT', f'repos/{repo}/vulnerability-alerts')
+    if code == 0:
+        print(f"{repo}: security alerts on (Renovate's security PRs read them)", file=sys.stderr)
+        return 'enabled'
+    print(f"{repo}: could not turn on security alerts ({err or 'gh api failed'}); a vulnerable dependency gets no "
+          'Renovate fix until a scan fails', file=sys.stderr)
+    return 'failed'
+
+
+def alerts_status(repo, admin):
+    """'on', 'off' or None (can't tell). GitHub answers 404 both for alerts that are off and for an account that may
+    not read the setting, so 'off' only for an admin: never a false alarm."""
+    if not admin:
+        return None
+    code, _, err = gh_probe('api', f'repos/{repo}/vulnerability-alerts')
+    if code == 0:
+        return 'on'
+    return 'off' if 'HTTP 404' in (err or '') else None
+
+
+def alerts_steps(repo, alerts):
+    """What turning on the security alerts leaves you, from ensure_alerts' result."""
+    if alerts == 'failed':
+        return [f'run:   gh api -X PUT repos/{repo}/vulnerability-alerts   # security alerts (only an admin can)']
+    return []
+
+
 # --- the scaffold: a deployable app on day one -----------------------------------------
 # `new` writes these into the repo's checkout when they are missing (never over a file that exists), so the
 # first PR can register the app and create its blocks before any feature code. The app is a small Python
@@ -3485,6 +3524,7 @@ def cmd_new(a):
               '--app-name', file=sys.stderr)
     ruleset = ensure_ruleset(repo)
     checks = ensure_checks(repo)
+    alerts = ensure_alerts(repo)
     unnamed = named in ('failed', 'differs')  # the repo does not say `app: APP`: its app is still the repo's name
     here = not a.dir and current_repo() == repo  # repairing the checkout you are in: no second copy inside it
     cloned = None if a.no_clone or here else clone_repo(repo, dest)
@@ -3535,11 +3575,12 @@ def cmd_new(a):
         print(f'{work}: no scaffold written: deploy/app.yaml on main names another app', file=sys.stderr)
     steps = (new_steps(repo, name, app, dest, named, cloned, wrote) + checks_steps(repo, checks) if created else
              repair_steps(repo, private, bot, ruleset, cloned, dest, app, named, wrote, checks))
+    steps += alerts_steps(repo, alerts)
     if pull:
         steps.insert(0, f'run:   git -C {shell_path(work)} pull   # new committed deploy/app.yaml (`app: {app}`) to main')
     if a.json:
         print(json.dumps({'repo': repo, 'app': app, 'created': created, 'private': private, 'bot': bot,
-                          'ruleset': ruleset, 'checks': checks, 'app_name': named, 'clone': cloned,
+                          'ruleset': ruleset, 'checks': checks, 'alerts': alerts, 'app_name': named, 'clone': cloned,
                           'dir': str(work or dest) if work or cloned in ('cloned', 'exists') else None, 'wrote': wrote,
                           'next': step_text(steps[0]) if steps else None}, indent=1))
     elif created:
@@ -4336,20 +4377,20 @@ def gh_probe(*args):
 def repo_state(repo):
     """{'ruleset': 'ok'|'missing'|'weak'|None, 'ruleset_detail': str, 'checks' and 'checks_detail' (the same,
     for the required checks), 'bot': 'write'|'read'|'invited'|'missing'|None,
-    'private': True|False|None, 'archived': bool}: the repo's approval ruleset, whether OpenClaw's bot can write
+    'private': True|False|None, 'archived': bool, 'alerts': 'on'|'off'|None}: the repo's approval ruleset, whether OpenClaw's bot can write
     to it, and whether it is private (an archived repo, a retired app, is not checked further). None means unknown (no gh, no admin, rate limit, a server or network error), which is not
     the same as a confirmed 'missing' (HTTP 404)."""
-    code, out, _ = gh_probe('api', f'repos/{repo}', '--jq', '.private, .archived')
+    code, out, _ = gh_probe('api', f'repos/{repo}', '--jq', '.private, .archived, .permissions.admin')
     flags = out.split() if code == 0 else []
     private = {'true': True, 'false': False}.get(flags[0]) if flags else None
     if flags[1:2] == ['true']:  # archived: a retired app, nothing to check or repair
         return {'ruleset': None, 'ruleset_detail': '', 'checks': None, 'checks_detail': '', 'bot': None,
-                'private': private, 'archived': True}
+                'private': private, 'archived': True, 'alerts': None}
     ruleset, detail = ruleset_status(repo)
     checks, checks_detail = checks_status(repo)
     bot, _ = bot_access(repo)
     return {'ruleset': ruleset, 'ruleset_detail': detail, 'checks': checks, 'checks_detail': checks_detail,
-            'bot': bot, 'private': private, 'archived': False}
+            'bot': bot, 'private': private, 'archived': False, 'alerts': alerts_status(repo, flags[2:3] == ['true'])}
 
 
 def cmd_doctor(a):
@@ -4428,7 +4469,9 @@ def cmd_doctor(a):
                  if state['checks'] == 'weak' else fix, unread),
                 (f'{repo}: private', state['private'],
                  f'app repos are private: gh repo edit {repo} --visibility private '
-                 '--accept-visibility-change-consequences', unread)):
+                 '--accept-visibility-change-consequences', unread),
+                (f'{repo}: security alerts on', None if state.get('alerts') is None else state['alerts'] == 'on',
+                 f"Renovate's security PRs read them: {fix}", 'could not be read (needs admin)')):
             if value is None:  # pending, or unknown (no gh, no admin, rate limit, network): a note, never a failure
                 results.append({'check': label, 'ok': None, 'hint': note})
                 if not a.json:

@@ -3191,6 +3191,45 @@ class New(unittest.TestCase):
         self.run_new('elvis')
         self.assertIn(('api', '-X', 'POST', 'repos/davidlarrimore/elvis/rulesets', '--input', '-'), self.calls)
 
+    def test_turns_on_the_security_alerts(self):
+        """Renovate's security PRs read GitHub's alerts, and a new repo starts with them off (cross-spawn,
+        2026-12-01): `new` turns them on (alerts only, never Dependabot's update PRs), also when repairing."""
+        for exists in (None, 'true'):
+            self.calls.clear()
+            self.fake(exists=exists, collaborator=True)
+            saved = magehand.gh_cli
+
+            def gh(*args, saved=saved, **kw):  # alerts off: GitHub's 404
+                if args[:2] == ('api', 'repos/davidlarrimore/elvis/vulnerability-alerts'):
+                    self.calls.append(args)
+                    return 1, '', 'gh: Not Found (HTTP 404)'
+                return saved(*args, **kw)
+            magehand.gh_cli = gh
+            self.run_new('elvis')
+            self.assertIn(('api', '-X', 'PUT', 'repos/davidlarrimore/elvis/vulnerability-alerts'), self.calls)
+            self.assertFalse([c for c in self.calls if 'automated-security-fixes' in ' '.join(c)])
+
+    def test_alerts_it_cannot_turn_on_are_a_step_not_a_failure(self):
+        import contextlib
+        import io
+        self.fake(exists='true', collaborator=True)
+        saved = magehand.gh_cli
+
+        def gh(*args, **kw):
+            if args[:2] == ('api', 'repos/davidlarrimore/elvis/vulnerability-alerts'):
+                return 1, '', 'gh: Not Found (HTTP 404)'
+            if args[:4] == ('api', '-X', 'PUT', 'repos/davidlarrimore/elvis/vulnerability-alerts'):
+                return 1, '', 'gh: Must have admin rights to Repository. (HTTP 403)'
+            return saved(*args, **kw)
+        magehand.gh_cli = gh
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.run_new('elvis', '--no-clone')
+        self.assertIn('could not turn on security alerts', err.getvalue())
+        self.assertEqual(magehand.alerts_steps('davidlarrimore/elvis', 'failed'),
+                         ['run:   gh api -X PUT repos/davidlarrimore/elvis/vulnerability-alerts   '
+                          '# security alerts (only an admin can)'])
+
     def test_a_weakened_ruleset_is_reported_not_called_fine_and_not_changed(self):
         import contextlib
         import io
@@ -4271,6 +4310,19 @@ class RepoConformance(unittest.TestCase):
             state = self.with_gh({'/rulesets': (code, '', err), BOT_PATH: (code, '', err), '': (code, '', err)})
             self.assertEqual((state['ruleset'], state['bot'], state['private']), (None, None, None), err)
 
+    def test_security_alerts_off_only_for_an_admin(self):
+        """GitHub answers 404 for alerts that are off and for an account that may not read the setting: only an
+        admin's 404 is 'off'; anyone else's is unknown, never a false alarm."""
+        off = (1, '', 'gh: Not Found (HTTP 404)')
+        admin = lambda args: (0, 'main\n' if '.default_branch' in args else 'true\nfalse\ntrue\n', '')  # noqa: E731
+        state = self.with_gh(dict(self.answers(), **{'': admin, '/vulnerability-alerts': off}))
+        self.assertEqual(state['alerts'], 'off')
+        state = self.with_gh(dict(self.answers(), **{'': admin, '/vulnerability-alerts': (0, '', '')}))
+        self.assertEqual(state['alerts'], 'on')
+        reader = lambda args: (0, 'main\n' if '.default_branch' in args else 'true\nfalse\nfalse\n', '')  # noqa: E731
+        state = self.with_gh(dict(self.answers(), **{'': reader, '/vulnerability-alerts': off}))
+        self.assertIsNone(state['alerts'])
+
     def test_repo_state_without_gh_is_unknown_not_a_crash(self):
         saved = magehand.gh_cli
 
@@ -4314,7 +4366,7 @@ class RepoConformance(unittest.TestCase):
                 setattr(magehand, n, f)
             magehand.urllib.request.urlopen = saved_urlopen
         report = json.loads(out.getvalue())
-        self.assertEqual([c['ok'] for c in report['checks'] if 'elvis' in c['check']], [None] * 4)
+        self.assertEqual([c['ok'] for c in report['checks'] if 'elvis' in c['check']], [None] * 5)  # bot, 2 rulesets, private, alerts
         self.assertEqual(len(calls), 1)  # only the (mocked, failing) OpenBao health probe was attempted
 
 
