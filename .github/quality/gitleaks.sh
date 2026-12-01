@@ -42,8 +42,11 @@ if [ ! -x "$gitleaks" ]; then
   else
     # Bounded: a stalled connection must not hold a push open (about 3 minutes at most, retries included).
     # --retry-all-errors: GitHub's brief "618 jwt:expired" on release downloads isn't one curl retries by itself.
-    curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 --retry-all-errors --retry-max-time 150 \
-      -o "$download/gitleaks.tar.gz" "$url"
+    # Only where curl has it (7.71+; Ubuntu 20.04 ships 7.68, which would reject the whole command line).
+    all_errors=()
+    if curl --retry-all-errors --version >/dev/null 2>&1; then all_errors=(--retry-all-errors); fi
+    curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 2 --retry-max-time 150 \
+      ${all_errors[@]+"${all_errors[@]}"} -o "$download/gitleaks.tar.gz" "$url"  # bash 3.2: an empty array under set -u
   fi
   got=$(sha256 "$download/gitleaks.tar.gz" | cut -d' ' -f1)
   if [ "$got" != "$sum" ]; then
