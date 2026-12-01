@@ -397,11 +397,21 @@ HOST_FIELDS = ('repo', 'project', 'domain', 'dev', 'moving_to')
 RAILWAY_SEE = 'railway'  # the guide's topic for Railway apps
 
 
+HOST_ENTRIES = {}  # host_entry's answers for this run: one read of hosts.json per app per command
+
+
 def host_entry(name):
     """Where app `name` runs, from homelab-apps hosts.json on main (read as catalog.yaml is): {'host': 'lab' or
     'railway', 'repo', 'project', 'domain', 'dev', 'live', 'moving_to', 'listed' (the map names the app),
     'problem' (why the map couldn't be read, else None)}. An app the map doesn't list, a map not published yet
-    and a map that can't be read all mean the lab; 'problem' tells the last apart (check reports it)."""
+    and a map that can't be read all mean the lab; 'problem' tells the last apart (check reports it). Read once
+    per app per run (HOST_ENTRIES): agents call `api` often, and every read counts against GitHub's API budget."""
+    if name not in HOST_ENTRIES:
+        HOST_ENTRIES[name] = read_host_entry(name)
+    return dict(HOST_ENTRIES[name])
+
+
+def read_host_entry(name):
     entry = {'host': 'lab', 'repo': None, 'project': None, 'domain': None, 'dev': None, 'live': False,
              'moving_to': None, 'listed': False, 'problem': None}
     try:
@@ -454,9 +464,14 @@ def railway_layout(entry, local):
     None), the register's host alone decides."""
     if not local:
         return entry['host'] == 'railway'
+    return railway_layout_with(entry, has_base(local))
+
+
+def railway_layout_with(entry, base):
+    """railway_layout for a deploy/ that has Kubernetes manifests in base/ (`base`) or not, wherever it was read."""
     if entry['host'] == 'railway':
-        return not (entry.get('moving_to') == 'lab' and has_base(local))
-    return entry.get('moving_to') == 'railway' and not has_base(local)
+        return not (entry.get('moving_to') == 'lab' and base)
+    return entry.get('moving_to') == 'railway' and not base
 
 
 ENV_VAR = re.compile(r'^[A-Z][A-Z0-9_]*$')
@@ -1265,13 +1280,48 @@ def production_exposure(name):
     return 'external' if entry.get('exposure') == 'external' else 'internal'
 
 
-def api_base(name, prod):
+def api_base(name, prod, entry=None):
+    """The app's base URL: dev's, or production's. A Railway app's (`entry`, its register entry, given only for an
+    app read as a Railway app: railway_now) are its register names: dev's, and production's domain once the owner
+    has made it live."""
+    if entry:
+        if not prod:
+            return railway_url(entry, 'dev') or die(f'{name} runs on Railway and its register entry has no dev name '
+                                                    'yet: tell the owner')
+        if not entry.get('live'):
+            die(f"{name}'s production isn't live yet (the register's live: false until the owner switches it on): "
+                'drop --prod to call dev')
+        return railway_url(entry, 'domain') or die(f'{name} runs on Railway and its register entry has no domain')
     if not prod:
         return f'https://{name}-dev.{LAB}'
     return f'https://{name}.davidlarrimore.com' if production_exposure(name) == 'external' else f'https://{name}.{LAB}'
 
 
 SABLIER_PAGE = re.compile(rb'<title>[^<]*sablier', re.I)  # dev's waiting page while the app wakes (a 200)
+# A sleeping Railway service's first request can get a 502 at each hop (gate, app, database): Railway doesn't queue
+# while it wakes (homelab docs/plans/railway-hosted-apps.md, "Dev"). So a GET is sent again, a few seconds apart,
+# and a write is sent only once dev answers its health path.
+RAILWAY_WAKE_TRIES = 6
+RAILWAY_WAKE_PAUSE = 5  # seconds
+
+
+def railway_wake(base, headers):
+    """GET dev's health path until it answers 2xx (at most RAILWAY_WAKE_TRIES), before a write that must not be sent
+    twice. Returns why it is not awake (None when it is): the write is never sent to an app that has not answered."""
+    why = None
+    for attempt in range(RAILWAY_WAKE_TRIES):
+        try:
+            status = api_call(base + RAILWAY_HEALTH, 'GET', headers, None)[0]
+            why = f'{RAILWAY_HEALTH} answered {status}'
+        except OSError as failed:
+            status, why = 0, f'{RAILWAY_HEALTH} unreachable: {getattr(failed, "reason", failed)}'
+        if 200 <= status < 300:
+            return None
+        if attempt == 0:
+            print(f'magehand: dev is not answering ({why}); waking it...', file=sys.stderr)
+        if attempt + 1 < RAILWAY_WAKE_TRIES:
+            time.sleep(RAILWAY_WAKE_PAUSE)
+    return why
 
 
 def api_body(data):
@@ -1349,7 +1399,9 @@ def cmd_api(a):
             extra['Content-Type'] = 'application/json'
         except ValueError:
             pass
-    base = api_base(name, a.prod)
+    entry = host_entry(name)
+    railway = railway_now(entry, repo_root(name))  # as status and pr watch: an app moving follows its layout
+    base = api_base(name, a.prod, entry if railway else None)
     url = base + a.path
     if urllib.parse.urlsplit(url).netloc != urllib.parse.urlsplit(base).netloc:  # the token goes to the app only
         usage('api', f'{a.path!r} would leave {urllib.parse.urlsplit(base).netloc}')
@@ -1363,7 +1415,9 @@ def cmd_api(a):
         where = urllib.parse.urlsplit(url)
         headers['Origin'] = f'{where.scheme}://{where.netloc}'
     failed = []
-    token = api_session_token(failed=failed)[0]
+    # A Railway app's production signs its own users in (Better Auth): the lab's token is never sent there.
+    sign_in = not (railway and a.prod)
+    token = api_session_token(failed=failed)[0] if sign_in else None
     started = time.monotonic()
     status, got, data, error = 0, {}, b'', None
     if not token and failed:
@@ -1372,7 +1426,7 @@ def cmd_api(a):
               ' (nothing was sent)', file=sys.stderr)
     replayable = method in ('GET', 'HEAD')
     # A write is never sent twice: a redirect can't prove the app didn't run it. So its token is checked first.
-    if not error and not replayable and api_rejected(token):
+    if sign_in and not error and not replayable and api_rejected(token):
         problem = []
         token = api_token(rejected=token, problem=problem)[0]
         if not token:
@@ -1380,8 +1434,15 @@ def cmd_api(a):
             print('magehand: ' + (f"the app-API sign-in can't be renewed right now: {problem[0]}. Try again shortly"
                                   if problem else 'authentik ended the app-API sign-in; run `magehand login`')
                   + ' (nothing was sent)', file=sys.stderr)
-    headers['Authorization'] = f'Bearer {token}'
-    retried = False
+    if sign_in:
+        headers['Authorization'] = f'Bearer {token}'
+    retried, wakes = False, 0
+    if railway and not a.prod and not replayable and not error:
+        why = railway_wake(base, headers)
+        if why:
+            error = 'asleep'
+            print(f'magehand: {name}\'s dev did not wake ({why} after {RAILWAY_WAKE_TRIES} tries); nothing was sent.'
+                  ' Try again shortly', file=sys.stderr)
     deadline = time.monotonic() + a.wait  # from here: checking and renewing the token can't wake the app
     while not error or error == 'waking':
         try:
@@ -1394,7 +1455,7 @@ def cmd_api(a):
             status, got, data, error = 0, {}, b'', 'unreachable'
             print(f'magehand: cannot reach {url}: {why}', file=sys.stderr)
             break
-        if replayable and not retried and forward_auth_refused(status, got):
+        if sign_in and replayable and not retried and forward_auth_refused(status, got):
             retried = True
             problem = []
             fresh = api_token(rejected=token, problem=problem)[0]
@@ -1408,6 +1469,12 @@ def cmd_api(a):
                 print(f"magehand: the app-API sign-in can't be renewed right now: {problem[0]}. Try again shortly",
                       file=sys.stderr)
                 break
+        if railway and not a.prod and replayable and status == 502 and wakes < RAILWAY_WAKE_TRIES:
+            if not wakes:
+                print(f'magehand: {name}\'s dev was asleep (502); waking it...', file=sys.stderr)
+            wakes += 1
+            time.sleep(RAILWAY_WAKE_PAUSE)
+            continue
         asleep = not a.prod and status == 200 and SABLIER_PAGE.search(data[:4096])
         if not asleep:
             break
@@ -1540,6 +1607,8 @@ def cmd_guide(a):
 
 def cmd_app(a):
     app = app_here(scoped_app('app', a.app_flag or a.app))
+    if app.get('host') == 'railway':
+        return railway_app_view(app, a.json)
     name = app['name']
     source = (app['spec'].get('source') or {}).get('repo') or (remote_repo(app['root']) if app['root'] else None)
     deployed = registration(name) if app['root'] else app['spec']
@@ -2199,9 +2268,342 @@ def collect_status(repo, name, cluster=True, ref='main', wake=False):
     return {'app': name, 'repo': repo, 'commit': head, 'subject': subject, 'stages': stages}
 
 
-def lifecycle_stages(repo, name):
-    """Where the app is before main's build and deploy, as status stages: its repo set up for the platform,
-    deploy/ on main, and registered. Each that isn't ok says what to do in `next`."""
+# --- Railway apps: dev and production as Railway reports them to GitHub ---------------
+# Railway's GitHub integration (railway-app[bot]) writes a GitHub Deployment for each deploy, named
+# "<project display name> / <environment>", with the payload {"environmentId": ...}; its statuses link to the
+# project (railway.com/project/<id>/...). The register's project id says which deployments are the app's (the
+# display name changes with a rename, so it is never matched). Within the project, deployments are grouped by
+# environmentId, and the environment's own name, the part after " / " (the platform names them dev and
+# production on every Railway app), says which group is dev and which is production (homelab
+# docs/plans/railway-hosted-apps.md, "The path of a change").
+RAILWAY_BOT = 'railway-app[bot]'
+RAILWAY_PROJECT = re.compile(r'/project/([0-9A-Za-z-]+)')
+RAILWAY_ENVS = ('dev', 'production')
+RAILWAY_HELD = ('pending', 'queued')  # a deploy Railway hasn't started: held for approval, waiting for CI or queued
+HOSTNAME = re.compile(r'^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$')
+
+
+def railway_deployments(repo, project, sha):
+    """([{id, environment_id, env, state, description, at, log}], None) of Railway's GitHub Deployments of `sha`
+    in the register's Railway project `project`, newest first, or (None, why) when GitHub couldn't be read. `env`
+    is the environment's role (dev or production) by its environmentId (railway_env_roles). A deployment is the
+    project's when its latest status links to the project id; one with no status yet (held before it started) when
+    its environmentId is one the project's other deployments link to (railway_project_envs). One whose project
+    can't be told is skipped, never guessed."""
+    if not project:
+        return [], None
+    found, err = gh_query('api', f'repos/{repo}/deployments?sha={sha}&per_page=20')
+    if err:
+        return None, err
+    if not isinstance(found, list):
+        return None, 'GitHub answered with something that is not a list'
+    out, envs = [], {}
+    for d in found:
+        env_id = railway_env_id(d)
+        if not env_id:
+            continue
+        latest, err = railway_latest_status(repo, d)
+        if err:
+            return None, err
+        ids = railway_project_ids(d, latest)
+        if not ids and not latest:  # no status yet: the environment's other deployments say whose it is
+            name = str(d.get('environment') or '')
+            if name not in envs:
+                envs[name], err = railway_project_envs(repo, project, name)
+                if err:
+                    return None, err
+            if env_id not in envs[name]:
+                continue
+        elif project not in ids:
+            continue
+        name = str(d.get('environment') or '')
+        out.append({'id': d.get('id'), 'environment_id': env_id,
+                    'named': name.rsplit(' / ', 1)[-1].strip().lower() if ' / ' in name else None,
+                    'state': latest.get('state') or 'pending', 'description': latest.get('description') or '',
+                    'at': latest.get('created_at') or d.get('created_at'), 'log': latest.get('log_url') or ''})
+    roles = railway_env_roles(out)
+    for d in out:
+        d['env'] = roles.get(d['environment_id'])
+        del d['named']
+    return out, None
+
+
+def railway_env_id(deployment):
+    """The Railway environmentId of one of railway-app[bot]'s GitHub Deployments, or None (anyone else's)."""
+    if not isinstance(deployment, dict) or login_of(deployment.get('creator')) != RAILWAY_BOT:
+        return None
+    payload = deployment.get('payload') if isinstance(deployment.get('payload'), dict) else {}
+    env_id = payload.get('environmentId')
+    return env_id if isinstance(env_id, str) and env_id else None
+
+
+def railway_latest_status(repo, deployment):
+    """({the deployment's latest status} or {} when it has none, None), or (None, why)."""
+    statuses, err = gh_query('api', f'repos/{repo}/deployments/{deployment.get("id")}/statuses?per_page=1')
+    if err:
+        return None, err
+    return (statuses[0] if isinstance(statuses, list) and statuses and isinstance(statuses[0], dict) else {}), None
+
+
+def railway_project_ids(deployment, latest):
+    """The Railway project ids a deployment's latest status links to (and its payload's projectId, if any)."""
+    links = [latest.get('environment_url'), latest.get('log_url'), latest.get('target_url')]
+    ids = {m for link in links for m in RAILWAY_PROJECT.findall(str(link or ''))}
+    payload = deployment.get('payload') if isinstance(deployment.get('payload'), dict) else {}
+    if payload.get('projectId'):
+        ids.add(str(payload['projectId']))
+    return ids
+
+
+def railway_project_envs(repo, project, environment):
+    """({environmentIds of GitHub environment `environment` whose recent deployments link to `project`}, None), or
+    (None, why): what tells a held deploy with no status yet apart from another project's."""
+    if not environment:
+        return set(), None
+    named = urllib.parse.quote(environment, safe='')
+    found, err = gh_query('api', f'repos/{repo}/deployments?environment={named}&per_page=10')
+    if err:
+        return None, err
+    ids = set()
+    for d in found if isinstance(found, list) else []:
+        env_id = railway_env_id(d)
+        if not env_id or env_id in ids:
+            continue
+        latest, err = railway_latest_status(repo, d)
+        if err:
+            return None, err
+        if project in railway_project_ids(d, latest):
+            ids.add(env_id)
+    return ids, None
+
+
+def railway_env_roles(deployments):
+    """{environmentId: 'dev' | 'production'} from the deployments' environment names (the part after " / ")."""
+    roles = {}
+    for d in reversed(deployments):  # oldest first: the newest name wins
+        if d.get('named') in RAILWAY_ENVS:
+            roles[d['environment_id']] = d['named']
+    return roles
+
+
+def railway_env_deploy(deployments, env):
+    """The newest of `deployments` (railway_deployments's) in Railway's environment `env`, or None."""
+    return next((d for d in deployments or [] if d.get('env') == env), None)
+
+
+def railway_stage(stage, env, deploy, sha, held_by):
+    """A status stage for Railway's deploy of commit `sha` in environment `env` (dev or production): running,
+    failed, deploying, or held (reported, not started: `held_by` says what releases it)."""
+    where = f'{env} (Railway)'
+    if deploy is None:
+        return {'stage': stage, 'state': 'pending',
+                'text': f'{where}: no deploy of {sha[:7]} reported yet (Railway starts one when the commit reaches '
+                        f'{"main" if env == "dev" else "the production branch"})'}
+    at, why = clock(deploy['at']), deploy['description']
+    log = f' ({deploy["log"]})' if deploy['log'] else ''
+    if deploy['state'] == 'success':
+        return {'stage': stage, 'state': 'ok', 'text': f'{where}: running {sha[:7]} (Railway, {at})'}
+    if deploy['state'] == 'inactive':  # Railway marks a deploy inactive once a newer one replaces it
+        return {'stage': stage, 'state': 'ok', 'text': f'{where}: ran {sha[:7]}, since replaced by a newer deploy'}
+    if deploy['state'] in ('failure', 'error'):
+        return {'stage': stage, 'state': 'failed',
+                'text': f"{where}: Railway's deploy of {sha[:7]} failed{': ' + why if why else ''}{log}",
+                'next': (f'read the deploy log{log}, fix it, push, then `magehand status --watch`' if env == 'dev' else
+                         "tell the owner: Railway's production deploy failed (Railway keeps the previous one serving)")}
+    if deploy['state'] not in RAILWAY_HELD:  # in_progress, or a state GitHub adds later
+        return {'stage': stage, 'state': 'pending', 'text': f'{where}: deploying {sha[:7]} (Railway, since {at})'}
+    return {'stage': stage, 'state': 'pending', 'held': True,
+            'text': f'{where}: held, {sha[:7]} not deployed yet ({why or "waiting for an approval or for CI"}); '
+                    f'{held_by}'}
+
+
+def branch_head(repo, branch):
+    """(the commit at `branch`, None), (None, None) when the branch doesn't exist, or (None, why)."""
+    code, out, err = gh_probe('api', f'repos/{repo}/git/ref/heads/{branch}', '--jq', '.object.sha')
+    if code == 0 and re.fullmatch(r'[0-9a-f]{40}', (out or '').strip()):
+        return out.strip(), None
+    if code is not None and ('HTTP 404' in (err or '') or 'Not Found' in (err or '')):
+        return None, None
+    return None, err or 'gh failed'
+
+
+def railway_prod_stage(repo, entry):
+    """Production of a Railway app: the owner's latest release, whether the production branch (which Railway's
+    production environment deploys) is at its commit, and Railway's deploy of that commit."""
+    releases, err = gh_query('api', f'repos/{repo}/releases?per_page=20')
+    if err:
+        return query_error('prod', 'the releases', err)
+    tag = (eligible_release(releases) or {}).get('tag_name')
+    if not tag:
+        return {'stage': 'prod', 'state': 'unknown', 'released': False,
+                'text': f"no release yet (the owner's GitHub Release vX.Y.Z moves the {PRODUCTION_BRANCH} branch, "
+                        "which Railway's production deploys)"}
+    compare, err = gh_query('api', f'repos/{repo}/compare/{tag}...main')
+    if err:
+        return query_error('prod', f'the comparison of {tag} with main', err)
+    ahead = compare.get('ahead_by')
+    since = f'  ({ahead} commit{"" if ahead == 1 else "s"} on main since {tag})' if ahead else ''
+    tagged, err = gh_query('api', f'repos/{repo}/commits/{tag}')
+    if err:
+        return query_error('prod', f'the commit of {tag}', err)
+    branch, err = branch_head(repo, PRODUCTION_BRANCH)
+    if err:
+        return query_error('prod', f'the {PRODUCTION_BRANCH} branch', err)
+    base = {'stage': 'prod', 'tag': tag, 'ahead': ahead, 'released': True}
+    if branch != tagged['sha']:
+        return {**base, 'state': 'pending',
+                'text': f'{tag} released ({tagged["sha"][:7]}); the {PRODUCTION_BRANCH} branch is at '
+                        f'{branch[:7] if branch else "nothing yet"}: the platform moves it to the release once its '
+                        f'gates pass, and tells the owner when they fail{since}'}
+    deployments, err = railway_deployments(repo, entry.get('project'), branch)
+    if err:
+        return query_error('prod', "Railway's production deployments", err)
+    stage = railway_stage('prod', 'production', railway_env_deploy(deployments, 'production'), branch,
+                          'the platform approves it once the release gates pass')
+    live = '' if entry.get('live') else (f'; {entry.get("domain") or "its domain"} is not live yet (the owner sets '
+                                         'live: true in the register after checking it)')
+    return {**base, **stage, 'text': f'{tag}: {stage["text"]}{live}{since}'}
+
+
+def railway_collect_status(repo, name, entry, ref='main'):
+    """collect_status for a Railway app: main's build as for a lab app, then Railway's dev deploy of the commit
+    and its post-deploy probe, and production; from GitHub only (no kubectl, no homelab-apps deploy PRs)."""
+    commit, err = gh_query('api', f'repos/{repo}/commits/{ref}')
+    if err:
+        die(f'cannot read {repo} through gh: {err} (is it yours, and are you signed in: `gh auth login`)')
+    head = commit['sha']
+    subject = commit['commit']['message'].splitlines()[0]
+    runs, err = build_runs(repo, head)
+    build = query_error('build', f"{repo}'s Build runs", err) if err else build_stage(runs, head)
+    if not entry.get('project'):
+        missing = {'state': 'error', 'text': f'the production register has no Railway project id for {name}',
+                   'next': f'tell the owner: {name} needs `project:` in its register entry'}
+        deploy, prod = {'stage': 'deploy', **missing}, {'stage': 'prod', **missing}
+    else:
+        deployments, err = railway_deployments(repo, entry['project'], head)
+        deploy = (query_error('deploy', "Railway's deployments (GitHub Deployments)", err) if err else
+                  railway_stage('deploy', 'dev', railway_env_deploy(deployments, 'dev'), head,
+                                "the platform approves it once main's checks are green"))
+        prod = railway_prod_stage(repo, entry)
+    stages = [build, deploy, prod]
+    if deploy['state'] == 'ok':
+        stages.insert(2, post_deploy_stage(repo, head, name))
+    return {'app': name, 'repo': repo, 'commit': head, 'subject': subject, 'stages': stages, 'host': 'railway'}
+
+
+def railway_lifecycle_stages(repo, name, entry):
+    """lifecycle_stages for a Railway app: its repo set up, deploy/app.yaml on main (no Kubernetes files), and
+    its production register entry (a Railway app has no homelab-apps registration)."""
+    names, why = github_listing(repo, DEPLOY)
+    if why:
+        config = {'state': 'error', 'text': f'cannot read {DEPLOY}/ on main ({why})',
+                  'next': f'fix the access problem it names, then `magehand status {name}` again'}
+    elif 'app.yaml' not in names:
+        config = {'state': 'pending', 'text': f'not on main yet: {DEPLOY}/app.yaml',
+                  'next': f'write it (app:, services:, env:; `magehand guide {RAILWAY_SEE}`), `magehand check`, then '
+                          'merge a PR'}
+    elif 'base' in names and entry.get('moving_to') != 'lab':
+        config = {'state': 'failed', 'text': f'{DEPLOY}/base/ on main: a Railway app has no Kubernetes files',
+                  'next': f'remove {DEPLOY}/base/ (`magehand check` lists the rest), then merge a PR'}
+    else:
+        config = {'state': 'ok', 'text': f'{DEPLOY}/app.yaml on main (Railway: no Kubernetes files)'}
+    if not entry.get('project'):
+        register = {'state': 'failed', 'text': 'in the production register (host: railway), without a project id',
+                    'next': f'tell the owner: {name} needs `project:` in its register entry'}
+    else:
+        urls = ', '.join(part for part in (
+            f'dev https://{entry["dev"]}' if entry.get('dev') else 'no dev name yet',
+            f'production https://{entry["domain"]} ' + ('(live)' if entry.get('live') else '(not live yet)')
+            if entry.get('domain') else 'no production domain yet') if part)
+        moving = f'; moving to {entry["moving_to"]}' if entry.get('moving_to') else ''
+        register = {'state': 'ok', 'text': f'in the production register on Railway: {urls}{moving}'}
+    return [repo_setup_stage(repo), {'stage': 'config', **config}, {'stage': 'register', **register}]
+
+
+def railway_now(entry, root=None):
+    """True when the app's dev and production are read as a Railway app's: railway_layout of the checkout at
+    `root` (an app moving either way follows its layout), or the register's host alone outside one."""
+    return railway_layout(entry, deploy_dir(root) if root else None)
+
+
+def railway_url(entry, which):
+    """https://NAME for the register's `dev` or `domain` name of a Railway app, or None when it has none (or the
+    value isn't a plain host name: nothing else may become the host a token is sent to)."""
+    host = (entry or {}).get(which)
+    return f'https://{host}' if isinstance(host, str) and HOSTNAME.match(host) else None
+
+
+def railway_secrets_path(name, prod=False):
+    """Where a Railway app's secrets and settings are kept in OpenBao, one key per variable: apps/<app>-dev/env
+    for dev (and local runs), apps/<app>/env for production (the owner's). The KV path as people write it; the
+    API reads it under apps/data/."""
+    return f'apps/{name}{"" if prod else "-dev"}/env'
+
+
+def railway_openbao_vars(spec):
+    """The variables of deploy/app.yaml's env: whose value is the platform's, kept in OpenBao (a secret, or a
+    setting without a value), {VAR: {'secret': bool, 'optional': bool}} in declaration order."""
+    declared = spec.get('env') if isinstance(spec, dict) and isinstance(spec.get('env'), dict) else {}
+    found = {}
+    for var, item in declared.items():
+        if not isinstance(var, str) or not isinstance(item, dict) or 'from' in item:
+            continue
+        if item.get('secret') is True or (item.get('setting') is True and 'value' not in item):
+            found[var] = {'secret': item.get('secret') is True, 'optional': item.get('optional') is True}
+    return found
+
+
+def railway_app_view(app, as_json):
+    """`magehand app` for a Railway app: its URLs from the register, its blocks and env: (no Kubernetes, no
+    homelab-apps registration)."""
+    name, entry = app['name'], app.get('host_entry') or host_entry(app['name'])
+    source = remote_repo(app['root']) if app['root'] else (entry.get('repo') or name)
+    dev, prod = railway_url(entry, 'dev'), railway_url(entry, 'domain')
+    kept = railway_openbao_vars(app['spec'])
+    step = None if dev else f'tell the owner: {name} needs `dev:` in its production register entry'
+    if as_json:
+        env = []
+        for item in env_plan(app):
+            if item[1] == 'value':
+                env.append({'name': item[0], 'value': item[2]})
+            elif item[1] == 'unknown':
+                env.append({'name': item[0], 'openbao': railway_secrets_path(name),
+                            'secret': (kept.get(item[0]) or {}).get('secret', True)})
+            else:
+                env.append({'name': item[0], 'block': item[1], 'type': item[2], 'key': item[3]})
+        print(json.dumps({'name': name, 'host': 'railway', 'code': f'{OWNER}/{source}', 'deployment': app['where'],
+                          'dev_url': dev, 'prod_url': prod, 'live': entry.get('live') is True,
+                          'moving_to': entry.get('moving_to'), 'project': entry.get('project'),
+                          'port': app_port(app), 'blocks': app['services'], 'env': env, 'next': step}, indent=1))
+        return
+    print(f'{name}  (code: {OWNER}/{source}; runs on Railway; deployment: {app["where"]}/app.yaml)')
+    print(f'  dev:      {dev or "no dev name in the register yet"}  (behind the lab\'s sign-in; asleep when idle)')
+    print(f'  prod:     {prod or "no domain in the register yet"}'
+          + ('' if not prod else '  (live)' if entry.get('live') else '  (not live yet)'))
+    if entry.get('moving_to'):
+        print(f'  moving:   to {entry["moving_to"]} (`magehand host move {entry["moving_to"]}`)')
+    print('Blocks (app.yaml services:):')
+    if not app['services']:
+        print('  none; request one in deploy/app.yaml (`magehand guide blocks`)')
+    for block, svc in app['services'].items():
+        opts = ', '.join(f'{k}={v}' for k, v in (svc or {}).items() if k != 'type')
+        print(f'  {block}: {(svc or {}).get("type")}{"  (" + opts + ")" if opts else ""}')
+    where = railway_secrets_path(name)
+    print(f'Env (deploy/app.yaml env:; locally: magehand run, app port {app_port(app)}):')
+    for item in env_plan(app):
+        if item[1] == 'value':
+            print(f'  {item[0]} = {item[2]}')
+        elif item[1] == 'unknown':
+            what = 'secret' if (kept.get(item[0]) or {}).get('secret', True) else 'setting'
+            print(f'  {item[0]} <- {what} in OpenBao ({where}, key {item[0]}; magehand run reads it when you may)')
+        else:
+            print(f'  {item[0]} <- block {item[1]} ({item[2]}) key {item[3]}')
+    print(next_line(step))
+
+
+def repo_setup_stage(repo):
+    """status's `repo` stage: the app's repo set up for the platform (private, the bot can write, both rulesets,
+    security alerts), with what to do in `next` when it isn't."""
     short = repo.split('/', 1)[1]
     state = repo_state(repo)
     problems = [text for bad, text in (
@@ -2234,6 +2636,13 @@ def lifecycle_stages(repo, name):
     else:
         repo_stage = {'state': 'ok', 'text': f'set up: private, {BOT} can write, main needs an approval and '
                       'green checks'}
+    return {'stage': 'repo', **repo_stage}
+
+
+def lifecycle_stages(repo, name):
+    """Where the app is before main's build and deploy, as status stages: its repo set up for the platform,
+    deploy/ on main, and registered. Each that isn't ok says what to do in `next`."""
+    repo_stage = repo_setup_stage(repo)
     spec, unregistered_why = registration_lookup(name)
     listings = {path: github_listing(repo, path) for path in (DEPLOY, f'{DEPLOY}/base', f'{DEPLOY}/dev')}
     unread = next((f'{path}: {why}' for path, (_, why) in listings.items() if why), None)
@@ -2270,7 +2679,7 @@ def lifecycle_stages(repo, name):
         blocks = ', '.join(f'{b} ({(svc or {}).get("type")})' for b, svc in (spec.get('services') or {}).items())
         zone = f'; fetch zone {name}-fetch-dev' if spec.get('fetch') is True else ''
         register = {'state': 'ok', 'text': f'registered; blocks: {blocks or "none"}{zone}'}
-    return [{'stage': 'repo', **repo_stage}, {'stage': 'config', **config}, {'stage': 'register', **register}]
+    return [repo_stage, {'stage': 'config', **config}, {'stage': 'register', **register}]
 
 
 def status_next(report, failed, done):
@@ -2314,6 +2723,8 @@ def render_status(report):
 
 def code_repo(app):
     """OWNER/NAME of the app's code repo, or exits: an app built in homelab-apps has no main of its own."""
+    if app.get('host') == 'railway':  # its repo is the checkout's, else the register's
+        return f"{OWNER}/{remote_repo(app['root']) if app['root'] else (app['host_entry'].get('repo') or app['name'])}"
     spec = app['spec'].get('source') or {}
     source = spec.get('repo') or (remote_repo(app['root']) if app['root'] else None)
     if not source:
@@ -2323,9 +2734,14 @@ def code_repo(app):
 
 def status_target(name=None):
     """(app name, OWNER/REPO) for status, without loading the app's Deployment: a new app's checkout has none yet,
-    and status is where it learns what's missing."""
+    and status is where it learns what's missing. A Railway app's repo is the register's (hosts.json `repo`, else
+    the app's name) outside its checkout: it has no homelab-apps registration."""
     name = name or current_app()
     root = repo_root(name)
+    entry = host_entry(name)
+    if railway_now(entry, root):
+        source = remote_repo(root) if root else (entry.get('repo') or name)
+        return name, f'{OWNER}/{source}'
     spec, _ = registration_lookup(name)
     source = ((spec or {}).get('source') or {}).get('repo') or (remote_repo(root) if root else None)
     if not source:
@@ -2340,13 +2756,21 @@ def cmd_status(a):
     refresh_workflow()
     deadline = time.monotonic() + a.timeout * 60
     last = None
-    lifecycle, polls, seen = lifecycle_stages(repo, name), 0, None
+    # A Railway app's dev and production are Railway's, read from its GitHub Deployments: no kubectl, no
+    # homelab-apps deploy PRs (homelab docs/plans/railway-hosted-apps.md, "The path of a change").
+    entry = host_entry(name)
+    railway = railway_now(entry, repo_root(name))
+
+    def lifecycle_of():
+        return railway_lifecycle_stages(repo, name, entry) if railway else lifecycle_stages(repo, name)
+    lifecycle, polls, seen = lifecycle_of(), 0, None
     while True:
-        report = collect_status(repo, name, cluster=not a.no_cluster)
+        report = (railway_collect_status(repo, name, entry) if railway else
+                  collect_status(repo, name, cluster=not a.no_cluster))
         # Read again when main moved (a merge can add deploy/prod/ or change the blocks) or while a stage can
         # still change (a registration, an invitation or a repair can land mid-watch).
         if polls and (report['commit'] != seen or any(st['state'] in ('pending', 'failed', 'error') for st in lifecycle)):
-            lifecycle = lifecycle_stages(repo, name)
+            lifecycle = lifecycle_of()
         seen = report['commit']
         report['stages'] = lifecycle + report['stages']
         # Build and deploy count; dev and post-deploy count when readable (unknown is optional).
@@ -2612,9 +3036,14 @@ def read_spec(repo, ref, problems, required):
         return {}
 
 
-def plan_release(repo, name, forced=None, cluster=True, wake=False):
+def plan_release(repo, name, forced=None, cluster=True, wake=False, entry=None):
     """Everything `release` decides, from reads only: {app, repo, commit, previous, version, bump, why,
-    changes, notes, problems, warnings}. A problem is a reason the release would not deploy."""
+    changes, notes, problems, warnings}. A problem is a reason the release would not deploy. A Railway app
+    (`entry`, its register entry, given only for an app read as a Railway app: load_app's host, which an app moving
+    to Railway has once its main has the Railway layout) has no deploy/prod/: its dev is Railway's deploy of the
+    commit. `required` lists the env: secrets and settings production must have (not the optional ones), and
+    `secrets` those of them the last release didn't need."""
+    railway = entry is not None
     problems, warnings = [], []
     commit, err = gh_query('api', f'repos/{repo}/commits/main')
     if err:
@@ -2633,7 +3062,7 @@ def plan_release(repo, name, forced=None, cluster=True, wake=False):
     elif not approved:
         problems.append(f'{name} is not approved for production: add it to homelab platform/prod-apps/apps.yaml '
                         f'(the owner approves that PR; see the guide, "Going to production")')
-    prod_dir, err = file_at(repo, 'deploy/prod', head)
+    prod_dir, err = (True, None) if railway else file_at(repo, 'deploy/prod', head)
     if prod_dir is None:
         problems.append('deploy/prod/ is missing on main (production needs deploy/app.yaml, base/ and prod/)'
                         if not err else f'could not read deploy/prod: {err}')
@@ -2659,6 +3088,10 @@ def plan_release(repo, name, forced=None, cluster=True, wake=False):
         changes.append(classify_change(subject, body))
     new_spec = read_spec(repo, head, problems, required=True)
     removed, added = spec_changes(old_spec, new_spec) if previous else ([], [])
+    before = railway_openbao_vars(old_spec) if previous else {}
+    required = [var for var, kind in railway_openbao_vars(new_spec).items() if not kind['optional']] if railway else []
+    # New names and names promoted from optional: production must have each before the release (a promotion too)
+    secrets = [var for var in required if var not in before or before[var]['optional']]
     bump, why = choose_bump(changes, removed, added, forced) if previous else ('major', 'major: the first release')
     version = next_version(previous, bump)
     if previous and ahead == 0:
@@ -2667,21 +3100,75 @@ def plan_release(repo, name, forced=None, cluster=True, wake=False):
     if ref and not err:
         problems.append(f'the tag {version} already exists (a draft or prerelease?): delete it or pick a bump')
     problems += main_checks_problems(repo, head)
-    # Wake a sleeping dev only for a real release that nothing else already refuses: a dry run stays read-only.
-    stages = {st['stage']: st for st in collect_status(repo, name, cluster, ref=head,
-                                                       wake=wake and not problems)['stages']}
-    for stage in ('build', 'deploy'):
-        if stages[stage]['state'] != 'ok':
-            problems.append(f'{stage} of {head[:7]} is not done: {stages[stage]["text"]}')
-    dev = stages.get('dev')
-    if dev and dev['state'] in ('failed', 'pending'):
-        problems.append(f'dev is not running {head[:7]}: {dev["text"]}')
-    elif not dev or dev['state'] == 'unknown':
-        warnings.append("dev's pods were not read (no kubectl, or --no-cluster): only its deploy PR merged")
+    if railway:  # Railway's dev deploy of this commit, and its probe: the platform's deploy step checks both
+        stages = {st['stage']: st for st in railway_collect_status(repo, name, entry, ref=head)['stages']}
+        for stage in ('build', 'deploy', 'post-deploy'):
+            st = stages.get(stage)
+            if st is None:  # the probe runs once dev has the commit: the deploy's own problem says it hasn't
+                continue
+            if st.get('state') != 'ok':
+                problems.append(f'{"dev" if stage == "deploy" else stage} of {head[:7]} is not done: {st["text"]}')
+    else:
+        # Wake a sleeping dev only for a real release that nothing else already refuses: a dry run stays read-only.
+        stages = {st['stage']: st for st in collect_status(repo, name, cluster, ref=head,
+                                                           wake=wake and not problems)['stages']}
+        for stage in ('build', 'deploy'):
+            if stages[stage]['state'] != 'ok':
+                problems.append(f'{stage} of {head[:7]} is not done: {stages[stage]["text"]}')
+        dev = stages.get('dev')
+        if dev and dev['state'] in ('failed', 'pending'):
+            problems.append(f'dev is not running {head[:7]}: {dev["text"]}')
+        elif not dev or dev['state'] == 'unknown':
+            warnings.append("dev's pods were not read (no kubectl, or --no-cluster): only its deploy PR merged")
     notes = release_notes(repo, previous, version, changes)
-    return {'app': name, 'repo': repo, 'commit': head, 'previous': previous, 'version': version, 'bump': bump,
+    plan = {'app': name, 'repo': repo, 'commit': head, 'previous': previous, 'version': version, 'bump': bump,
             'why': why, 'commits': ahead, 'changes': [{'kind': k, 'pr': n, 'title': t} for k, n, t in changes],
             'notes': notes, 'problems': problems, 'warnings': warnings}
+    if railway:
+        plan.update(host='railway', required=required, secrets=secrets)
+    return plan
+
+
+def railway_stored_keys(name, prod):
+    """(the keys set in OpenBao's path for a Railway app's env, None), or (None, why it can't be read). An empty
+    value counts as unset; a path that doesn't exist yet has no keys."""
+    path = railway_secrets_path(name, prod)
+    token = None if AGENT_TOKEN else saved_token()
+    if not token:
+        return None, 'not signed in (`magehand login`)'
+    status, body = bao('GET', path.replace('/', '/data/', 1), token, soft=True)
+    if status == 404:
+        return set(), None
+    if status == 200:
+        data = ((body or {}).get('data') or {}).get('data')
+        if isinstance(data, dict):
+            return {key for key, value in data.items() if value not in (None, '')}, None
+        return None, f'{path} is not a key-value secret'
+    return None, (f'{OPENBAO} could not be reached' if status == 0 else
+                  f'your sign-in may not read {path} (HTTP {status})' if status in (401, 403) else f'HTTP {status}')
+
+
+def railway_release_secrets(plan):
+    """The release's secrets gate (homelab docs/plans/railway-hosted-apps.md, "A new variable must never be a silent
+    stall"): every required env: secret and setting must be in OpenBao's production path, or the release is
+    refused. When the path can't be read, the ones new since the last release are left for the owner to confirm
+    (plan['secrets']: the question, or --yes); when it can, nothing is asked."""
+    where = railway_secrets_path(plan['app'], prod=True)
+    if not plan.get('required'):
+        plan['secrets'] = []
+        return
+    stored, why = railway_stored_keys(plan['app'], prod=True)
+    if stored is None:
+        if plan['secrets']:
+            plan['warnings'].append(f'OpenBao {where} could not be read ({why}): production needs '
+                                    f'{", ".join(plan["secrets"])} there (new since '
+                                    f'{plan["previous"] or "nothing was released"}); you are asked before it is created')
+        return
+    plan['secrets'] = []
+    missing = [var for var in plan['required'] if var not in stored]
+    if missing:
+        plan['problems'].append(f'production needs {", ".join(missing)} (deploy/app.yaml env:) in OpenBao {where}, '
+                                'which has no value for them: the owner sets them there first')
 
 
 def render_release(plan):
@@ -2696,6 +3183,9 @@ def render_release(plan):
 
 def release_next(plan, refuse, created=False):
     """The next step after a release plan, naming its app (not whatever app the checkout is)."""
+    if created and plan.get('host') == 'railway':
+        return (f'`magehand status {plan["app"]}`: the platform moves the {PRODUCTION_BRANCH} branch to it once its '
+                "gates pass, and Railway deploys production")
     if created:
         return f'`magehand status {plan["app"]}`: the platform deploys it to production within minutes'
     if refuse:
@@ -2710,7 +3200,10 @@ def cmd_release(a):
         usage('release', 'choose one of --major, --minor, --patch')
     forced = 'major' if a.major else 'minor' if a.minor else 'patch' if a.patch else None
     app = app_here(scoped_app('release', a.app_flag or a.app, why='it would release that app to production'))
-    plan = plan_release(code_repo(app), app['name'], forced, cluster=not a.no_cluster, wake=not a.dry_run)
+    plan = plan_release(code_repo(app), app['name'], forced, cluster=not a.no_cluster, wake=not a.dry_run,
+                        entry=app.get('host_entry') if app.get('host') == 'railway' else None)
+    if plan.get('host') == 'railway':
+        railway_release_secrets(plan)
     plan['created'] = False
     refuse = f'not releasing {plan["version"]}: ' + '; '.join(plan['problems']) if plan['problems'] else None
     plan['next'] = release_next(plan, refuse)
@@ -2725,6 +3218,14 @@ def cmd_release(a):
         sys.exit(1 if refuse else 0)
     if not a.json:
         print(render_release(plan))
+    if plan.get('secrets') and not a.yes:  # OpenBao couldn't be read: only the owner knows the new ones are set
+        where = railway_secrets_path(plan['app'], prod=True)
+        if not sys.stdin.isatty():
+            die(f'not a terminal: production needs {", ".join(plan["secrets"])} in OpenBao {where}; once they are '
+                'set, run it again with --yes')
+        if input(f'\nProduction needs {", ".join(plan["secrets"])} in OpenBao {where} (new since '
+                 f'{plan["previous"] or "nothing was released"}). Are they set? [y/N] ').strip().lower() not in ('y', 'yes'):
+            die(f'cancelled; nothing was created. Set them in {where}, then `magehand release {plan["app"]}` again')
     if a.confirm:
         if not sys.stdin.isatty():
             die('not a terminal: drop --confirm (a release that passes every check is created without asking)')
@@ -3721,11 +4222,11 @@ checks:
     })
 
 
-def scaffold(root, app, repo_name, skip=(), host='lab'):
+def scaffold(root, app, repo_name, skip=(), host='lab', dry=False):
     """Write the scaffold's missing files into the checkout at `root` for app `app` (a lab app's, or with
     host='railway' a Railway app's): never over a file that exists, the code only into a repo with no code of its
     own (OWN_CODE), the Kustomize base only when deploy/base/ has no manifests, nothing in `skip`. Returns the
-    paths written (relative)."""
+    paths written (relative); with `dry`, the paths it would write, writing nothing."""
     root = pathlib.Path(root)
     files = RAILWAY_SCAFFOLD_FILES if host == 'railway' else SCAFFOLD_FILES
     skip = set(skip or ())
@@ -3740,12 +4241,14 @@ def scaffold(root, app, repo_name, skip=(), host='lab'):
         path = root / rel
         if rel in skip or path.exists():
             continue
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text.format(**values))
+        if not dry:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text.format(**values))
         written.append(rel)
     icon = root / ICON_PATH
     if f'{DEPLOY}/base/kustomization.yaml' in written and not icon.exists():  # the base lists it
-        icon.write_text(icon_manifest('png', generated_icon(app), generated=True))
+        if not dry:
+            icon.write_text(icon_manifest('png', generated_icon(app), generated=True))
         written.append(ICON_PATH)
     return written
 
@@ -4569,6 +5072,8 @@ def resolve_env(app, container=False):
         env.update(dotenv(pathlib.Path('.magehand.env')))
         env.update({k: v for k, v in os.environ.items() if k in env})
     local, fetched, token = local_state(app['name']), {}, None
+    if app.get('host') == 'railway':
+        env.update(railway_local_secrets(app, [e[0] for e in plan if e[1] == 'unknown'], container))
     for entry in plan:
         if entry[1] in ('value', 'unknown'):
             continue
@@ -4605,6 +5110,35 @@ def resolve_env(app, container=False):
             die(f'{var}: block {block} has no key {key!r} (keys: {", ".join(sorted(fetched[block]))})')
         env[var] = str(fetched[block][key])
     return env
+
+
+def railway_local_secrets(app, names, container):
+    """A Railway app's secrets and settings (deploy/app.yaml env:, kept in OpenBao) for a local run: from OpenBao's
+    dev path (railway_secrets_path) when you are signed in and may read it. Never required: one your shell sets
+    wins on the host (the run inherits it), and one that can't be read stays unset, with a note saying how to set
+    it (an app should start without an optional one, and say which required one is missing)."""
+    wanted = [var for var in names if container or var not in os.environ]
+    if not wanted:
+        return {}
+    path = railway_secrets_path(app['name'])
+    token = None if AGENT_TOKEN else saved_token()
+    status, body = bao('GET', path.replace('/', '/data/', 1), token, soft=True) if token else (None, None)
+    values = {}  # a read that failed (an outage, a refusal) is named below, never taken for "not stored"
+    if status == 200 and isinstance(((body or {}).get('data') or {}).get('data'), dict):
+        values = body['data']['data']
+    found = {var: str(values[var]) for var in wanted if var in values}
+    missing = [var for var in wanted if var not in found]
+    if missing:
+        why = (f"a lab agent can't read {path} yet (the agents' access to dev's test-mode keys is the platform's "
+               'to add)' if AGENT_TOKEN
+               else 'not signed in (`magehand login`)' if not token
+               else f'{OPENBAO} could not be reached' if status == 0
+               else f'{path} does not exist yet (the owner stores it)' if status == 404
+               else f'your sign-in may not read {path} (HTTP {status})' if status in (401, 403)
+               else f'{path} has no key for them' if status == 200 else f'{path}: HTTP {status}')
+        print(f'magehand: left unset: {", ".join(missing)}: {why}; set test values in your shell to run with them',
+              file=sys.stderr)
+    return found
 
 
 def start_proxy(app_port_, who):
@@ -9166,6 +9700,15 @@ def cmd_llm(a):
         refuse_if_managed('llm')
         app = app_here(scoped_app('llm', a.app_flag, why="its keys and budget are that app's"))
         name = app['name']
+        if app.get('host') == 'railway':  # its usage would come through LiteLLM's public route, which has none yet
+            why = f"{name} runs on Railway: its LLM usage isn't available through the lab's public route yet"
+            if a.json:
+                print(json.dumps({'app': name, 'by': a.by, 'blocks': [], 'available': False, 'why': why,
+                                  'next': None}, indent=1))
+            else:
+                print(why)
+                print(next_line(None))
+            return
         if not llm_blocks(app):
             die(f'{name} has no llm block: request one with `type: llm` in deploy/app.yaml '
                 f'(`magehand guide blocks`)')
@@ -10181,6 +10724,49 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
         f'{relabel.lstrip(", ").capitalize() + ", then " if relabel else ""}{again} (it requests the review)'
 
 
+RAILWAY_FOLLOW = 15 * 60  # seconds pr watch follows a Railway app's dev deploy after the merge
+
+
+def railway_merge_follow(repo, app, number, deadline):
+    """After PR `number` merged: for a Railway app (the register's host; while the app moves, the merge commit's
+    layout, read from GitHub), follow Railway's dev deploy of the merge commit (its GitHub Deployments) until it
+    runs or fails, for RAILWAY_FOLLOW at most (and not past the watch's `deadline`), printing each change; returns the last dev stage (railway_stage's: ok, failed, pending with
+    `held` while it waits for an approval, or error). None for a lab app."""
+    entry = host_entry(app)
+    if not entry.get('moving_to') and not railway_now(entry):
+        return None
+    found, err = gh_query('pr', 'view', str(number), '-R', repo, '--json', 'mergeCommit')
+    sha = ((found or {}).get('mergeCommit') or {}).get('oid') if not err else None
+    if not sha:
+        return query_error('deploy', f'the merge commit of PR #{number}', err or 'GitHub has none')
+    if entry.get('moving_to'):  # the merge commit's layout decides, never a local checkout's (main may be stale)
+        listing, err = file_at(repo, 'deploy/base', sha)
+        if err:
+            return query_error('deploy', f'deploy/base at {sha[:7]}', err)
+        try:
+            names = json.loads(listing) if listing else []
+        except ValueError:  # a file, not a directory
+            names = []
+        base = isinstance(names, list) and any(str(f).endswith(('.yaml', '.yml')) for f in names)
+        if not railway_layout_with(entry, base):
+            return None
+    if not entry.get('project'):
+        return {'stage': 'deploy', 'state': 'error', 'text': f'the production register has no Railway project id for '
+                f'{app}', 'next': f'tell the owner: {app} needs `project:` in its register entry'}
+    stop, last = min(deadline, time.monotonic() + RAILWAY_FOLLOW), None
+    while True:
+        deployments, err = railway_deployments(repo, entry['project'], sha)
+        st = (query_error('deploy', "Railway's deployments (GitHub Deployments)", err) if err else
+              railway_stage('deploy', 'dev', railway_env_deploy(deployments, 'dev'), sha,
+                            "the platform approves it once main's checks are green"))
+        if st['text'] != last:
+            print(f'{time.strftime("%H:%M")} dev deploy: {st["text"]}', file=sys.stderr, flush=True)
+            last = st['text']
+        if st['state'] != 'pending' or time.monotonic() + WATCH_POLL > stop:
+            return st
+        time.sleep(WATCH_POLL)
+
+
 def open_threads_of(repo, number, by_bot):
     """[{id, path, line, body, url}] of the PR's unresolved threads opened by OpenClaw (`by_bot`) or by anyone
     else, or None when GitHub can't say."""
@@ -10316,17 +10902,28 @@ def pr_watch(a):
         review = bot_review_of(pr, pr.get('headRefOid')) or owner_verdict(pr, pr.get('headRefOid'))
     threads = (open_threads_of(repo, n, login_of(pr.get('author')) != BOT.lower())
                if result in ('findings', 'merged', 'held', 'reviewed') else [])
+    dev = None
     if result == 'merged':
         app = app_repo_here()
         answer = 'answer and resolve each open thread (AGENTS.md, "Review comments")' if threads else None
         deploy = f'`magehand status {app} --watch` (the build and the dev deploy)' if app else None
+        dev = railway_merge_follow(repo, app, n, deadline) if app else None
+        if dev and dev['state'] == 'failed':
+            result, deploy = 'deploy-failed', dev.get('next')
+        elif dev and dev['state'] == 'ok':
+            deploy = f'`magehand status {app} --watch` (the post-deploy probe on dev)'
+        elif dev and dev['state'] == 'error':
+            deploy = dev.get('next') or f'fix the access problem it names, then `magehand status {app} --watch`'
         step = ', then '.join(s for s in (answer, deploy) if s) or None
     code = 0 if result in WATCH_DONE else 1
     if a.json:
         print(json.dumps({'pr': n, 'url': pr['url'], 'result': result, 'state': last, 'head': pr.get('headRefOid'),
-                          'review': (review or {}).get('body'), 'threads': threads, 'next': step}, indent=1))
+                          'review': (review or {}).get('body'), 'threads': threads,
+                          **({'dev_deploy': dev} if dev else {}), 'next': step}, indent=1))
         sys.exit(code)
     print(f'PR #{n}: {last}' if result != 'timeout' else f'PR #{n}: still waiting after the timeout ({last})')
+    if dev:
+        print(f'dev deploy: {dev["text"]}')
     if review:
         who = login_of(review.get('author'))
         print(f"\n{'OpenClaw' if who == BOT.lower() else who or 'the'}'s review ({pr['url']}):\n\n"
@@ -10894,9 +11491,239 @@ def cmd_job(a):
         job_ls(a, app)
 
 
+# --- host move: change where an app runs, in stages ------------------------------------
+# homelab docs/plans/railway-hosted-apps.md, "Choosing the host, and changing it". The register carries the move: the
+# owner's PR adds moving_to (Start); this opens the PR that gives the repo the destination's scaffold (Build); the
+# owner switches traffic (Switch) and a last register PR finishes it (Finish). Nothing on either host is removed
+# here, and no data moves: the old host keeps serving until the owner switches.
+HOST_MOVE_BRANCH = 'host-move-{host}'
+KUBERNETES_DIRS = ('base', 'dev', 'prod', 'fetch')  # deploy/ directories a Railway app doesn't have
+
+
+def register_move_lines(app, entry, dest):
+    """The lines of `app`'s production register entry the owner's Start PR adds, for a move to `dest`."""
+    lines = [] if entry.get('listed') else [f'{app}:', '  exposure: internal          # a lab app\'s entry needs one']
+    lines.append(f'  moving_to: {dest}')
+    if dest == 'railway':
+        lines += ['  project: <Railway project id>', '  domain: <production host name>',
+                  '  dev: <dev host name>', '  live: false']
+    return lines
+
+
+def lab_env_to_railway(app):
+    """({VAR: deploy/app.yaml env: entry}, notes) from a lab app's Deployment env: a value becomes a setting, a
+    block's Secret key `from: BLOCK.KEY`, any other Secret a secret kept in OpenBao. PORT is Railway's."""
+    env, notes = {}, []
+    for item in app['container'].get('env') or []:
+        var = item.get('name')
+        ref = ((item.get('valueFrom') or {}).get('secretKeyRef')) or {}
+        if not isinstance(var, str):
+            continue
+        if var in RAILWAY_ENV:
+            notes.append(f'{var}: Railway sets it, so env: leaves it out')
+        elif 'value' in item:
+            env[var] = {'setting': True, 'value': str(item['value'])}
+        elif ref:
+            block, _ = block_of(app, ref.get('name'))
+            if block:
+                env[var] = {'from': f'{block}.{ref.get("key")}'}
+            else:
+                # an optional key stays optional: required, Railway's deploy and release would refuse without it
+                env[var] = {'secret': True, **({'optional': True} if ref.get('optional') is True else {})}
+                notes.append(f'{var}: from the Secret {ref.get("name")}: now a secret, kept in OpenBao '
+                             f'{railway_secrets_path(app["name"])} (dev) and {railway_secrets_path(app["name"], True)} '
+                             '(production, the owner)')
+        else:
+            notes.append(f'{var}: neither a value nor a Secret key: declare it in env: by hand')
+    for block, svc in app['services'].items():
+        kind = (svc or {}).get('type')
+        if kind not in RAILWAY_BLOCKS:
+            notes.append(f'block {block} ({kind}): Railway has none (`magehand guide {RAILWAY_SEE}`): replace it '
+                         'before the move finishes')
+    return env, notes
+
+
+def railway_env_to_lab(app):
+    """(Deployment env items, notes) from a Railway app's env:: a block's key maps its Secret, a setting its value;
+    a secret needs an ExternalSecret, which only the owner's OpenBao entry can back."""
+    items, notes = [], []
+    declared = app['spec'].get('env') if isinstance(app['spec'].get('env'), dict) else {}
+    for var, item in declared.items():
+        if not isinstance(item, dict):
+            continue
+        if 'from' in item:
+            block, _, key = str(item['from']).partition('.')
+            kind = (app['services'].get(block) or {}).get('type')
+            secret = SECRET_NAME[kind].format(block) if kind in SECRET_NAME else block
+            items.append({'name': var, 'valueFrom': {'secretKeyRef': {'name': secret, 'key': key}}})
+        elif item.get('setting') is True and 'value' in item:
+            items.append({'name': var, 'value': str(item['value'])})
+        else:
+            notes.append(f'{var}: kept in OpenBao: store it at apps/{app["name"]}-dev/<name> and map it with an '
+                         'ExternalSecret (`magehand guide recipes "Add a secret value"`)')
+    notes.append('the app signs its users in itself on Railway: in the lab, authentik does (`magehand guide '
+                 'search sign-in`), and outbound mail is the outbound-mail block')
+    return items, notes
+
+
+def env_lines(env):
+    """deploy/app.yaml's env: block for {VAR: entry}, one flow mapping per line."""
+    return 'env:\n' + ''.join(f'  {var}: {yaml.safe_dump(item, default_flow_style=True, width=1000).strip()}\n'
+                               for var, item in env.items())
+
+
+def deployment_with_env(text, items):
+    """The scaffold's deployment.yaml with `items` added to the app container's env, after SOURCE_COMMIT."""
+    anchor = '            - name: SOURCE_COMMIT\n              value: unknown\n'
+    block = yaml.safe_dump(items, default_flow_style=False, sort_keys=False, width=1000)
+    return text.replace(anchor, anchor + ''.join(f'            {line}\n' for line in block.splitlines()), 1)
+
+
+def host_move_plan(root, app, entry, dest, dry):
+    """Rewrite the checkout at `root` for host `dest` (or, with `dry`, only say how): {removed: [deploy dirs],
+    written: [files], env: ..., notes: [...]}."""
+    local = deploy_dir(root)
+    repo_name = remote_repo(root) or app
+    if dest == 'railway':
+        loaded = load_app(app, root, entry)
+        env, notes = lab_env_to_railway(loaded)
+        removed = [f'{DEPLOY}/{d}' for d in KUBERNETES_DIRS if (local / d).exists()]
+        written = scaffold(root, app, repo_name, host='railway', dry=True)
+        if not dry:
+            text = (local / 'app.yaml').read_text()
+            if 'env' in loaded['spec']:
+                notes.append(f'{DEPLOY}/app.yaml already has env:, left as it is: check it against the list above')
+            else:
+                (local / 'app.yaml').write_text(text.rstrip('\n') + '\n' + env_lines(env))
+            scaffold(root, app, repo_name, host='railway')
+        return {'removed': removed, 'written': written, 'changed': [f'{DEPLOY}/app.yaml'], 'env': env, 'notes': notes}
+    loaded = load_railway_app(app, local, entry)
+    items, notes = railway_env_to_lab(loaded)
+    written = scaffold(root, app, repo_name, host='lab', dry=True)
+    if not dry:
+        scaffold(root, app, repo_name, host='lab')
+        deployment = pathlib.Path(root) / DEPLOY / 'base' / 'deployment.yaml'
+        if f'{DEPLOY}/base/deployment.yaml' in written and items:
+            deployment.write_text(deployment_with_env(deployment.read_text(), items))
+    return {'removed': [], 'written': written, 'changed': [], 'env': items, 'notes': notes}
+
+
+def host_move_steps(app, entry, dest):
+    """What is left after the scaffold PR: the move's stages, as the plan has them."""
+    old = entry['host']
+    build = ("the platform's Railway reconciler sets up the project (dev behind the lab's sign-in, production); "
+             if dest == 'railway' else 'merging it registers the app in the lab (Argo CD deploys dev); ')
+    switch = ("the owner sets live: true in the register once production is verified on Railway's own address"
+              if dest == 'railway' else "the owner adds the app's tunnel route (exposure) once production is "
+                                        'verified on the lab')
+    frozen = ([f"lab dev: once this merges, main has no deploy/base/, so {app}-dev stays at its last deploy and stops "
+               "following main (the platform's dev deploy reports it until finish); Railway's dev takes over"]
+              if dest == 'railway' and old == 'lab' else [])
+    return frozen + [f'build: merge this PR; {build}cut a release there (`magehand release {app}`). Data moves now, with '
+            "the owner's go-ahead, if production has any (dump and restore, copy the buckets): nothing here moves it",
+            f'switch: {switch}',
+            f'finish: a register PR sets host: {dest} and drops moving_to; the {old} registration goes '
+            + ('(the homelab-apps apps/' + app + '/ PR)' if old == 'lab' else "(the register's Railway fields; "
+               'the Railway project stays until the owner removes it)'),
+            f'leftovers: `homelab app leftovers {app}` lists what is left on {old}; done when it shows only what '
+            'the owner chose to keep'] + ([
+                f"env: an app PR removes the env: block from {DEPLOY}/app.yaml (the lab reads env from "
+                f'{DEPLOY}/base/deployment.yaml). Merge it with the finish register PR, as Railway is retired: Railway '
+                'still reads env: until then, and once moving_to is gone `magehand check` refuses env: on a lab app']
+                if dest == 'lab' else [])
+
+
+def git_step(root, *args):
+    """Run `git -C root ARGS`, or exit saying which step failed and what is left as it was."""
+    out = subprocess.run(['git', '-C', str(root), *args], capture_output=True, text=True)  # nosec B603 B607  # noqa: PLW1510
+    if out.returncode:
+        said = (out.stderr or out.stdout).strip().splitlines()
+        die(f'git {args[0]} failed: {said[-1] if said else "no output"}')
+    return out.stdout.strip()
+
+
+def cmd_host(a):
+    dest = a.to
+    root = checkout_top()
+    app = app_checkout(root) if root else None
+    if not app:
+        die('run `magehand host move` in the app\'s checkout: it rewrites the checkout for the new host')
+    entry = host_entry(app)
+    if entry.get('problem'):
+        die(f'cannot tell where {app} runs: {entry["problem"]}')
+    if entry['host'] == dest:
+        die(f'{app} runs on {dest} already' + (f' (moving to {entry["moving_to"]})' if entry.get('moving_to') else ''))
+    if entry.get('moving_to') != dest:
+        lines = '\n'.join('    ' + line for line in register_move_lines(app, entry, dest))
+        die(f"the production register doesn't say {app} is moving to {dest} yet. The move starts with the owner's "
+            f'homelab PR to platform/prod-apps/apps.yaml, adding to {app}\'s entry:\n{lines}\n'
+            f'Once it merges and the platform publishes it (homelab-apps hosts.json, within minutes), run '
+            f'`magehand host move {dest}` again. Nothing on {entry["host"]} changes until the owner switches')
+    local = deploy_dir(root)
+    if not local:
+        die(f'{root} has no {DEPLOY}/app.yaml: nothing to move')
+    if (dest == 'railway') != has_base(local):
+        die(f'{app}\'s checkout already has {dest}\'s layout ({DEPLOY}/base/ '
+            + ('absent' if dest == 'railway' else 'present') + '): nothing to rewrite (is the move PR merged?)')
+    branch = HOST_MOVE_BRANCH.format(host=dest)
+    steps = host_move_steps(app, entry, dest)
+    if not a.dry_run:
+        if git_out(['status', '--porcelain'], root):
+            die('the checkout has uncommitted changes: commit or stash them first (the move gets a branch of its own)')
+        if git_out(['rev-parse', '--verify', '--quiet', f'refs/heads/{branch}'], root) is not None:
+            die(f'the branch {branch} exists already: finish its PR, or delete it (`git branch -D {branch}`)')
+        git_step(root, 'fetch', '--quiet', 'origin', 'main')
+        git_step(root, 'switch', '--quiet', '-c', branch, 'origin/main')
+        if (dest == 'railway') != has_base(deploy_dir(root)):
+            die(f"main already has {dest}'s layout: nothing to rewrite (the branch {branch} is left, empty)")
+    plan = host_move_plan(root, app, entry, dest, a.dry_run)
+    pr = None
+    if not a.dry_run:
+        if plan['removed']:
+            git_step(root, 'rm', '-r', '--quiet', '--', *plan['removed'])
+        git_step(root, 'add', '--', *plan['changed'], *plan['written'])
+        title = f'Move {app} to {"Railway" if dest == "railway" else "the lab"}: its scaffold (magehand host move)'
+        git_step(root, 'commit', '--quiet', '-m', title)
+        git_step(root, 'push', '--quiet', '-u', 'origin', branch)
+        body = '\n'.join([f'The scaffold for {dest}, from `magehand host move {dest}` (the register says '
+                          f'`moving_to: {dest}`). Nothing on {entry["host"]} is removed and no data moves'
+                          + ('; but once it merges, the lab\'s dev stops following main (it has no deploy/base/)'
+                             if dest == 'railway' else '') + '.', '',
+                          '**Before merging:** `magehand check`, and each note:', '',
+                          *([f'- {note}' for note in plan['notes']] or ['- none']), '', '**After merging:**', '',
+                          *[f'- {step}' for step in steps]])
+        code, out, err = gh_cli('pr', 'create', '--draft', '--base', 'main', '--head', branch, '--title', title,
+                                '--body-file', '-', stdin=body)
+        if code != 0:
+            die(f'the branch {branch} is pushed, but gh could not open the PR: {err}; open it with '
+                f'`gh pr create --draft --head {branch}`')
+        pr = out.strip()
+    step = ('run it without --dry-run' if a.dry_run else
+            f'`magehand check`, fix what it lists on {branch}, push until green, then `magehand pr ready`')
+    if a.json:
+        print(json.dumps({'app': app, 'from': entry['host'], 'to': dest, 'branch': branch, 'dry_run': a.dry_run,
+                          **plan, 'pr': pr, 'steps': steps, 'next': step}, indent=1))
+        return
+    print(f'{app}: {entry["host"]} -> {dest}' + ('  (dry run: nothing written)' if a.dry_run else f'  (branch {branch})'))
+    for rel in plan['removed']:
+        print(f'  remove  {rel}/')
+    for rel in plan['changed']:
+        print(f'  change  {rel}  (env: from the Deployment)')
+    for rel in plan['written']:
+        print(f'  add     {rel}')
+    for note in plan['notes']:
+        print(f'  ! {note}')
+    if pr:
+        print(f'opened {pr} (a draft)')
+    print('Then:')
+    for line in steps:
+        print(f'  {line}')
+    print(next_line(step))
+
+
 # The root help groups commands by task, most used first (each line from the
 # command's short help).
-GROUPS = (('start an app', ('new', 'icon')),
+GROUPS = (('start an app', ('new', 'icon', 'host')),
           ('learn the platform and check an app', ('guide', 'app', 'status', 'check', 'verify', 'api', 'llm')),
           ('ship an app', ('spec', 'pr', 'release', 'job', 'fetch')),
           ('run an app locally', ('run', 'dev', 'bucket', 'runtime', 'login')),
@@ -11025,6 +11852,9 @@ def build_parser():
                 "(deploy/ on main) and\n"
                 "register (the platform registered it). Then main's build, dev deploy and prod, and, when kubectl has\n"
                 'a context, the dev pods and Argo application (read-only `kubectl get`; --no-cluster skips it).\n'
+                "A Railway app (the production register's host): dev and production are Railway's deploys, read\n"
+                "from its GitHub Deployments (held ones too, waiting for the platform's approval), and production\n"
+                "is the production branch against the owner's latest release; no kubectl, no deploy PRs.\n"
                 '--watch waits until the dev deploy (and, when readable, the pods) is done and nothing in the\n'
                 'lifecycle is pending (an invitation, config, registration). Exit 1 on a failed stage, a repo\n'
                 'that is not set up, or a timeout.\n\n'
@@ -11044,6 +11874,11 @@ def build_parser():
                 "without asking (--confirm asks). Refuses unless main's checks and security scan are green, its\n"
                 "image built and scanned, dev runs the commit, the app is approved for production and deploy/prod/\n"
                 "exists. The platform deploys the release; follow it with `status`.\n\n"
+                "A Railway app (the production register's host): dev is Railway's deploy of the commit and its\n"
+                "post-deploy probe, and there is no deploy/prod/. The platform moves the production branch to the\n"
+                "release (magehand doesn't). It refuses while a required env: secret or setting has no value in\n"
+                "OpenBao's production path (apps/APP/env); when your sign-in can't read it, it asks whether the ones\n"
+                "added since the last release are set (--yes: they are).\n\n"
                 'examples:\n  magehand release --dry-run           the version, notes and checks only\n'
                 '  magehand release                     create it when every check passes\n'
                 '  magehand release --minor --confirm   force the bump, ask first')
@@ -11054,7 +11889,9 @@ def build_parser():
     bump.add_argument('--patch', action='store_true', help='release the next patch version whatever the changes')
     p.add_argument('--dry-run', action='store_true', dest='dry_run', help='print the version, notes and checks; create nothing')
     p.add_argument('--confirm', action='store_true', help='ask before creating (default: a release that passes every check is created)')
-    p.add_argument('--yes', action='store_true', help=argparse.SUPPRESS)  # released form: now the default
+    p.add_argument('--yes', action='store_true',
+                   help="a Railway app whose OpenBao production path can't be read: don't ask whether the secrets "
+                        'new in env: are set')
     p.add_argument('--no-cluster', action='store_true', dest='no_cluster',
                    help="don't read the dev pods with kubectl (GitHub only)")
     json_option(p)
@@ -11112,10 +11949,34 @@ def build_parser():
     q.add_argument('-m', '--message', metavar='TEXT', help='the answer')
     q.add_argument('--body-file', metavar='FILE', help='the answer, from a file (quotes and newlines survive)')
     q.add_argument('--json', action='store_true', help='print a JSON object (for scripts and agents)')
-    q = psub.add_parser('watch', help='follow the PR until its review, a failure or the merge, then say what to do')
+    q = psub.add_parser('watch', help='follow the PR until its review, a failure or the merge (for a Railway app, '
+                                      "then Railway's dev deploy of it), then say what to do")
     q.add_argument('number', nargs='?', type=int, metavar='N', help='the PR (default: the PR of this branch)')
     q.add_argument('--timeout', type=int, metavar='MIN', help=f'stop waiting after MIN minutes (default {WATCH_TIMEOUT})')
     q.add_argument('--json', action='store_true', help='print a JSON object (for scripts and agents)')
+    p = command('host', cmd_host, 'move an app between the lab and Railway, in stages',
+                "move an app to another host (the lab or Railway): the repo's PR for the destination's scaffold",
+                "Where an app runs is its production register entry (homelab platform/prod-apps/apps.yaml). A move\n"
+                "goes in stages, and nothing is removed from the old host until the owner switches traffic:\n"
+                "  1. start:  the owner's register PR adds moving_to: HOST (this prints it when it is missing)\n"
+                "  2. build:  `host move HOST` opens the PR with the destination's scaffold (this command)\n"
+                "  3. switch: the owner turns the destination on (live: true, or the tunnel route)\n"
+                "  4. finish: a register PR sets host: HOST and drops moving_to; `homelab app leftovers APP`;\n"
+                "     to the lab, an app PR with it removes deploy/app.yaml's env: (Railway reads it until then)\n\n"
+                "Run it in the app's checkout, with no uncommitted changes: it makes the branch host-move-HOST\n"
+                "from main, rewrites deploy/ for HOST, commits, pushes and opens a draft PR. To Railway: deploy/base,\n"
+                "dev, prod and fetch go, and deploy/app.yaml gets env: from the Deployment's env. To the lab: the\n"
+                "lab's deploy/base and dev/ are added with env: mapped into the Deployment. It lists what it can't\n"
+                "convert (secrets, blocks the other host has none of). It never deletes data or anything outside\n"
+                "the repo. Merging the PR changes what main deploys: to Railway, the lab's dev stays at its last\n"
+                "deploy and stops following main (main has no deploy/base/); to the lab, main registers lab dev.\n\n"
+                'examples:\n  magehand host move railway --dry-run\n  magehand host move railway\n'
+                '  magehand host move lab --json')
+    hsub = p.add_subparsers(dest='host_action', metavar='ACTION', required=True, parser_class=Parser)
+    q = hsub.add_parser('move', help="open the PR that gives the app's repo the destination's scaffold")
+    q.add_argument('to', choices=HOSTS, metavar='HOST', help='where the app is moving: lab or railway')
+    q.add_argument('--dry-run', action='store_true', dest='dry_run', help='say what it would change; change nothing')
+    q.add_argument('--json', action='store_true', help='print JSON (for scripts and agents)')
     p = command('job', cmd_job, 'add, remove and list scheduled jobs (CronJobs)', "add, remove or list the app's scheduled jobs: CronJobs in its deploy/base that run its image with another command",
                 'A job is the app\'s own image run on a schedule with another command and the Deployment\'s env (its\n'
                 'blocks, keys and settings), in a fresh pod that exits when the command does. `add` writes\n'
@@ -11284,6 +12145,9 @@ def build_parser():
                 'calls that app only. *.lab hosts need the home network. A write (POST, PUT, PATCH, DELETE)\n'
                 'carries the app\'s own Origin, as a browser on its page would: apps refuse writes without it\n'
                 '(-H "Origin: ..." replaces it).\n\n'
+                "A Railway app (the production register's host): its register names, dev behind the lab's\n"
+                "sign-in as above; a sleeping dev's 502 is retried (a write waits for its health path first);\n"
+                '--prod only once production is live, and without your lab token (the app signs users in).\n\n'
                 'examples:\n  magehand api /api/health\n  magehand api -a career-scout /api/jobs --json\n'
                 "  magehand api /api/items -d '{\"name\": \"x\"}'          POST, JSON\n"
                 '  magehand api /api/items/7 -X DELETE\n'

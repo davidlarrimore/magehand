@@ -10,7 +10,8 @@
   scoped exceptions: `magehand login` and `api` talk to authentik's sign-in
   host (`MAGEHAND_AUTHENTIK`) for the app-API tokens, and `magehand api`
   calls the app's own public production host when it is `exposure:
-  external`. And one more: `magehand bucket` talks to the S3 endpoint the platform
+  external`, and for a Railway app its register names (`dev`, and `domain`
+  once `live`; the lab's token goes to dev only). And one more: `magehand bucket` talks to the S3 endpoint the platform
   hands the app for *its own* bucket (R2 for dev and prod, the local
   Garage for `--env local`), because that is where the app's data is.
   `setup`, `upgrade` and `skill --install` download the pinned design skills
@@ -60,6 +61,11 @@
   `check`, `verify`, `new` and the Claude Code session hook: the guide's
   workflow page, never written through a symlink or over a committed file;
   homelab#743), and
+  `magehand host move HOST`, only once the production register says
+  `moving_to: HOST`, which in the app's clean checkout makes the branch
+  `host-move-HOST` from main, rewrites deploy/ for that host (removing the
+  other host's deploy/ files, never data), commits, pushes it and opens a
+  draft PR as whoever `gh` is signed in as, and
   `magehand bucket cp` / `sync`, which put objects into that app's own
   bucket only (the app of the checkout you are in; `--app` may only name it), on an explicit command, with the keys of the environment
   asked for (`--env prod` writes production data), and never delete.

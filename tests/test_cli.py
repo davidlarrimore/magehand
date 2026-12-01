@@ -10365,9 +10365,24 @@ def host_map(**apps):
 class HostLookup(unittest.TestCase):
     """Where an app runs: homelab-apps hosts.json on main (the production register, published by OpenClaw)."""
 
+    def setUp(self):
+        magehand.HOST_ENTRIES.clear()
+        self.addCleanup(magehand.HOST_ENTRIES.clear)
+
     def lookup(self, text, name='demo'):
+        magehand.HOST_ENTRIES.clear()
         with mock.patch.object(magehand, 'github_file', lambda repo, path, required=True: text):
             return HOST_ENTRY(name)
+
+    def test_read_once_per_app_per_run(self):
+        reads = []
+        with mock.patch.object(magehand, 'github_file',
+                               lambda repo, path, required=True: reads.append(path) or host_map(demo={})):
+            first = HOST_ENTRY('demo')
+            first['host'] = 'changed'  # a caller's copy: never the remembered answer
+            self.assertEqual(HOST_ENTRY('demo')['host'], 'railway')
+            HOST_ENTRY('other')
+        self.assertEqual(reads, [magehand.HOSTS_FILE] * 2)
 
     def test_an_app_the_map_does_not_list_or_no_map_yet_is_a_lab_app(self):
         for text in (None, '', host_map(other={})):
@@ -10391,6 +10406,7 @@ class HostLookup(unittest.TestCase):
 
         def no_access(*_a, **_k):
             magehand.die('no GitHub access: run `gh auth login`')
+        magehand.HOST_ENTRIES.clear()
         with mock.patch.object(magehand, 'github_file', no_access):
             entry = HOST_ENTRY('demo')
         self.assertEqual((entry['host'], entry['problem']), ('lab', 'no GitHub access: run `gh auth login`'))
@@ -10399,6 +10415,7 @@ class HostLookup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as apps, mock.patch.object(magehand, 'APPS_DIR', apps):
             self.assertEqual(HOST_ENTRY('demo')['host'], 'lab')  # not published yet
             pathlib.Path(apps, 'hosts.json').write_text(host_map(demo={}))
+            magehand.HOST_ENTRIES.clear()
             self.assertEqual(HOST_ENTRY('demo')['host'], 'railway')
 
     def test_which_layout_is_read(self):
@@ -10878,3 +10895,635 @@ class DoctorRailway(unittest.TestCase):
     def test_a_lab_app_is_not_asked_for_it(self):
         code, report, seen = self.doctor(LAB_ENTRY, ('missing', ''))
         self.assertEqual((code, seen), (0, []))
+
+
+SHA = 'c' * 40
+
+
+def railway_deploy(number, env_id, name='Shop / dev', creator='railway-app[bot]'):
+    return {'id': number, 'creator': {'login': creator}, 'environment': name, 'payload': {'environmentId': env_id},
+            'created_at': '2026-12-01T10:00:00Z'}
+
+
+def railway_status(state, project='0000', env_id='env-dev'):
+    return {'state': state, 'created_at': '2026-12-01T10:01:00Z', 'description': '',
+            'environment_url': f'https://railway.com/project/{project}/service/s?environmentId={env_id}',
+            'log_url': f'https://railway.com/project/{project}/service/s/logs'}
+
+
+class FakeGitHub:
+    """gh_query over a dict of API paths (a value may be a callable of the path's query)."""
+
+    def __init__(self, answers):
+        self.answers, self.asked = answers, []
+
+    def __call__(self, *args):
+        self.asked.append(args)
+        key = args[1] if args[0] == 'api' else args
+        for path, answer in self.answers.items():
+            if key == path or (isinstance(key, str) and key.split('?')[0] == path and path.endswith('/deployments')):
+                return (answer(key) if callable(answer) else answer), None
+        return None, f'HTTP 404: {key}'
+
+
+class RailwayDeployments(unittest.TestCase):
+    """A Railway app's dev and production, read from railway-app[bot]'s GitHub Deployments, matched on the register's
+    project id (never the display name) and environmentId."""
+
+    def github(self, deployments, statuses, by_env=None):
+        answers = {'repos/o/shop/deployments': lambda q: (by_env or {}).get(q, deployments) if 'environment=' in q
+                   else deployments}
+        for number, found in statuses.items():
+            answers[f'repos/o/shop/deployments/{number}/statuses?per_page=1'] = found
+        return FakeGitHub(answers)
+
+    def test_matched_on_the_project_id_with_roles_from_the_environment(self):
+        deployments = [railway_deploy(3, 'env-x', 'Other / dev'), railway_deploy(2, 'env-dev', 'Renamed / dev'),
+                       railway_deploy(1, 'env-dev', 'Shop / dev', creator='someone'),
+                       railway_deploy(4, 'env-prod', 'Renamed / production')]
+        fake = self.github(deployments, {3: [railway_status('success', project='9999')], 2: [railway_status('success')],
+                                         4: [railway_status('failure', env_id='env-prod')]})
+        with mock.patch.object(magehand, 'gh_query', fake):
+            found, err = magehand.railway_deployments('o/shop', '0000', SHA)
+        self.assertIsNone(err)
+        self.assertEqual([(d['id'], d['env'], d['state']) for d in found], [(2, 'dev', 'success'),
+                                                                            (4, 'production', 'failure')])
+        self.assertEqual(magehand.railway_env_deploy(found, 'production')['id'], 4)
+
+    def test_a_held_deploy_without_a_status_is_the_projects_by_its_environment(self):
+        held = railway_deploy(7, 'env-dev', 'Shop / dev')
+        other = railway_deploy(8, 'env-y', 'Shop / dev')  # another project's environment of the same name
+        earlier = railway_deploy(5, 'env-dev', 'Shop / dev')
+        fake = self.github([held, other], {7: [], 8: [], 5: [railway_status('inactive')]},
+                           by_env={'repos/o/shop/deployments?environment=Shop%20%2F%20dev&per_page=10': [earlier]})
+        with mock.patch.object(magehand, 'gh_query', fake):
+            found, err = magehand.railway_deployments('o/shop', '0000', SHA)
+        self.assertEqual([(d['id'], d['env'], d['state']) for d in found], [(7, 'dev', 'pending')])
+        stage = magehand.railway_stage('deploy', 'dev', found[0], SHA, 'the platform approves it')
+        self.assertEqual((stage['state'], stage.get('held')), ('pending', True))
+        self.assertIn('held', stage['text'])
+
+    def test_a_read_that_fails_is_an_error_not_nothing(self):
+        with mock.patch.object(magehand, 'gh_query', lambda *a: (None, 'HTTP 502')):
+            self.assertEqual(magehand.railway_deployments('o/shop', '0000', SHA), (None, 'HTTP 502'))
+        self.assertEqual(magehand.railway_deployments('o/shop', None, SHA), ([], None))
+
+    def test_stages(self):
+        stage = magehand.railway_stage
+        ok = {'state': 'success', 'at': '2026-12-01T10:01:00Z', 'description': '', 'log': ''}
+        self.assertEqual(stage('deploy', 'dev', ok, SHA, '')['state'], 'ok')
+        self.assertEqual(stage('deploy', 'dev', None, SHA, '')['state'], 'pending')
+        failed = stage('deploy', 'dev', dict(ok, state='failure', log='https://railway.com/l'), SHA, '')
+        self.assertEqual(failed['state'], 'failed')
+        self.assertIn('https://railway.com/l', failed['next'])
+        self.assertNotIn('held', stage('deploy', 'dev', dict(ok, state='in_progress'), SHA, ''))
+
+    def test_production_follows_the_branch_against_the_latest_release(self):
+        tagged = 'a' * 40
+        answers = {'repos/o/shop/releases?per_page=20': [{'tag_name': 'v1.0.0', 'author': {'login': magehand.OWNER}}],
+                   'repos/o/shop/compare/v1.0.0...main': {'ahead_by': 2},
+                   'repos/o/shop/commits/v1.0.0': {'sha': tagged}}
+        entry = dict(RAILWAY_ENTRY)
+        with mock.patch.object(magehand, 'gh_query', FakeGitHub(answers)), \
+                mock.patch.object(magehand, 'branch_head', lambda repo, branch: ('b' * 40, None)):
+            stage = magehand.railway_prod_stage('o/shop', entry)
+        self.assertEqual(stage['state'], 'pending')
+        self.assertIn('the production branch is at bbbbbbb', stage['text'])
+        deploys = [{'env': 'production', 'state': 'success', 'at': '2026-12-01T10:01:00Z', 'description': '',
+                    'log': ''}]
+        with mock.patch.object(magehand, 'gh_query', FakeGitHub(answers)), \
+                mock.patch.object(magehand, 'branch_head', lambda repo, branch: (tagged, None)), \
+                mock.patch.object(magehand, 'railway_deployments', lambda repo, project, sha: (deploys, None)):
+            stage = magehand.railway_prod_stage('o/shop', entry)
+        self.assertEqual((stage['state'], stage['ahead']), ('ok', 2))
+        self.assertIn('shop.example.com is not live yet', stage['text'])
+
+
+class RailwayCommands(unittest.TestCase):
+    """status, app, api, run, release, pr watch, llm and host move for a Railway app; lab apps as before."""
+
+    def setUp(self):
+        self.entry = dict(RAILWAY_ENTRY)
+        patch = mock.patch.object(magehand, 'host_entry', lambda name: dict(self.entry))
+        patch.start()
+        self.addCleanup(patch.stop)
+        sleep = mock.patch.object(magehand.time, 'sleep', lambda s: None)
+        sleep.start()
+        self.addCleanup(sleep.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+
+    def railway_repo(self):
+        (self.root / 'deploy').mkdir(parents=True, exist_ok=True)
+        (self.root / 'deploy/app.yaml').write_text(RAILWAY_APP)
+        return self.root
+
+    run_main = AppApi.run_main
+
+    def test_status_reads_a_railway_app_outside_its_checkout_from_the_register(self):
+        self.entry['repo'] = 'shop-site'
+        with mock.patch.object(magehand, 'repo_root', lambda name: None), \
+                mock.patch.object(magehand, 'registration_lookup', lambda name: self.fail('read homelab-apps')):
+            self.assertEqual(magehand.status_target('shop'), ('shop', 'davidlarrimore/shop-site'))
+
+    def test_status_of_a_railway_app_has_no_cluster_stages(self):
+        def collect(repo, name, entry, ref='main'):
+            return {'app': name, 'repo': repo, 'commit': SHA, 'subject': 's', 'host': 'railway', 'stages': [
+                {'stage': 'build', 'state': 'ok', 'text': 'built'},
+                {'stage': 'deploy', 'state': 'pending', 'held': True, 'text': 'dev (Railway): held'},
+                {'stage': 'prod', 'state': 'unknown', 'released': False, 'text': 'no release yet'}]}
+        with mock.patch.object(magehand, 'status_target', lambda name: ('shop', 'davidlarrimore/shop')), \
+                mock.patch.object(magehand, 'scoped_app', lambda *a, **k: 'shop'), \
+                mock.patch.object(magehand, 'repo_root', lambda name: None), \
+                mock.patch.object(magehand, 'railway_lifecycle_stages', lambda repo, name, entry: []), \
+                mock.patch.object(magehand, 'railway_collect_status', collect), \
+                mock.patch.object(magehand, 'collect_status', lambda *a, **k: self.fail('lab status')), \
+                mock.patch.object(magehand, 'kubectl_json', lambda *a, **k: self.fail('kubectl')):
+            code, out, _ = self.run_main('status', 'shop')
+        self.assertEqual(code, 0)
+        self.assertIn('dev (Railway): held', out)
+        self.assertIn('next: `magehand status shop --watch`', out)
+
+    def test_app_shows_the_register_urls(self):
+        self.railway_repo()
+        app = magehand.load_railway_app('shop', self.root / 'deploy', self.entry)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(magehand, 'remote_repo', lambda root=None: 'shop'):
+            magehand.railway_app_view(app, False)
+        text = out.getvalue()
+        self.assertIn('dev:      https://dev.shop.example.com', text)
+        self.assertIn('https://shop.example.com  (not live yet)', text)
+        self.assertIn('SESSION_SECRET <- secret in OpenBao (apps/shop-dev/env', text)
+        self.assertNotIn('lab.davidlarrimore.com', text)
+
+    def api(self, *argv, replies):
+        calls = []
+
+        def call(url, method, headers, body):
+            calls.append((url, method, dict(headers)))
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+        with mock.patch.object(magehand, 'api_session_token', lambda below=300, need=0, failed=None: ('tok', 3000)), \
+                mock.patch.object(magehand, 'app_checkout', lambda root=None: None), \
+                mock.patch.object(magehand, 'api_rejected', lambda token: False), \
+                mock.patch.object(magehand, 'api_call', call):
+            code, out, err = self.run_main('api', '-a', 'shop', *argv)
+        return code, out, err, calls
+
+    def test_api_calls_dev_by_its_register_name_and_retries_a_sleeping_502(self):
+        code, out, err, calls = self.api('/api/x', replies=[(502, {}, b'')] * 2 + [(200, {}, b'ok')])
+        self.assertEqual(code, 0)
+        self.assertEqual([c[0] for c in calls], ['https://dev.shop.example.com/api/x'] * 3)
+        self.assertEqual(calls[0][2]['Authorization'], 'Bearer tok')
+        self.assertIn('asleep (502)', err)
+
+    def test_a_write_waits_for_the_health_path_and_is_sent_once(self):
+        code, _, _, calls = self.api('/api/x', '-d', '{}', replies=[(502, {}, b''), (200, {}, b'ok'),
+                                                                    (502, {}, b'')])
+        self.assertEqual(code, 1)  # the write's own 502 is reported, never sent again
+        self.assertEqual([(c[0], c[1]) for c in calls], [('https://dev.shop.example.com/healthz', 'GET')] * 2
+                         + [('https://dev.shop.example.com/api/x', 'POST')])
+
+    def test_a_write_is_never_sent_when_the_app_does_not_wake(self):
+        for failure in ((502, {}, b''), (503, {}, b''), OSError('connection refused')):
+            with self.subTest(failure=failure), mock.patch.object(magehand.time, 'sleep', lambda s: None):
+                code, out, err, calls = self.api('/api/x', '-d', '{}', '--json',
+                                                 replies=[failure] * magehand.RAILWAY_WAKE_TRIES)
+                self.assertEqual(code, 1)
+                self.assertEqual([(c[0], c[1]) for c in calls],
+                                 [('https://dev.shop.example.com/healthz', 'GET')] * magehand.RAILWAY_WAKE_TRIES)
+                self.assertIn('nothing was sent', err)
+                self.assertEqual(json.loads(out)['error'], 'asleep')
+
+    def test_production_only_once_live_and_without_the_lab_token(self):
+        code, _, err, calls = self.api('/api/x', '--prod', replies=[])
+        self.assertEqual((code, calls), (1, []))
+        self.assertIn("production isn't live yet", err)
+        self.entry['live'] = True
+        code, _, _, calls = self.api('/api/x', '--prod', replies=[(200, {}, b'ok')])
+        self.assertEqual((code, calls[0][0]), (0, 'https://shop.example.com/api/x'))
+        self.assertNotIn('Authorization', calls[0][2])
+
+    def test_an_app_moving_to_railway_follows_its_layout_as_status_does(self):
+        self.entry = dict(RailwayRelease.MOVING)
+        with mock.patch.object(magehand, 'repo_root', lambda name: self.railway_repo()):
+            calls = self.api('/x', replies=[(200, {}, b'ok')])[3]
+        self.assertEqual(calls[0][0], 'https://dev.shop.example.com/x')  # main has Railway's layout
+        with mock.patch.object(magehand, 'repo_root', lambda name: None):
+            calls = self.api('/x', replies=[(200, {}, b'ok')])[3]
+        self.assertEqual(calls[0][0], f'https://shop-dev.{magehand.LAB}/x')  # outside it: the register's host
+
+    def test_production_never_gets_a_renewed_lab_token(self):
+        self.entry['live'] = True
+        refusal = AppApi.refusal(self)
+        with mock.patch.object(magehand, 'api_token', lambda *a, **k: self.fail('fetched a lab token')):
+            code, _, _, calls = self.api('/x', '--prod', replies=[refusal])
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn('Authorization', calls[0][2])
+
+    def test_an_agent_is_told_its_dev_path_read_is_not_there_yet(self):
+        self.railway_repo()
+        app = magehand.load_railway_app('shop', self.root / 'deploy', self.entry)
+        err = io.StringIO()
+        with mock.patch.object(magehand, 'AGENT_TOKEN', 'agent'), contextlib.redirect_stderr(err), \
+                mock.patch.object(magehand, 'bao', lambda *a, **k: self.fail('read OpenBao as an agent')):
+            self.assertEqual(magehand.railway_local_secrets(app, ['SESSION_SECRET'], container=True), {})
+        self.assertIn("can't read apps/shop-dev/env yet", err.getvalue())
+
+    def test_a_register_name_that_is_not_a_host_is_never_called(self):
+        self.entry['dev'] = 'evil.example.com/x?'
+        code, _, err, calls = self.api('/api/x', replies=[])
+        self.assertEqual((code, calls), (1, []))
+        self.assertIn('no dev name', err)
+
+    def test_run_reads_secrets_from_the_dev_path_when_it_may(self):
+        self.railway_repo()
+        app = magehand.load_railway_app('shop', self.root / 'deploy', self.entry)
+        asked = []
+
+        def bao(method, path, token=None, body=None, soft=False):
+            asked.append(path)
+            return 200, {'data': {'data': {'SESSION_SECRET': 's3'}}}
+        err = io.StringIO()
+        with mock.patch.object(magehand, 'saved_token', lambda: 'bao'), mock.patch.object(magehand, 'bao', bao), \
+                mock.patch.dict(os.environ, {}, clear=False), contextlib.redirect_stderr(err):
+            os.environ.pop('SESSION_SECRET', None)
+            os.environ.pop('BETA', None)
+            found = magehand.railway_local_secrets(app, ['SESSION_SECRET', 'BETA'], container=False)
+        self.assertEqual((found, asked), ({'SESSION_SECRET': 's3'}, ['apps/data/shop-dev/env']))
+        self.assertIn('left unset: BETA', err.getvalue())
+        err = io.StringIO()
+        with mock.patch.object(magehand, 'saved_token', lambda: None), contextlib.redirect_stderr(err), \
+                mock.patch.object(magehand, 'bao', lambda *a, **k: self.fail('asked OpenBao signed out')):
+            self.assertEqual(magehand.railway_local_secrets(app, ['SESSION_SECRET'], container=True), {})
+        self.assertIn('magehand login', err.getvalue())
+
+    def test_release_refuses_missing_secrets_and_asks_only_when_openbao_cant_be_read(self):
+        self.assertEqual(list(magehand.railway_openbao_vars(yaml_load(RAILWAY_APP))), ['STRIPE_KEY', 'SESSION_SECRET',
+                                                                                       'BETA'])
+        plan = {'app': 'shop', 'repo': 'davidlarrimore/shop', 'commit': SHA, 'previous': 'v1.0.0', 'version': 'v1.1.0',
+                'bump': 'minor', 'why': 'w', 'commits': 1, 'changes': [], 'notes': 'n', 'problems': [],
+                'warnings': [], 'host': 'railway', 'required': ['STRIPE_KEY', 'SESSION_SECRET'],
+                'secrets': ['SESSION_SECRET']}
+        created, stored = [], [({'STRIPE_KEY'}, None)]
+        app = {'name': 'shop', 'host': 'railway', 'host_entry': self.entry, 'root': None, 'spec': {}}
+        with mock.patch.object(magehand, 'app_here', lambda name=None: app), \
+                mock.patch.object(magehand, 'scoped_app', lambda *a, **k: 'shop'), \
+                mock.patch.object(magehand, 'plan_release', lambda *a, **k: json.loads(json.dumps(plan))), \
+                mock.patch.object(magehand, 'railway_stored_keys', lambda name, prod: stored[0]), \
+                mock.patch.object(magehand, 'gh_cli', lambda *a, **k: created.append(a) or (0, 'https://x/r', '')), \
+                mock.patch.object(magehand.sys.stdin, 'isatty', lambda: False):
+            code, _, err = self.run_main('release', 'shop', '--yes')  # stored without a value: --yes can't pass it
+            self.assertEqual((code, created), (1, []))
+            self.assertIn('production needs SESSION_SECRET', err)
+            stored[0] = ({'STRIPE_KEY', 'SESSION_SECRET'}, None)
+            self.assertEqual(self.run_main('release', 'shop')[0], 0)  # all there: nothing is asked
+            created.clear()
+            stored[0] = (None, 'not signed in (`magehand login`)')
+            code, _, err = self.run_main('release', 'shop')
+            self.assertEqual((code, created), (1, []))
+            self.assertIn('apps/shop/env', err)
+            self.assertIn('--yes', err)
+            code, out, _ = self.run_main('release', 'shop', '--yes')
+        self.assertEqual((code, len(created)), (0, 1))
+        self.assertIn('moves the production branch', out)
+
+    def test_pr_watch_follows_dev_after_the_merge(self):
+        rounds = [[{'env': 'dev', 'state': 'pending', 'description': 'needs approval', 'at': 'x', 'log': ''}],
+                  [{'env': 'dev', 'state': 'success', 'description': '', 'at': '2026-12-01T10:01:00Z', 'log': ''}]]
+        err = io.StringIO()
+        with mock.patch.object(magehand, 'repo_root', lambda name: None), \
+                mock.patch.object(magehand, 'gh_query', lambda *a: ({'mergeCommit': {'oid': SHA}}, None)), \
+                mock.patch.object(magehand, 'railway_deployments', lambda r, p, s: (rounds.pop(0), None)), \
+                contextlib.redirect_stderr(err):
+            st = magehand.railway_merge_follow('o/shop', 'shop', 9, time.monotonic() + 3600)
+        self.assertEqual(st['state'], 'ok')
+        self.assertIn('held', err.getvalue())
+        failed = [{'env': 'dev', 'state': 'failure', 'description': 'crashed', 'at': 'x', 'log': ''}]
+        with mock.patch.object(magehand, 'repo_root', lambda name: None), \
+                mock.patch.object(magehand, 'gh_query', lambda *a: ({'mergeCommit': {'oid': SHA}}, None)), \
+                mock.patch.object(magehand, 'railway_deployments', lambda r, p, s: (failed, None)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            st = magehand.railway_merge_follow('o/shop', 'shop', 9, time.monotonic() + 3600)
+        self.assertEqual(st['state'], 'failed')
+        self.entry = dict(LAB_ENTRY)
+        self.assertIsNone(magehand.railway_merge_follow('o/shop', 'shop', 9, 0))
+
+    def test_pr_watch_reads_a_moving_apps_layout_at_the_merge_commit(self):
+        self.entry = dict(RailwayRelease.MOVING)  # moving to Railway
+        stale = self.root / 'stale'
+        (stale / 'deploy' / 'base').mkdir(parents=True)
+        (stale / 'deploy' / 'base' / 'deployment.yaml').write_text('kind: Deployment\n')  # a local main before the move
+        done = [{'env': 'dev', 'state': 'success', 'description': '', 'at': '2026-12-01T10:01:00Z', 'log': ''}]
+        for at_merge, follows in (((None, None), True), (('["deployment.yaml"]', None), False)):
+            read = []
+
+            def file_at(repo, path, ref, read=read, got=at_merge):
+                read.append((path, ref))
+                return got
+            with self.subTest(at_merge=at_merge), mock.patch.object(magehand, 'repo_root', lambda name: stale), \
+                    mock.patch.object(magehand, 'gh_query', lambda *a: ({'mergeCommit': {'oid': SHA}}, None)), \
+                    mock.patch.object(magehand, 'file_at', file_at), \
+                    mock.patch.object(magehand, 'railway_deployments', lambda r, p, s: (done, None)), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                st = magehand.railway_merge_follow('o/shop', 'shop', 9, time.monotonic() + 3600)
+                self.assertEqual(read, [('deploy/base', SHA)])
+                self.assertEqual(st and st['state'], 'ok' if follows else None)
+
+    def test_llm_says_usage_is_not_available_yet(self):
+        app = {'name': 'shop', 'host': 'railway', 'services': {'ai': {'type': 'llm'}}}
+        with mock.patch.object(magehand, 'app_here', lambda name=None: app), \
+                mock.patch.object(magehand, 'scoped_app', lambda *a, **k: 'shop'), \
+                mock.patch.object(magehand, 'refuse_if_managed', lambda command: None), \
+                mock.patch.object(magehand, 'llm_usage_rows', lambda *a: self.fail('called the usage route')):
+            code, out, _ = self.run_main('llm', 'usage', '-a', 'shop')
+        self.assertEqual(code, 0)
+        self.assertIn("isn't available through the lab's public route yet", out)
+
+
+class RailwayRelease(unittest.TestCase):
+    """plan_release for an app read as a Railway app: Railway's dev deploy and probe are its checks (no deploy/prod/,
+    no homelab-apps deploy PR), and production's secrets are gated on OpenBao's production path."""
+
+    APP, HEAD = Release.APP, Release.HEAD
+    fake_gh = Release.fake_gh
+    MOVING = dict(LAB_ENTRY, listed=True, moving_to='railway', project='0000', domain='shop.example.com',
+                  dev='dev.shop.example.com')
+
+    def plan(self, dev='ok', probe='ok', specs=None, entry=None):
+        stages = [{'stage': 'build', 'state': 'ok', 'text': 'built'},
+                  {'stage': 'deploy', 'state': dev, 'text': f'dev (Railway): {dev}'},
+                  {'stage': 'prod', 'state': 'unknown', 'text': 'no release yet'}]
+        if dev == 'ok':
+            stages.insert(2, {'stage': 'post-deploy', 'state': probe, 'text': f'homelab/post-deploy: {probe}'})
+        seen = []
+
+        def collect(repo, name, entry, ref='main'):
+            seen.append((ref, entry['project']))
+            return {'stages': stages}
+        # deploy/prod is absent (the host move removed it): only the lab path reads it
+        with self.fake_gh(files={'app/contents/deploy/prod': None}), \
+                mock.patch.object(magehand, 'railway_collect_status', collect), \
+                mock.patch.object(magehand, 'collect_status', lambda *a, **k: self.fail('read the lab dev')):
+            if specs:
+                real = magehand.gh_probe
+
+                def probe_at(*args):
+                    path, _, query = args[1].partition('?ref=')
+                    if path.endswith('contents/deploy/app.yaml'):
+                        import base64
+                        text = specs['v1.0.0' if query == 'v1.0.0' else 'main']
+                        return 0, json.dumps({'content': base64.b64encode(text.encode()).decode()}), ''
+                    return real(*args)
+                with mock.patch.object(magehand, 'gh_probe', probe_at):
+                    plan = magehand.plan_release('davidlarrimore/app', 'lab', entry=entry or self.MOVING)
+            else:
+                plan = magehand.plan_release('davidlarrimore/app', 'lab', entry=entry or self.MOVING)
+        self.assertEqual(seen, [(self.HEAD, '0000')])
+        return plan
+
+    def test_an_app_moving_to_railway_releases_from_railways_dev(self):
+        plan = self.plan()
+        self.assertEqual((plan['problems'], plan['host']), ([], 'railway'))
+
+    def test_dev_held_or_failed_and_a_probe_not_passed_refuse(self):
+        for dev, probe, said in (('pending', None, 'dev of aaaaaaa is not done: dev (Railway): pending'),
+                                 ('failed', None, 'dev of aaaaaaa is not done: dev (Railway): failed'),
+                                 ('ok', 'unknown', 'post-deploy of aaaaaaa is not done'),
+                                 ('ok', 'failed', 'post-deploy of aaaaaaa is not done')):
+            plan = self.plan(dev=dev, probe=probe)
+            self.assertEqual(len(plan['problems']), 1, plan['problems'])
+            self.assertIn(said, plan['problems'][0])
+        self.assertEqual(self.plan(dev='ok', probe='ok')['problems'], [])
+
+    def test_production_needs_the_required_secrets_and_the_new_ones_are_named(self):
+        old = 'env:\n  STRIPE_KEY: {secret: true}\n  APP_URL: {setting: true, value: x}\n'
+        plan = self.plan(specs={'v1.0.0': old, 'main': RAILWAY_APP})
+        self.assertEqual((plan['required'], plan['secrets']), (['STRIPE_KEY', 'SESSION_SECRET'], ['SESSION_SECRET']))
+        plan = self.plan(specs={'v1.0.0': RAILWAY_APP, 'main': RAILWAY_APP})
+        self.assertEqual((plan['required'], plan['secrets']), (['STRIPE_KEY', 'SESSION_SECRET'], []))
+
+    def test_a_variable_promoted_from_optional_to_required_is_named(self):
+        old = 'env:\n  STRIPE_KEY: {secret: true}\n  SESSION_SECRET: {secret: true, optional: true}\n'
+        plan = self.plan(specs={'v1.0.0': old, 'main': RAILWAY_APP})
+        self.assertEqual((plan['required'], plan['secrets']), (['STRIPE_KEY', 'SESSION_SECRET'], ['SESSION_SECRET']))
+
+    def gate(self, stored, secrets=('SESSION_SECRET',)):
+        plan = {'app': 'shop', 'previous': 'v1.0.0', 'problems': [], 'warnings': [],
+                'required': ['STRIPE_KEY', 'SESSION_SECRET'], 'secrets': list(secrets)}
+        with mock.patch.object(magehand, 'railway_stored_keys', lambda name, prod: stored):
+            magehand.railway_release_secrets(plan)
+        return plan
+
+    def test_the_secrets_gate_reads_openbaos_production_path(self):
+        plan = self.gate(({'STRIPE_KEY', 'SESSION_SECRET'}, None))
+        self.assertEqual((plan['problems'], plan['warnings'], plan['secrets']), ([], [], []))
+        plan = self.gate(({'STRIPE_KEY'}, None), secrets=())  # missing, though not new: refused all the same
+        self.assertEqual(len(plan['problems']), 1)
+        self.assertIn('SESSION_SECRET', plan['problems'][0])
+        self.assertIn('apps/shop/env', plan['problems'][0])
+        self.assertNotIn('STRIPE_KEY', plan['problems'][0])
+        plan = self.gate((None, 'not signed in (`magehand login`)'))  # can't tell: the owner is asked
+        self.assertEqual((plan['problems'], plan['secrets']), ([], ['SESSION_SECRET']))
+        self.assertIn('could not be read (not signed in', plan['warnings'][0])
+
+    def test_stored_keys(self):
+        replies = {'200': (200, {'data': {'data': {'A': 'x', 'B': ''}}}), '404': (404, None), '403': (403, None)}
+        for key, want in (('200', ({'A'}, None)), ('404', (set(), None))):
+            with mock.patch.object(magehand, 'saved_token', lambda: 'bao'), \
+                    mock.patch.object(magehand, 'bao', lambda *a, **k: replies[key]):  # noqa: B023
+                self.assertEqual(magehand.railway_stored_keys('shop', prod=True), want)
+        with mock.patch.object(magehand, 'saved_token', lambda: 'bao'), \
+                mock.patch.object(magehand, 'bao', lambda method, path, token, soft: (403, None) if
+                                  path == 'apps/data/shop/env' else self.fail(path)):
+            stored, why = magehand.railway_stored_keys('shop', prod=True)
+        self.assertIsNone(stored)
+        self.assertIn('HTTP 403', why)
+        with mock.patch.object(magehand, 'saved_token', lambda: None):
+            self.assertEqual(magehand.railway_stored_keys('shop', prod=True)[0], None)
+
+
+class LabAppsAsBefore(unittest.TestCase):
+    """A lab app whose hosts.json lists only other (Railway) apps: api, status and pr watch as before."""
+
+    def setUp(self):
+        magehand.HOST_ENTRIES.clear()
+        self.addCleanup(magehand.HOST_ENTRIES.clear)
+        for name, value in (('host_entry', HOST_ENTRY), ('repo_root', lambda name: None),
+                            ('github_file', lambda repo, path, required=True: host_map(other={}))):
+            patch = mock.patch.object(magehand, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    run_main = AppApi.run_main
+
+    def test_api_calls_the_lab_dev(self):
+        calls = []
+        with mock.patch.object(magehand, 'api_session_token', lambda below=300, need=0, failed=None: ('tok', 3000)), \
+                mock.patch.object(magehand, 'app_checkout', lambda root=None: None), \
+                mock.patch.object(magehand, 'api_call', lambda url, m, h, b: calls.append(url) or (200, {}, b'ok')):
+            code, _, _ = self.run_main('api', '-a', 'demo', '/x')
+        self.assertEqual((code, calls), (0, [f'https://demo-dev.{magehand.LAB}/x']))
+
+    def test_status_reads_the_registration_and_the_lab(self):
+        with mock.patch.object(magehand, 'registration_lookup',
+                               lambda name: ({'source': {'repo': 'demo-src'}}, None)):
+            self.assertEqual(magehand.status_target('demo'), ('demo', 'davidlarrimore/demo-src'))
+        report = {'app': 'demo', 'repo': 'davidlarrimore/demo', 'commit': SHA, 'subject': 's',
+                  'stages': [{'stage': 'build', 'state': 'ok', 'text': 'built'},
+                             {'stage': 'deploy', 'state': 'ok', 'text': 'merged'}]}
+        with mock.patch.object(magehand, 'status_target', lambda name: ('demo', 'davidlarrimore/demo')), \
+                mock.patch.object(magehand, 'scoped_app', lambda *a, **k: 'demo'), \
+                mock.patch.object(magehand, 'lifecycle_stages', lambda repo, name: []), \
+                mock.patch.object(magehand, 'collect_status', lambda *a, **k: dict(report)), \
+                mock.patch.object(magehand, 'railway_collect_status', lambda *a, **k: self.fail('Railway status')):
+            self.assertEqual(self.run_main('status', 'demo', '--no-cluster')[0], 0)
+
+    def test_pr_watch_follows_nothing_after_the_merge(self):
+        self.assertIsNone(magehand.railway_merge_follow('o/demo', 'demo', 9, 0))
+
+
+class HostMove(unittest.TestCase):
+    """host move: refused until the register says moving_to; then the destination's scaffold on a branch, as a PR."""
+
+    def setUp(self):
+        self.entry = dict(LAB_ENTRY, listed=True)
+        patch = mock.patch.object(magehand, 'host_entry', lambda name: dict(self.entry))
+        patch.start()
+        self.addCleanup(patch.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = pathlib.Path(tmp.name)
+        self.root = self.base / 'work'
+
+    run_main = AppApi.run_main
+
+    def git(self, *args, cwd=None):
+        subprocess.run(['git', *args], cwd=cwd or self.root, check=True, capture_output=True)
+
+    def lab_checkout(self):
+        """A lab app's checkout whose origin is a local bare repo (pushes stay on this machine)."""
+        self.git('init', '--quiet', '--bare', '-b', 'main', str(self.base / 'origin.git'), cwd=self.base)
+        deploy_repo(self.root, app_yaml='services:\n  ai: {type: llm}\n  mail: {type: outbound-mail}\n',
+                    extra={'Dockerfile': 'FROM x\n', 'app.py': 'x\n'})
+        for args in (('init', '--quiet', '-b', 'main'), ('config', 'user.email', 'dev@example.com'),
+                     ('config', 'user.name', 'dev'), ('add', '.'), ('commit', '--quiet', '-m', 'start'),
+                     ('remote', 'add', 'origin', str(self.base / 'origin.git')), ('push', '--quiet', 'origin', 'main')):
+            self.git(*args)
+
+    def move(self, *argv):
+        prs = []
+        with mock.patch.object(magehand, 'checkout_top', lambda root=None: self.root), \
+                mock.patch.object(magehand, 'app_checkout', lambda root=None: 'demo'), \
+                mock.patch.object(magehand, 'gh_cli', lambda *a, **k: prs.append((a, k)) or (0, 'https://x/pull/1\n', '')):
+            code, out, err = self.run_main('host', 'move', *argv)
+        return code, out, err, prs
+
+    def test_refused_until_the_register_says_moving_to(self):
+        self.lab_checkout()
+        code, _, err, prs = self.move('railway')
+        self.assertEqual((code, prs), (1, []))
+        self.assertIn('moving_to: railway', err)
+        self.assertIn('project: <Railway project id>', err)
+        self.entry['host'] = 'railway'
+        self.assertIn('runs on railway already', self.move('railway')[2])
+
+    def test_to_railway_converts_env_on_a_branch_and_opens_a_draft(self):
+        self.lab_checkout()
+        self.entry['moving_to'] = 'railway'
+        code, out, _, prs = self.move('railway', '--dry-run')
+        self.assertEqual((code, prs), (0, []))
+        self.assertIn('remove  deploy/base/', out)
+        self.assertTrue((self.root / 'deploy/base').exists())  # a dry run writes nothing
+        code, out, err, prs = self.move('railway')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(subprocess.run(['git', 'branch', '--show-current'], cwd=self.root, check=True,
+                                        capture_output=True, text=True).stdout.strip(), 'host-move-railway')
+        self.assertFalse((self.root / 'deploy/base').exists())
+        spec = yaml_load((self.root / 'deploy/app.yaml').read_text())
+        self.assertEqual(spec['env'], {'KEY': {'from': 'ai.api_key'}})  # PORT is Railway's
+        self.assertTrue((self.root / 'deploy/checks.yaml').exists())
+        self.assertIn('block mail (outbound-mail): Railway has none', out)
+        args = prs[0][0]
+        self.assertEqual(args[:2], ('pr', 'create'))
+        self.assertIn('--draft', args)
+        self.assertIn('homelab app leftovers demo', prs[0][1]['stdin'])
+        self.assertIn("the lab's dev stops following main", prs[0][1]['stdin'])
+        self.assertIn('demo-dev stays at its last deploy and stops following main', out)
+        pushed = subprocess.run(['git', 'ls-remote', str(self.base / 'origin.git'), 'host-move-railway'],
+                                check=True, capture_output=True, text=True).stdout
+        self.assertTrue(pushed.strip())
+        code, _, err, prs = self.move('railway')  # a re-run refuses and changes nothing
+        self.assertEqual((code, prs), (1, []))
+        self.assertIn('nothing to rewrite', err)
+
+    def refused(self, said):
+        code, _, err, prs = self.move('railway')
+        self.assertEqual((code, prs), (1, []), err)
+        self.assertIn(said, err)
+        self.assertEqual(subprocess.run(['git', 'branch', '--show-current'], cwd=self.root, check=True,
+                                        capture_output=True, text=True).stdout.strip(), 'main')
+
+    def test_refused_when_the_checkout_has_the_destinations_layout(self):
+        self.lab_checkout()
+        self.entry['moving_to'] = 'railway'
+        self.git('rm', '-r', '--quiet', 'deploy/base')
+        self.git('commit', '--quiet', '-m', 'moved')
+        self.refused("already has railway's layout")
+
+    def test_refused_with_uncommitted_changes(self):
+        self.lab_checkout()
+        self.entry['moving_to'] = 'railway'
+        (self.root / 'app.py').write_text('changed\n')
+        self.refused('uncommitted changes')
+
+    def test_refused_when_the_branch_exists(self):
+        self.lab_checkout()
+        self.entry['moving_to'] = 'railway'
+        self.git('branch', 'host-move-railway')
+        self.refused('the branch host-move-railway exists already')
+
+    def test_refused_when_main_has_moved_already(self):
+        self.lab_checkout()
+        self.entry['moving_to'] = 'railway'
+        self.git('rm', '-r', '--quiet', 'deploy/base')
+        self.git('commit', '--quiet', '-m', 'moved')
+        self.git('push', '--quiet', 'origin', 'main')
+        self.git('reset', '--quiet', '--hard', 'HEAD~1')  # this checkout is behind
+        code, _, err, prs = self.move('railway')
+        self.assertEqual((code, prs), (1, []))
+        self.assertIn("main already has railway's layout", err)
+
+    def test_an_optional_secret_key_stays_optional_on_railway(self):
+        ref = {'name': 'stripe', 'key': 'key'}
+        app = {'name': 'demo', 'services': {}, 'container': {'env': [
+            {'name': 'STRIPE_KEY', 'valueFrom': {'secretKeyRef': dict(ref, optional=True)}},
+            {'name': 'SESSION_SECRET', 'valueFrom': {'secretKeyRef': dict(ref, optional=False)}}]}}
+        env, _ = magehand.lab_env_to_railway(app)
+        self.assertEqual(env, {'STRIPE_KEY': {'secret': True, 'optional': True}, 'SESSION_SECRET': {'secret': True}})
+
+    def test_the_finish_to_the_lab_removes_env_from_app_yaml(self):
+        steps = magehand.host_move_steps('demo', dict(self.entry, host='railway', moving_to='lab'), 'lab')
+        self.assertTrue(any('removes the env: block from deploy/app.yaml' in step and 'finish register PR' in step
+                            for step in steps), steps)
+        steps = magehand.host_move_steps('demo', dict(self.entry, moving_to='railway'), 'railway')
+        self.assertFalse(any('removes the env: block' in step for step in steps))
+
+    def test_to_the_lab_maps_env_into_the_deployment(self):
+        self.entry.update(host='railway', moving_to='lab')
+        (self.root / 'deploy').mkdir(parents=True)
+        (self.root / 'deploy/app.yaml').write_text(RAILWAY_APP)
+        app = magehand.load_railway_app('demo', self.root / 'deploy', self.entry)
+        items, notes = magehand.railway_env_to_lab(app)
+        written = magehand.scaffold(self.root, 'demo', 'demo', host='lab')
+        self.assertIn('deploy/base/deployment.yaml', written)
+        path = self.root / 'deploy/base/deployment.yaml'
+        path.write_text(magehand.deployment_with_env(path.read_text(), items))
+        env = yaml_load(path.read_text())['spec']['template']['spec']['containers'][0]['env']
+        names = {e['name']: e for e in env}
+        self.assertEqual(names['DATABASE_URL']['valueFrom']['secretKeyRef'], {'name': 'db-connection', 'key': 'uri'})
+        self.assertEqual(names['APP_URL']['value'], 'https://shop.example.com')
+        self.assertTrue(any(n.startswith('SESSION_SECRET: kept in OpenBao') for n in notes))
