@@ -4737,6 +4737,46 @@ class PrWatch(unittest.TestCase):
         self.assertIn('--undo', self.step(self.pr(checks=self.FAILED))[2])
         self.assertNotIn('--undo', self.step(self.pr(checks=self.FAILED, draft=True))[2])
 
+    def test_only_each_checks_latest_run_counts(self):
+        """#161 (homelab#895, 2026-11-30): readying the draft started a new run and the workflow's concurrency
+        cancelled the one in progress. The rollup keeps both; only the latest run of each check is its result."""
+        def run(name, started, status='COMPLETED', conclusion=None):
+            return {'__typename': 'CheckRun', 'workflowName': 'Validate homelab', 'name': name, 'status': status,
+                    'conclusion': conclusion, 'startedAt': started}
+        superseded = [run('checks / pre-commit', '2026-11-30T21:46:36Z', conclusion='CANCELLED'),
+                      run('validate', '2026-11-30T21:47:46Z', conclusion='SUCCESS'),
+                      run('checks / pre-commit', '2026-11-30T21:50:39Z', status='QUEUED'),
+                      run('validate', '2026-11-30T21:51:14Z', status='IN_PROGRESS')]
+        self.assertEqual(magehand.not_green_checks(superseded), [])
+        self.assertEqual(sorted(magehand.pending_checks(superseded)), ['checks / pre-commit', 'validate'])
+        got, what, _ = self.step(self.pr(checks=superseded, review=[('APPROVED', self.HEAD)]))
+        self.assertIsNone(got, what)  # still running, not failed
+        done = superseded[:2] + [run('checks / pre-commit', '2026-11-30T21:50:39Z', conclusion='SUCCESS'),
+                                 run('validate', '2026-11-30T21:51:14Z', conclusion='SUCCESS')]
+        self.assertEqual(magehand.not_green_checks(done), [])
+        # A newer failure still fails, whatever the older run said; a queued run with no time yet is the newest.
+        self.assertEqual(magehand.failing_checks([run('validate', '2026-11-30T21:00:00Z', conclusion='SUCCESS'),
+                                                  run('validate', '2026-11-30T22:00:00Z', conclusion='FAILURE')]),
+                         ['validate'])
+        self.assertEqual(magehand.pending_checks([run('validate', '2026-11-30T21:00:00Z', conclusion='CANCELLED'),
+                                                  run('validate', None, status='QUEUED')]), ['validate'])
+        # The same name in another workflow is another check.
+        other = {**run('validate', '2026-11-30T22:00:00Z', conclusion='FAILURE'), 'workflowName': 'Other'}
+        self.assertEqual(magehand.failing_checks(done + [other]), ['validate'])
+        # Rollups without times (older callers): every entry still counts once.
+        self.assertEqual(magehand.failing_checks(self.FAILED), ['tests'])
+
+    def test_a_cancelled_latest_run_is_re_run_not_fixed(self):
+        cancelled = [{'name': 'tests', 'status': 'COMPLETED', 'conclusion': 'CANCELLED'}]
+        got, what, step = self.step(self.pr(checks=cancelled, labels=['live-tested']))
+        self.assertEqual(got, 'cancelled', what)
+        self.assertIn('gh run rerun', step)
+        for wrong in ('--undo', 'push until green', 'remove-label'):
+            self.assertNotIn(wrong, step)
+        # A real failure beside a cancelled run is a failure.
+        mixed = cancelled + [{'name': 'lint', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}]
+        self.assertEqual(self.step(self.pr(checks=mixed))[0], 'failed')
+
     def test_a_verify_verdict_that_isnt_met_is_findings(self):
         # homelab#742: OpenClaw merges a PR that closes an issue only once its head's latest verdict is `met`.
         H = self.HEAD
