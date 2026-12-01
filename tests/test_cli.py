@@ -4314,14 +4314,37 @@ class RepoConformance(unittest.TestCase):
         """GitHub answers 404 for alerts that are off and for an account that may not read the setting: only an
         admin's 404 is 'off'; anyone else's is unknown, never a false alarm."""
         off = (1, '', 'gh: Not Found (HTTP 404)')
-        admin = lambda args: (0, 'main\n' if '.default_branch' in args else 'true\nfalse\ntrue\n', '')  # noqa: E731
-        state = self.with_gh(dict(self.answers(), **{'': admin, '/vulnerability-alerts': off}))
+
+        def repo(is_admin):  # repos/o/r: private, not archived, and whether this account is an admin
+            def answer(args):
+                return 0, 'main\n' if '.default_branch' in args else f'true\nfalse\n{is_admin}\n', ''
+            return answer
+        state = self.with_gh(dict(self.answers(), **{'': repo('true'), '/vulnerability-alerts': off}))
         self.assertEqual(state['alerts'], 'off')
-        state = self.with_gh(dict(self.answers(), **{'': admin, '/vulnerability-alerts': (0, '', '')}))
+        state = self.with_gh(dict(self.answers(), **{'': repo('true'), '/vulnerability-alerts': (0, '', '')}))
         self.assertEqual(state['alerts'], 'on')
-        reader = lambda args: (0, 'main\n' if '.default_branch' in args else 'true\nfalse\nfalse\n', '')  # noqa: E731
-        state = self.with_gh(dict(self.answers(), **{'': reader, '/vulnerability-alerts': off}))
+        state = self.with_gh(dict(self.answers(), **{'': repo('false'), '/vulnerability-alerts': off}))
         self.assertIsNone(state['alerts'])
+        unavailable = (1, '', 'gh: Service Unavailable (HTTP 503)')
+        state = self.with_gh(dict(self.answers(), **{'': repo('true'), '/vulnerability-alerts': unavailable}))
+        self.assertIsNone(state['alerts'])  # a failed read is not "off"
+
+    def test_unreadable_alerts_keep_the_repo_stage_from_reading_set_up(self):
+        state = {'bot': 'write', 'ruleset': 'ok', 'ruleset_detail': '', 'checks': 'ok', 'checks_detail': '',
+                 'private': True, 'archived': False, 'alerts': None}
+        with mock.patch.object(magehand, 'repo_state', lambda repo: state), \
+                mock.patch.object(magehand, 'registration_lookup', lambda name: (None, 'x')), \
+                mock.patch.object(magehand, 'github_listing', lambda repo, path: ([], None)):
+            stage = REAL_LIFECYCLE('o/r', 'r')[0]  # the module stubs lifecycle_stages for status tests
+        self.assertEqual(stage['state'], 'unknown')
+        self.assertIn('security alerts', stage['text'])
+        state['alerts'] = 'off'
+        with mock.patch.object(magehand, 'repo_state', lambda repo: state), \
+                mock.patch.object(magehand, 'registration_lookup', lambda name: (None, 'x')), \
+                mock.patch.object(magehand, 'github_listing', lambda repo, path: ([], None)):
+            stage = REAL_LIFECYCLE('o/r', 'r')[0]  # the module stubs lifecycle_stages for status tests
+        self.assertEqual(stage['state'], 'failed')
+        self.assertIn('security alerts are off', stage['text'])
 
     def test_repo_state_without_gh_is_unknown_not_a_crash(self):
         saved = magehand.gh_cli
@@ -7542,7 +7565,7 @@ class Status(unittest.TestCase):
     def lifecycle(self, repo=None, files=('app.yaml', 'base', 'dev'), registered=True, unreadable=None):
         """REAL_LIFECYCLE for demo, with its repo's setup, the deploy/ files on main and registration given."""
         state = dict({'bot': 'write', 'ruleset': 'ok', 'ruleset_detail': '', 'checks': 'ok', 'checks_detail': '',
-                      'private': True, 'archived': False},
+                      'private': True, 'archived': False, 'alerts': 'on'},
                      **(repo or {}))
         main = {'deploy': ['app.yaml'] if 'app.yaml' in files else [],
                 'deploy/base': ['deployment.yaml'] if 'base' in files else [],

@@ -2088,9 +2088,9 @@ def lifecycle_stages(repo, name):
     elif state['bot'] == 'invited':
         repo_stage = {'state': 'pending', 'text': f'{BOT} is invited; OpenClaw accepts within about 5 minutes',
                       'next': 'wait, then `magehand pr ready N` on open PRs'}
-    elif None in (state['bot'], state['ruleset'], state['checks'], state['private']):
-        repo_stage = {'state': 'unknown', 'text': 'setup not fully readable from this account (the ruleset and '
-                      'invitations need admin)'}
+    elif None in (state['bot'], state['ruleset'], state['checks'], state['private'], state.get('alerts')):
+        repo_stage = {'state': 'unknown', 'text': 'setup not fully readable from this account (the rulesets, '
+                      'invitations and security alerts need admin)'}
     else:
         repo_stage = {'state': 'ok', 'text': f'set up: private, {BOT} can write, main needs an approval and '
                       'green checks'}
