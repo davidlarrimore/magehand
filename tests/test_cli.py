@@ -10526,8 +10526,8 @@ class RailwayApps(unittest.TestCase):
         extra = {'deploy/base/deployment.yaml': 'kind: Deployment\n', 'deploy/dev/kustomization.yaml': 'x: 1\n',
                  'deploy/notes.txt': 'x'}
         found = self.check(extra=extra)
-        self.assertEqual(sorted(w for _, w, _ in found), ['deploy/base', 'deploy/dev', 'deploy/notes.txt'])
-        self.assertTrue(all(level == 'error' for level, _, _ in found))
+        self.assertEqual([(level, w) for level, w, _ in found], [('error', 'deploy/base'), ('error', 'deploy/dev'),
+                                                                 ('warning', 'deploy/notes.txt')])  # breaks nothing
         self.entry['moving_to'] = 'lab'
         self.assertEqual([f['where'] for f in magehand.railway_deploy_files(self.root, self.entry)],
                          ['deploy/notes.txt'])
@@ -10543,17 +10543,22 @@ class RailwayApps(unittest.TestCase):
         code = RAILWAY_CODE + ('USER = self.headers.get("X-authentik-username")\n'
                                'LLM = "https://llm.lab.davidlarrimore.com/v1"\n')
         found = self.check(code=code)
-        self.assertEqual([(level, where) for level, where, _ in found], [('error', 'app.py:12'), ('error', 'app.py:13')])
-        self.assertIn('anyone can send it', found[0][2])
-        self.assertIn("can't reach", found[1][2])
+        # a header's name may be a test or a comment that refuses it: a warning; a *.lab name in code: an error
+        self.assertEqual([(level, where) for level, where, _ in found], [('error', 'app.py:13'), ('warning', 'app.py:12')])
+        self.assertIn("can't reach", found[0][2])
+        self.assertIn('anyone can send it', found[1][2])
+        quiet = RAILWAY_CODE + ('# not https://llm.lab.davidlarrimore.com: unreachable from Railway\n'
+                                'LLM = os.environ.get("SEARCH_URL", "https://llm.lab.davidlarrimore.com/v1")\n')
+        self.assertEqual([(level, where) for level, where, _ in self.check(code=quiet)],
+                         [('warning', 'app.py:12'), ('warning', 'app.py:13')])
         value = RAILWAY_APP.replace('https://shop.example.com', 'https://shop-dev.lab.davidlarrimore.com')
         self.assertTrue(any('*.lab host' in text for _, _, text in self.check(app_yaml=value)))
 
     def test_the_server_reads_port_and_serves_the_health_path(self):
         found = self.check(code='import os\nDATABASE_URL = os.environ["DATABASE_URL"]\n')
-        self.assertEqual([(level, where) for level, where, _ in found], [('error', 'code'), ('warning', 'Dockerfile')])
-        self.assertIn('/healthz', found[0][2])
-        self.assertIn('$PORT', found[1][2])
+        self.assertEqual([(level, where) for level, where, _ in found], [('warning', 'Dockerfile'), ('warning', 'code')])
+        self.assertIn('$PORT', found[0][2])
+        self.assertIn('/healthz', found[1][2])
         no_read = RAILWAY_CODE.replace('os.environ.get("PORT", "8000")', '8000')
         self.assertEqual(len(self.check(code=no_read, extra={'Dockerfile': 'CMD exec app --port ${PORT}\n'})), 0)
 
@@ -10641,6 +10646,37 @@ env:
         self.assertEqual((code, report['host']), (1, 'lab'))
         self.assertTrue(any("env: is a Railway app's declaration" in f['text'] for f in report['findings']))
 
+    def test_env_stays_while_moving_to_the_lab(self):
+        """The scaffold PR of a move to the lab: deploy/base is there and env: stays (Railway is still active)."""
+        self.entry['moving_to'] = 'lab'
+        self.repo(extra={'deploy/base/deployment.yaml': 'kind: Deployment\n'})
+        self.assertEqual(magehand.lab_env_declared(self.root, self.entry), [])
+        self.assertFalse(magehand.railway_layout(self.entry, magehand.deploy_dir(self.root)))
+
+    def test_env_is_not_blamed_on_a_host_map_that_could_not_be_read(self):
+        self.repo()
+        self.entry = dict(LAB_ENTRY, problem='no GitHub access')
+        self.assertEqual(magehand.lab_env_declared(self.root, self.entry), [])
+        code, report = self.run_check()
+        self.assertEqual(report['host'], 'lab')  # checked as a lab app, which the hosts.json warning says
+        self.assertIn(('warning', 'hosts.json'), [(f['level'], f['where']) for f in report['findings']])
+        self.assertFalse(any("Railway app's declaration" in f['text'] for f in report['findings']))
+        self.entry = dict(LAB_ENTRY, listed=True)
+        self.assertIn('lists it in the lab', magehand.lab_env_declared(self.root, self.entry)[0]['text'])
+        self.entry = dict(LAB_ENTRY)
+        self.assertIn("doesn't list it", magehand.lab_env_declared(self.root, self.entry)[0]['text'])
+
+    def test_railway_code_rules_without_deploy_app_yaml(self):
+        """No deploy/app.yaml yet: still a Railway app's code rules (it signs its own users in), not the lab's."""
+        self.repo(code=RAILWAY_CODE + 'import passlib\nU = self.headers.get("X-authentik-email")\n')
+        (self.root / 'deploy/app.yaml').unlink()
+        code, report = self.run_check()
+        self.assertEqual(report['host'], 'railway')
+        texts = [f['text'] for f in report['findings']]
+        self.assertFalse(any('authentik signs users in' in t for t in texts), texts)
+        self.assertTrue(any('anyone can send it' in t for t in texts), texts)
+        self.assertIn(('error', 'deploy/app.yaml'), [(f['level'], f['where']) for f in report['findings']])
+
     def test_an_unreadable_host_map_is_reported(self):
         self.entry = dict(LAB_ENTRY, problem='no GitHub access')
         magehand.scaffold(self.root, 'demo', 'demo')
@@ -10657,10 +10693,12 @@ env:
             self.assertEqual(code, 1, argv)
             self.assertIn(f'`magehand {argv[0]}` is not for a Railway app: demo runs on Railway', err)
             self.assertEqual(len(err.strip().splitlines()), 1, err)
-        self.entry['host'], self.entry['moving_to'] = 'lab', 'railway'  # still in the lab until the move finishes
-        with mock.patch.object(magehand, 'app_repo_here', lambda: 'demo'):
-            _, _, err = Icon.run_main(self, 'job', 'ls')
-        self.assertNotIn('not for a Railway app', err)
+        for host, moving in (('lab', 'railway'),  # still in the lab until the move finishes
+                             ('railway', 'lab')):  # the lab's layout is being built: jobs, icon and the rest
+            self.entry['host'], self.entry['moving_to'] = host, moving
+            with mock.patch.object(magehand, 'app_repo_here', lambda: 'demo'):
+                _, _, err = Icon.run_main(self, 'job', 'ls')
+            self.assertNotIn('not for a Railway app', err)
 
 
 class ProductionRuleset(unittest.TestCase):
@@ -10712,6 +10750,20 @@ class ProductionRuleset(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(magehand.ensure_production_ruleset('davidlarrimore/shop'), 'weak')
         self.assertEqual(self.posted, [])
+
+    def test_unreadable_rulesets_add_nothing_and_say_so(self):
+        """No admin, a rate limit or no network: it may be there, so nothing is added and no false alarm."""
+        self.fake()
+        with mock.patch.object(magehand, 'gh_json_pages', lambda path: (None, 'HTTP 403')), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(magehand.ensure_production_ruleset('davidlarrimore/shop'), 'unknown')
+        self.assertEqual(self.posted, [])
+        self.assertIn('could not read its rulesets (HTTP 403)', err.getvalue())
+        self.assertNotIn('anyone who can push', err.getvalue())
+        steps = magehand.production_steps('davidlarrimore/shop', 'unknown')
+        self.assertEqual(len(steps), 1)
+        self.assertIn('magehand new shop --no-clone --host railway', steps[0])
+        self.assertNotIn('add the ruleset', steps[0])
 
 
 class NewRailway(unittest.TestCase):

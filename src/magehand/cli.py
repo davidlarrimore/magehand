@@ -428,9 +428,11 @@ def host_entry(name):
 
 
 def on_railway(name):
-    """True when app `name` runs on Railway now (the register's host: an app moving to Railway still runs in
-    the lab until the move finishes)."""
-    return host_entry(name)['host'] == 'railway'
+    """True when app `name` runs on Railway and stays there (the register's host: an app moving to Railway still
+    runs in the lab until the move finishes, and one moving to the lab needs the lab's commands to build the
+    destination's layout: jobs, icon, fetch zone, buckets)."""
+    entry = host_entry(name)
+    return entry['host'] == 'railway' and entry.get('moving_to') != 'lab'
 
 
 def not_on_railway(command, name, why):
@@ -3255,9 +3257,14 @@ def production_ruleset_status(repo):
 
 def ensure_production_ruleset(repo):
     """Make sure a Railway app's repo keeps `production` to the owner and the deploy step: 'exists', 'created',
-    'weak' or 'failed' (a warning, as for the other rulesets). An existing ruleset is never changed."""
+    'weak', 'unknown' (the rulesets couldn't be read, so it may be there) or 'failed' (a warning, as for the other
+    rulesets). An existing ruleset is never changed."""
     state, detail = production_ruleset_status(repo)
     name = PRODUCTION_RULESET['name']
+    if state is None:  # never add one blind: it may exist, and a second would be a duplicate
+        print(f"{repo}: could not read its rulesets ({detail or 'gh api failed'}), so whether '{name}' is there is "
+              'unknown', file=sys.stderr)
+        return 'unknown'
     if state == 'ok':
         print(f"{repo}: ruleset '{name}' already there", file=sys.stderr)
         return 'exists'
@@ -3290,6 +3297,9 @@ def production_steps(repo, production):
     if production == 'failed':
         return [f"do:    add the ruleset '{name}' (only an admin can): run `magehand new {repo.split('/', 1)[1]} "
                 "--no-clone` again, or add it in Settings > Rules"]
+    if production == 'unknown':
+        return [f"run:   magehand new {repo.split('/', 1)[1]} --no-clone --host railway   # its rulesets could not be "
+                f"read just now: this reads them again and adds '{name}' only if it is missing"]
     return []
 
 
@@ -5713,18 +5723,23 @@ LONG_LIVED_POOLS = [
 ]
 
 
-def railway_code_findings(rel, text):
+def railway_code_findings(rel, text, defaults=()):
     """The rules for a Railway app's code file: nothing lab-only (authentik's headers, *.lab names), and no pool
-    that keeps idle database connections open (it keeps a sleeping dev awake)."""
+    that keeps idle database connections open (it keeps a sleeping dev awake). Text can't prove the code uses what
+    it names, so only a *.lab name in code (not a comment, not an env read's fallback in `defaults`) is an error."""
     found = []
     for match in LAB_HOST.finditer(text):
-        found.append(finding('error', f'{rel}:{line_of(text, match.start())}', f'{match.group(0)}: *.lab names are '
-                             "the lab's private network, which a Railway app can't reach; read URLs from env (the "
-                             "llm block's base_url is the public route)", RAILWAY_SEE))
+        line_start = text.rfind('\n', 0, match.start()) + 1
+        quiet = COMMENT_LINE.match(text[line_start:match.start()]) or any(
+            start <= match.start() <= end for start, end in defaults)
+        found.append(finding('warning' if quiet else 'error', f'{rel}:{line_of(text, match.start())}',
+                             f'{match.group(0)}: *.lab names are the lab\'s private network, which a Railway app '
+                             "can't reach; read URLs from env (the llm block's base_url is the public route)",
+                             RAILWAY_SEE))
     for match in AUTHENTIK_HEADER.finditer(text):
-        found.append(finding('error', f'{rel}:{line_of(text, match.start())}', f'{match.group(0)}: nothing signs a '
+        found.append(finding('warning', f'{rel}:{line_of(text, match.start())}', f'{match.group(0)}: nothing signs a '
                              "Railway app's users in with authentik, and nothing strips the header, so anyone can "
-                             'send it; sign customers in in the app (Better Auth)', RAILWAY_SEE))
+                             'send it: never trust it; sign customers in in the app (Better Auth)', RAILWAY_SEE))
     for library, call, closes, advice in LONG_LIVED_POOLS:
         for match in call.finditer(text) if library.search(text) else ():
             args = call_arguments(text, match.start())
@@ -5758,7 +5773,7 @@ def railway_deploy_files(root, entry):
             found.append(finding('error', f'{DEPLOY}/{top}', 'a Railway app has no Kubernetes files (Railway '
                                  f'runs the Dockerfile): remove {DEPLOY}/{top}/', RAILWAY_SEE))
         else:
-            found.append(finding('error', f'{DEPLOY}/{rel.as_posix()}', 'not used: deploy/ of a Railway app holds '
+            found.append(finding('warning', f'{DEPLOY}/{rel.as_posix()}', 'not used: deploy/ of a Railway app holds '
                                  'app.yaml and checks.yaml only', RAILWAY_SEE))
     return found
 
@@ -5865,17 +5880,23 @@ def check_railway_app(app, catalog, root=None):
 
 
 def lab_env_declared(root, entry):
-    """A lab app's deploy/app.yaml with env: (a Railway app's declaration): the register says the lab."""
+    """A lab app's deploy/app.yaml with env: (a Railway app's declaration), when the register certainly says the
+    lab: it lists the app there, or doesn't list it, and no move involves Railway. Never when the host map couldn't
+    be read (check reports that), nor for a Railway app moving to the lab (Railway is still active, so env: stays
+    until the move finishes)."""
+    if entry.get('problem') or 'railway' in (entry.get('host'), entry.get('moving_to')):
+        return []
     local = deploy_dir(root)
     try:
         spec = yaml.safe_load((local / 'app.yaml').read_text()) if local else None
     except (OSError, yaml.YAMLError):
         return []
-    if not isinstance(spec, dict) or 'env' not in spec or entry.get('moving_to') == 'railway':
+    if not isinstance(spec, dict) or 'env' not in spec:
         return []
-    return [finding('error', f'{DEPLOY}/app.yaml', 'env: is a Railway app\'s declaration, but the production '
-                    'register says this app runs in the lab (homelab platform/prod-apps/apps.yaml host:, published '
-                    'as homelab-apps hosts.json): add its register entry first, or map env in deploy/base',
+    where = 'lists it in the lab' if entry.get('listed') else "doesn't list it, so it runs in the lab"
+    return [finding('error', f'{DEPLOY}/app.yaml', f"env: is a Railway app's declaration, but the production "
+                    f'register {where}, and no move to Railway is under way (homelab platform/prod-apps/apps.yaml, '
+                    'published as homelab-apps hosts.json): add its register entry first, or map env in deploy/base',
                     RAILWAY_SEE)]
 
 
@@ -6207,14 +6228,15 @@ def metric_label_findings(rel, text):
     return found
 
 
-def check_code(root, app, catalog=None):
-    """Rules for the app's code (the repo checkout); `app` is None before it has a deployment."""
+def check_code(root, app, catalog=None, host=None):
+    """Rules for the app's code (the repo checkout); `app` is None before it has a deployment. `host` is where the
+    app runs ('railway' or 'lab'); by default the loaded app says (a Railway app's has host: railway)."""
     found = []
     models = {m.get('id') for m in (catalog or {}).get('models') or [] if isinstance(m, dict) and m.get('id')}
     model_re = re.compile(r'["\'](' + '|'.join(re.escape(m) for m in sorted(models, key=len, reverse=True)) + r')["\']') \
         if models else None
     requested = requested_models(app, catalog) if app else set()
-    railway = bool(app) and app.get('host') == 'railway'
+    railway = host == 'railway' if host else bool(app) and app.get('host') == 'railway'
     pod_env = ({item.get('name') for item in (app['container'].get('env') or [])} | (RAILWAY_ENV if railway else set())
                if app else set())
     for name in ('Dockerfile', 'ui-check.yaml'):
@@ -6230,8 +6252,6 @@ def check_code(root, app, catalog=None):
         except OSError:
             continue
         health = health or RAILWAY_HEALTH.strip('/') in text
-        if railway:
-            found += railway_code_findings(rel, text)
         defaults = []  # spans of env reads, whose fallback values may name a lab URL
         for match in ENV_READ.finditer(text):
             end = text.find(')', match.end())
@@ -6242,8 +6262,8 @@ def check_code(root, app, catalog=None):
             if PROVIDER_KEY.match(var):
                 found.append(finding('error', where, f'reads {var}: apps never hold provider keys; AI and web search '
                                      'go through the llm block (base_url + api_key, search_url)', 'blocks'))
-            elif railway and var not in pod_env and var not in RUNTIME_ENV and not var.startswith('RAILWAY_') \
-                    and var not in reported:
+            elif railway and app and var not in pod_env and var not in RUNTIME_ENV \
+                    and not var.startswith('RAILWAY_') and var not in reported:
                 reported.add(var)
                 found.append(finding('warning', where, f'reads {var}, which {DEPLOY}/app.yaml env: doesn\'t declare, '
                                      'so Railway never sets it and the code\'s default applies. Declare it there '
@@ -6254,6 +6274,8 @@ def check_code(root, app, catalog=None):
                                      f'default applies in the cluster. Set it in {app.get("deployment_file") or "homelab-apps apps/" + app["name"] + "/base/deployment.yaml"} '
                                      'env (or drop it); local-only values go in .magehand.env',
                                      'README "What the platform provides"'))
+        if railway:
+            found += railway_code_findings(rel, text, defaults)
         for match in model_re.finditer(text) if model_re and app else ():
             model = match.group(1)
             line_start = text.rfind('\n', 0, match.start()) + 1
@@ -6304,8 +6326,8 @@ def check_code(root, app, catalog=None):
     if railway and not reads_port and not re.search(r'\$\{?PORT\b', dockerfile_text(root)):
         found.append(finding('warning', 'Dockerfile', 'nothing reads PORT: Railway tells the server which port to '
                              'listen on in $PORT (read it, with a default for local runs)', RAILWAY_SEE))
-    if railway and not health:
-        found.append(finding('error', 'code', f'no {RAILWAY_HEALTH} in the code: Railway\'s health check '
+    if railway and not health:  # a warning: text can't prove the server serves it, nor that it doesn't
+        found.append(finding('warning', 'code', f'no {RAILWAY_HEALTH} in the code: Railway\'s health check '
                              f'asks for it before a deploy takes traffic (and the post-deploy probe reads it); serve '
                              f'200 there', RAILWAY_SEE))
     return found
@@ -6855,8 +6877,8 @@ def check_railway(a, name, root, entry, catalog, found):
     app = load_railway_app(name, local, entry) if local else None
     found = found + (check_railway_app(app, catalog, root) if app else railway_deploy_files(root, entry))
     if not a.manifests_only:
-        found += (check_code(root, app, catalog) + check_agents_drift(root) + check_merged_branch(root)
-                  + check_pr_line_caps(root))
+        found += (check_code(root, app, catalog, host='railway') + check_agents_drift(root)
+                  + check_merged_branch(root) + check_pr_line_caps(root))
     report_check(a, name, root, app, found, [], 'railway')
 
 
@@ -10962,7 +10984,9 @@ def build_parser():
                 "Kubernetes files) and a third ruleset, 'production: owner's release only' (only the admin role\n"
                 f'and {BOT}, the deploy step, may create, update or delete the production branch). Its entry in\n'
                 'the production register (homelab platform/prod-apps/apps.yaml, host: railway) goes in by the\n'
-                "owner's PR; after that the register decides and --host is only for a new repo.\n\n"
+                "owner's PR. Until it does, --host decides, for an existing repo too (it adds the missing\n"
+                "Railway files and the ruleset, and removes nothing); once it does, the register decides and a\n"
+                '--host that contradicts it is refused.\n\n'
                 'examples:\n  magehand new elvis\n  magehand new lab-website --app-name lab\n'
                 '  magehand new shop --host railway\n'
                 '  magehand new elvis                 # in elvis\'s checkout: repair it, clone nothing\n'
@@ -10974,7 +10998,8 @@ def build_parser():
                    help="name the app APP when the repo isn't named after it (hostnames, namespace and image "
                         'use APP); written to deploy/app.yaml as app:')
     p.add_argument('--host', choices=HOSTS, default=None,
-                   help='where a new app runs: lab (default) or railway; afterwards the production register decides')
+                   help='where the app runs while the production register does not list it: lab (default) or railway; '
+                        'once listed, the register decides')
     json_option(p)
     # learn the platform and check an app
     p = command('guide', cmd_guide, 'read the platform guide: search it, recipes, a topic', 'read the platform guide for apps (live from homelab-apps docs/platform)',
