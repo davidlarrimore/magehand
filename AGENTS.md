@@ -40,7 +40,8 @@
   up (owner's decision, 2026-11-14). Its writes
   are `magehand new` (an app's repo on GitHub, and its platform setup: the
   bot with write, the approval ruleset and GitHub's security alerts (alerts only,
-  never Dependabot's update PRs), made true on any non-archived repo
+  never Dependabot's update PRs), and for a Railway app (`--host railway` or
+  the register's host) the `production` branch ruleset, made true on any non-archived repo
   from the template; it never removes anything, edits an existing ruleset or
   changes visibility; and, in the repo's checkout only, the scaffold's missing
   files and AGENTS.md's platform rules, never overwriting another file), `magehand spec check|verify` (one comment,

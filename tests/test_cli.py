@@ -42,6 +42,12 @@ magehand.refresh_workflow = lambda root=None: None
 # setup, setup --refresh and skill --install install the design skills from GitHub: never in a test (no network).
 # DesignSkills tests the installer itself, with its downloads faked.
 magehand.report_design_skills = lambda: True
+# Where an app runs comes from homelab-apps hosts.json on GitHub: every app is a lab app unless a test says otherwise
+# (HostLookup tests the real lookup, RailwayApps patches it).
+HOST_ENTRY = magehand.host_entry
+LAB_ENTRY = {'host': 'lab', 'repo': None, 'project': None, 'domain': None, 'dev': None, 'live': False,
+             'moving_to': None, 'listed': False, 'problem': None}
+magehand.host_entry = lambda name: dict(LAB_ENTRY)
 
 APP = {
     'name': 'demo',
@@ -5818,7 +5824,7 @@ class CommandLine(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pathlib.Path(tmp, 'app.py').write_text('URL = "https://api.openai.com"\n')
             saved = magehand.try_load_app, magehand.github_file
-            magehand.try_load_app = lambda name, root=None: None
+            magehand.try_load_app = lambda name, root=None, entry=None: None
             magehand.github_file = lambda repo, path, required=True: None
             try:
                 code, out, _ = self.run_main('check', 'demo', '--code', tmp, '--json')
@@ -10344,3 +10350,531 @@ class GuideSections(unittest.TestCase):
         self.assertIn('Size it both ways', spec)
         self.assertIn('## Spec', spec, 'the example keeps its own heading line')
         self.assertIn('### not a heading', spec)
+
+
+RAILWAY_ENTRY = dict(LAB_ENTRY, host='railway', listed=True, project='0000', domain='shop.example.com',
+                     dev='dev.shop.example.com')
+
+
+def host_map(**apps):
+    return json.dumps({'schema': 1, 'apps': {name: dict({key: value for key, value in RAILWAY_ENTRY.items()
+                                                         if key not in ('listed', 'problem')}, **fields)
+                                             for name, fields in apps.items()}})
+
+
+class HostLookup(unittest.TestCase):
+    """Where an app runs: homelab-apps hosts.json on main (the production register, published by OpenClaw)."""
+
+    def lookup(self, text, name='demo'):
+        with mock.patch.object(magehand, 'github_file', lambda repo, path, required=True: text):
+            return HOST_ENTRY(name)
+
+    def test_an_app_the_map_does_not_list_or_no_map_yet_is_a_lab_app(self):
+        for text in (None, '', host_map(other={})):
+            entry = self.lookup(text)
+            self.assertEqual((entry['host'], entry['listed'], entry['problem']), ('lab', False, None), text)
+
+    def test_the_maps_entry_wins(self):
+        entry = self.lookup(host_map(demo={'repo': 'demo-site', 'live': True}))
+        self.assertEqual((entry['host'], entry['repo'], entry['live'], entry['listed'], entry['moving_to']),
+                         ('railway', 'demo-site', True, True, None))
+        lab = self.lookup(host_map(demo={'host': 'lab', 'project': None, 'domain': None, 'dev': None,
+                                         'moving_to': 'railway'}))
+        self.assertEqual((lab['host'], lab['moving_to'], lab['live']), ('lab', 'railway', False))
+
+    def test_a_map_it_cannot_read_is_the_lab_with_a_problem(self):
+        for text in ('not json', json.dumps({'schema': 2, 'apps': {}}), json.dumps([]),
+                     host_map(demo={'host': 'mars'}), host_map(demo={'moving_to': 'mars'})):
+            entry = self.lookup(text)
+            self.assertEqual(entry['host'], 'lab', text)
+            self.assertTrue(entry['problem'], text)
+
+        def no_access(*_a, **_k):
+            magehand.die('no GitHub access: run `gh auth login`')
+        with mock.patch.object(magehand, 'github_file', no_access):
+            entry = HOST_ENTRY('demo')
+        self.assertEqual((entry['host'], entry['problem']), ('lab', 'no GitHub access: run `gh auth login`'))
+
+    def test_read_from_homelab_apps_like_the_catalog(self):
+        with tempfile.TemporaryDirectory() as apps, mock.patch.object(magehand, 'APPS_DIR', apps):
+            self.assertEqual(HOST_ENTRY('demo')['host'], 'lab')  # not published yet
+            pathlib.Path(apps, 'hosts.json').write_text(host_map(demo={}))
+            self.assertEqual(HOST_ENTRY('demo')['host'], 'railway')
+
+    def test_which_layout_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local = pathlib.Path(tmp)
+            (local / 'app.yaml').write_text('services: {}\n')
+            lab, railway = dict(LAB_ENTRY), dict(RAILWAY_ENTRY)
+            self.assertFalse(magehand.railway_layout(lab, local))
+            self.assertTrue(magehand.railway_layout(railway, local))
+            self.assertTrue(magehand.railway_layout(railway, None))
+            self.assertFalse(magehand.railway_layout(lab, None))
+            to_railway, to_lab = dict(lab, moving_to='railway'), dict(railway, moving_to='lab')
+            self.assertTrue(magehand.railway_layout(to_railway, local))   # the destination's layout, already
+            self.assertFalse(magehand.railway_layout(to_railway, None))   # the register's host alone
+            self.assertTrue(magehand.railway_layout(to_lab, local))
+            (local / 'base').mkdir()
+            (local / 'base/deployment.yaml').write_text('kind: Deployment\n')
+            self.assertFalse(magehand.railway_layout(to_railway, local))  # still the lab's layout
+            self.assertFalse(magehand.railway_layout(to_lab, local))      # already the lab's layout
+            self.assertTrue(magehand.railway_layout(railway, local))      # a mistake check reports
+
+
+RAILWAY_APP = '''services:
+  db: {type: postgres}
+  ai: {type: llm, models: [paid/m2], search: true}
+env:
+  DATABASE_URL: {from: db.uri}
+  LLM_KEY: {from: ai.api_key}
+  SEARCH_URL: {from: ai.search_url}
+  STRIPE_KEY: {secret: true, local: sk_test_placeholder_only}
+  SESSION_SECRET: {secret: true}
+  APP_URL: {setting: true, value: "https://shop.example.com"}
+  BETA: {setting: true, optional: true}
+'''
+RAILWAY_CODE = '''import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get("PORT", "8000"))
+DATABASE_URL = os.environ["DATABASE_URL"]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/healthz":
+            pass
+'''
+
+
+class RailwayApps(unittest.TestCase):
+    """A Railway app (host: railway in the register): deploy/app.yaml's env:, check's rules, new --host railway and
+    the lab-only commands."""
+
+    def setUp(self):
+        self.entry = dict(RAILWAY_ENTRY)
+        patch = mock.patch.object(magehand, 'host_entry', lambda name: dict(self.entry))
+        patch.start()
+        self.addCleanup(patch.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+
+    def repo(self, app_yaml=RAILWAY_APP, code=RAILWAY_CODE, ui='port: 8000\nenv:\n  DATABASE_URL: ${POSTGRES_URL}\n'
+             '  LLM_KEY: x\n  SEARCH_URL: x\n  SESSION_SECRET: x\npages: []\n', extra=None):
+        files = {'deploy/app.yaml': app_yaml, 'deploy/checks.yaml': 'version: 1\nchecks:\n  - {method: GET, path: '
+                 '/healthz, status: 200}\n', 'app.py': code, 'ui-check.yaml': ui, 'Dockerfile': 'FROM x\n'}
+        files.update(extra or {})
+        for rel, text in files.items():
+            if text is not None:
+                (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / rel).write_text(text)
+        return self.root
+
+    def app(self):
+        return magehand.load_railway_app('demo', self.root / 'deploy', self.entry)
+
+    def check(self, **kw):
+        """check's findings as (level, where, text) for the repo, Dockerfile rules left out."""
+        root = self.repo(**kw)
+        with mock.patch.object(magehand, 'check_dockerfile', lambda root: []), \
+                mock.patch.object(magehand, 'check_build_workflow', lambda root: []):
+            found = magehand.check_railway_app(self.app(), CATALOG_MODELS, root) + \
+                magehand.check_code(root, self.app(), CATALOG_MODELS)
+        return sorted((f['level'], f['where'], f['text']) for f in found)
+
+    def test_the_loader_reads_env_and_blocks_from_app_yaml(self):
+        self.repo()
+        app = magehand.try_load_app('demo', self.root)
+        self.assertEqual((app['host'], app['where'], app['deployment_file']), ('railway', 'deploy', 'deploy/app.yaml'))
+        self.assertEqual(sorted(app['services']), ['ai', 'db'])
+        plan = {entry[0]: entry[1:] for entry in magehand.env_plan(app)}
+        self.assertEqual(plan['DATABASE_URL'], ('db', 'postgres', 'uri'))
+        self.assertEqual(plan['LLM_KEY'], ('ai', 'llm', 'api_key'))
+        self.assertEqual(plan['STRIPE_KEY'], ('value', 'sk_test_placeholder_only'))  # local: stands in
+        self.assertEqual(plan['APP_URL'], ('value', 'https://shop.example.com'))
+        self.assertEqual(plan['SESSION_SECRET'], ('unknown', 'openbao'))  # the platform's, in OpenBao
+        self.assertEqual(magehand.app_port(app), 8000)
+        self.assertEqual(magehand.load_app('demo', self.root)['host'], 'railway')
+
+    def test_the_loader_reads_the_repo_on_main_outside_a_checkout(self):
+        self.entry['repo'] = 'demo-site'
+        seen = []
+
+        def github_file(repo, path, required=True, ref='main'):
+            seen.append((repo, path))
+            return RAILWAY_APP
+        with mock.patch.object(magehand, 'github_file', github_file):
+            app = magehand.load_app('demo')
+        self.assertEqual(seen, [('davidlarrimore/demo-site', 'deploy/app.yaml')])
+        self.assertEqual((app['where'], app['root']), ('davidlarrimore/demo-site deploy', None))
+        with mock.patch.object(magehand, 'github_file', lambda *a, **k: None), self.assertRaises(SystemExit) as ctx:
+            magehand.load_app('demo')
+        self.assertIn('has no deploy/app.yaml on main', str(ctx.exception.code))
+
+    def test_a_lab_app_is_read_as_before(self):
+        self.entry = dict(LAB_ENTRY)
+        with tempfile.TemporaryDirectory() as tmp:
+            app = magehand.try_load_app('demo', deploy_repo(tmp))
+        self.assertEqual(app['where'], 'deploy')
+        self.assertNotIn('host', app)
+
+    def test_a_complete_app_has_no_findings(self):
+        self.assertEqual(self.check(), [])
+
+    def test_no_kubernetes_files_unless_moving_to_the_lab(self):
+        extra = {'deploy/base/deployment.yaml': 'kind: Deployment\n', 'deploy/dev/kustomization.yaml': 'x: 1\n',
+                 'deploy/notes.txt': 'x'}
+        found = self.check(extra=extra)
+        self.assertEqual([(level, w) for level, w, _ in found], [('error', 'deploy/base'), ('error', 'deploy/dev'),
+                                                                 ('warning', 'deploy/notes.txt')])  # breaks nothing
+        self.entry['moving_to'] = 'lab'
+        self.assertEqual([f['where'] for f in magehand.railway_deploy_files(self.root, self.entry)],
+                         ['deploy/notes.txt'])
+
+    def test_every_variable_the_code_reads_is_declared(self):
+        code = RAILWAY_CODE + 'X = os.environ.get("UNDECLARED")\nY = os.getenv("RAILWAY_ENVIRONMENT")\n'
+        found = self.check(code=code)
+        self.assertEqual([(level, where) for level, where, _ in found], [('warning', 'app.py:12')])
+        self.assertIn('UNDECLARED', found[0][2])
+        self.assertIn('deploy/app.yaml env:', found[0][2])
+
+    def test_nothing_lab_only(self):
+        code = RAILWAY_CODE + ('USER = self.headers.get("X-authentik-username")\n'
+                               'LLM = "https://llm.lab.davidlarrimore.com/v1"\n')
+        found = self.check(code=code)
+        # a header's name may be a test or a comment that refuses it: a warning; a *.lab name in code: an error
+        self.assertEqual([(level, where) for level, where, _ in found], [('error', 'app.py:13'), ('warning', 'app.py:12')])
+        self.assertIn("can't reach", found[0][2])
+        self.assertIn('anyone can send it', found[1][2])
+        quiet = RAILWAY_CODE + ('# not https://llm.lab.davidlarrimore.com: unreachable from Railway\n'
+                                'LLM = os.environ.get("SEARCH_URL", "https://llm.lab.davidlarrimore.com/v1")\n')
+        self.assertEqual([(level, where) for level, where, _ in self.check(code=quiet)],
+                         [('warning', 'app.py:12'), ('warning', 'app.py:13')])
+        value = RAILWAY_APP.replace('https://shop.example.com', 'https://shop-dev.lab.davidlarrimore.com')
+        self.assertTrue(any('*.lab host' in text for _, _, text in self.check(app_yaml=value)))
+
+    def test_the_server_reads_port_and_serves_the_health_path(self):
+        found = self.check(code='import os\nDATABASE_URL = os.environ["DATABASE_URL"]\n')
+        self.assertEqual([(level, where) for level, where, _ in found], [('warning', 'Dockerfile'), ('warning', 'code')])
+        self.assertIn('$PORT', found[0][2])
+        self.assertIn('/healthz', found[1][2])
+        no_read = RAILWAY_CODE.replace('os.environ.get("PORT", "8000")', '8000')
+        self.assertEqual(len(self.check(code=no_read, extra={'Dockerfile': 'CMD exec app --port ${PORT}\n'})), 0)
+
+    def test_ui_check_supplies_every_required_variable(self):
+        found = self.check(ui='port: 8000\nenv: {LLM_KEY: x, SEARCH_URL: x}\npages: []\n')
+        self.assertEqual(sorted(text.split()[0] for _, where, text in found if where == 'ui-check.yaml'),
+                         ['DATABASE_URL', 'SESSION_SECRET'])  # local:, a setting's value and optional: true count
+
+    def test_env_declarations(self):
+        bad = '''services:
+  db: {type: postgres}
+  mail: {type: outbound-mail}
+  files: {type: bucket, access: internal}
+  ai: {type: llm}
+env:
+  lower: {secret: true}
+  TWO: {secret: true, setting: true}
+  NONE: {optional: true}
+  NOBLOCK: {from: cache.uri}
+  NOKEY: {from: db.nope}
+  SEARCH: {from: ai.search_url}
+  SECRETVAL: {secret: true, value: "x"}
+  PORT: {setting: true, value: "8000"}
+  EXTRA: {setting: true, value: "x", default: "y"}
+  TOKEN: {secret: true, local: "ghp_abcdefghijklmnop"}
+  NOTTRUE: {secret: yes please}
+'''
+        found = magehand.check_railway_app(magehand.load_railway_app('demo', self.repo(app_yaml=bad) / 'deploy',
+                                                                     self.entry), CATALOG_MODELS)
+        texts = ' | '.join(text for _, _, text in [(f['level'], f['where'], f['text']) for f in found])
+        for expected in ("type 'outbound-mail' is not available on Railway", 'access: internal',
+                         "'lower' is not a variable name", 'TWO: needs exactly one', 'NONE: needs exactly one',
+                         "NOBLOCK: from: 'cache.uri' names no block", "NOKEY: block db (postgres) has no key 'nope'",
+                         'SEARCH: key search_url exists only with `search: true`', 'SECRETVAL: value: is for a setting',
+                         'PORT: Railway sets it', 'EXTRA: unknown keys default', 'TOKEN: local: looks like a key',
+                         'NOTTRUE: secret: must be true'):
+            self.assertIn(expected, texts)
+        self.assertTrue(all(f['level'] == 'error' for f in found))
+
+    def test_pools_and_schedulers_that_keep_dev_awake_warn(self):
+        code = RAILWAY_CODE + ('import sqlalchemy\nfrom apscheduler.schedulers.background import BackgroundScheduler\n'
+                               'engine = sqlalchemy.create_engine(DATABASE_URL)\n'
+                               'quiet = sqlalchemy.create_engine(DATABASE_URL, poolclass=NullPool)\n')
+        found = self.check(code=code)
+        self.assertEqual([(level, where) for level, where, _ in found], [('warning', 'app.py:13'), ('warning', 'app.py:14')])
+        self.assertIn('sleeping dev awake', found[0][2])
+        self.assertIn('Railway cron service', found[0][2] + found[1][2])
+        js = "const { Pool } = require('pg')\nconst a = new Pool({ min: 2 })\nconst b = new Pool({ max: 5 })\n"
+        found = magehand.railway_code_findings('db.js', js)
+        self.assertEqual([f['where'] for f in found], ['db.js:2'])
+        self.assertEqual(magehand.railway_code_findings('r.py', 'import redis\nredis.ConnectionPool()\n'), [])
+
+    def run_check(self, *extra):
+        argv = ['check', 'demo', '--code', str(self.root), '--json', *extra]
+        with mock.patch.object(magehand, 'github_file', lambda *a, **k: ''), \
+                mock.patch.object(magehand, 'check_agents_drift', lambda root: []), \
+                mock.patch.object(magehand, 'check_merged_branch', lambda root: []):
+            code, out, _ = CommandLine.run_main(self, *argv)
+        return code, json.loads(out)
+
+    def test_the_railway_scaffold_passes_check_and_its_own_tests(self):
+        written = magehand.scaffold(self.root, 'demo', 'demo', host='railway')
+        self.assertEqual(sorted(written), sorted(magehand.RAILWAY_SCAFFOLD_FILES))
+        self.assertFalse((self.root / 'deploy/base').exists())
+        self.assertEqual(magehand.parse_post_checks((self.root / 'deploy/checks.yaml').read_text())[0]['path'],
+                         '/healthz')
+        code, report = self.run_check()
+        self.assertEqual((code, report['host'], report['errors'], report['findings']), (0, 'railway', 0, []))
+        run = subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests'],  # noqa: PLW1510
+                             cwd=self.root, capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn('authentik', (self.root / 'app.py').read_text())
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        magehand.scaffold(other.name, 'shop', 'shop-site', host='railway')
+        self.assertIn('app: "shop"', pathlib.Path(other.name, 'deploy/app.yaml').read_text())
+
+    def test_check_while_moving_accepts_either_layout(self):
+        self.entry = dict(LAB_ENTRY, moving_to='railway', listed=True)
+        magehand.scaffold(self.root, 'demo', 'demo', host='railway')
+        code, report = self.run_check()
+        self.assertEqual((code, report['host']), (0, 'railway'))
+        self.entry['moving_to'] = None  # not moving: env: in a lab app's deploy/app.yaml is a mistake
+        code, report = self.run_check()
+        self.assertEqual((code, report['host']), (1, 'lab'))
+        self.assertTrue(any("env: is a Railway app's declaration" in f['text'] for f in report['findings']))
+
+    def test_env_stays_while_moving_to_the_lab(self):
+        """The scaffold PR of a move to the lab: deploy/base is there and env: stays (Railway is still active)."""
+        self.entry['moving_to'] = 'lab'
+        self.repo(extra={'deploy/base/deployment.yaml': 'kind: Deployment\n'})
+        self.assertEqual(magehand.lab_env_declared(self.root, self.entry), [])
+        self.assertFalse(magehand.railway_layout(self.entry, magehand.deploy_dir(self.root)))
+
+    def test_env_is_not_blamed_on_a_host_map_that_could_not_be_read(self):
+        self.repo()
+        self.entry = dict(LAB_ENTRY, problem='no GitHub access')
+        self.assertEqual(magehand.lab_env_declared(self.root, self.entry), [])
+        code, report = self.run_check()
+        self.assertEqual(report['host'], 'lab')  # checked as a lab app, which the hosts.json warning says
+        self.assertIn(('warning', 'hosts.json'), [(f['level'], f['where']) for f in report['findings']])
+        self.assertFalse(any("Railway app's declaration" in f['text'] for f in report['findings']))
+        self.entry = dict(LAB_ENTRY, listed=True)
+        self.assertIn('lists it in the lab', magehand.lab_env_declared(self.root, self.entry)[0]['text'])
+        self.entry = dict(LAB_ENTRY)
+        self.assertIn("doesn't list it", magehand.lab_env_declared(self.root, self.entry)[0]['text'])
+
+    def test_railway_code_rules_without_deploy_app_yaml(self):
+        """No deploy/app.yaml yet: still a Railway app's code rules (it signs its own users in), not the lab's."""
+        self.repo(code=RAILWAY_CODE + 'import passlib\nU = self.headers.get("X-authentik-email")\n')
+        (self.root / 'deploy/app.yaml').unlink()
+        code, report = self.run_check()
+        self.assertEqual(report['host'], 'railway')
+        texts = [f['text'] for f in report['findings']]
+        self.assertFalse(any('authentik signs users in' in t for t in texts), texts)
+        self.assertTrue(any('anyone can send it' in t for t in texts), texts)
+        self.assertIn(('error', 'deploy/app.yaml'), [(f['level'], f['where']) for f in report['findings']])
+
+    def test_an_unreadable_host_map_is_reported(self):
+        self.entry = dict(LAB_ENTRY, problem='no GitHub access')
+        magehand.scaffold(self.root, 'demo', 'demo')
+        code, report = self.run_check()
+        self.assertEqual([(f['level'], f['where']) for f in report['findings']], [('warning', 'hosts.json')])
+        code, report = self.run_check('--strict')
+        self.assertIn(('error', 'hosts.json'), [(f['level'], f['where']) for f in report['findings']])
+
+    def test_lab_only_commands_say_so_and_exit(self):
+        self.repo()
+        for argv in (('job', 'ls'), ('fetch', 'rm'), ('icon', 'generate'), ('bucket', 'usage')):
+            with mock.patch.object(magehand, 'app_repo_here', lambda: 'demo'):
+                code, _, err = Icon.run_main(self, *argv)
+            self.assertEqual(code, 1, argv)
+            self.assertIn(f'`magehand {argv[0]}` is not for a Railway app: demo runs on Railway', err)
+            self.assertEqual(len(err.strip().splitlines()), 1, err)
+        for host, moving in (('lab', 'railway'),  # still in the lab until the move finishes
+                             ('railway', 'lab')):  # the lab's layout is being built: jobs, icon and the rest
+            self.entry['host'], self.entry['moving_to'] = host, moving
+            with mock.patch.object(magehand, 'app_repo_here', lambda: 'demo'):
+                _, _, err = Icon.run_main(self, 'job', 'ls')
+            self.assertNotIn('not for a Railway app', err)
+
+
+class ProductionRuleset(unittest.TestCase):
+    """A Railway app's `production` branch: only the owner (admin) and the deploy step (the bot) move it."""
+
+    GOOD = dict(magehand.PRODUCTION_RULESET, id=9, bypass_actors=magehand.PRODUCTION_RULESET['bypass_actors'] + [
+        {'actor_id': 42, 'actor_type': 'User', 'bypass_mode': 'always'}])
+
+    def test_problems(self):
+        self.assertEqual(magehand.production_ruleset_problems(self.GOOD, 42), [])
+        cases = ((dict(self.GOOD, enforcement='evaluate'), 'enforcement'),
+                 (dict(self.GOOD, conditions={'ref_name': {'include': ['~DEFAULT_BRANCH']}}), 'production branch'),
+                 (dict(self.GOOD, rules=[{'type': 'deletion'}]), 'creation, update'),
+                 (dict(self.GOOD, bypass_actors=self.GOOD['bypass_actors'] + [
+                     {'actor_id': 4, 'actor_type': 'RepositoryRole'}]), 'lets others'),
+                 (dict(self.GOOD, bypass_actors=magehand.PRODUCTION_RULESET['bypass_actors']), 'not on its bypass'))
+        for ruleset, why in cases:
+            self.assertIn(why, '; '.join(magehand.production_ruleset_problems(ruleset, 42)), why)
+        unread = {k: v for k, v in self.GOOD.items() if k != 'bypass_actors'}
+        self.assertIsNone(magehand.production_ruleset_problems(unread, 42))
+
+    def fake(self, existing=None):
+        self.posted = []
+
+        def gh(*args, **kw):
+            if args[:3] == ('api', '-X', 'POST'):
+                self.posted.append(json.loads(kw['stdin']))
+                return 0, '', ''
+            if args[1].startswith('repos/davidlarrimore/shop/rulesets?'):
+                return 0, json.dumps([{'id': 9, 'name': existing['name']}] if existing else []), ''
+            if args[1] == 'repos/davidlarrimore/shop/rulesets/9':
+                return 0, json.dumps(existing), ''
+            if args[1] == 'users/davidlarrimore-bot':
+                return 0, '42\n', ''
+            return 1, '', 'unexpected'
+        patch = mock.patch.object(magehand, 'gh_cli', gh)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_added_with_the_bot_when_missing_and_never_changed(self):
+        self.fake()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(magehand.ensure_production_ruleset('davidlarrimore/shop'), 'created')
+        self.assertEqual(self.posted, [{k: v for k, v in self.GOOD.items() if k != 'id'}])
+        self.fake(self.GOOD)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(magehand.ensure_production_ruleset('davidlarrimore/shop'), 'exists')
+        self.fake(dict(self.GOOD, enforcement='disabled'))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(magehand.ensure_production_ruleset('davidlarrimore/shop'), 'weak')
+        self.assertEqual(self.posted, [])
+
+    def test_unreadable_rulesets_add_nothing_and_say_so(self):
+        """No admin, a rate limit or no network: it may be there, so nothing is added and no false alarm."""
+        self.fake()
+        with mock.patch.object(magehand, 'gh_json_pages', lambda path: (None, 'HTTP 403')), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(magehand.ensure_production_ruleset('davidlarrimore/shop'), 'unknown')
+        self.assertEqual(self.posted, [])
+        self.assertIn('could not read its rulesets (HTTP 403)', err.getvalue())
+        self.assertNotIn('anyone who can push', err.getvalue())
+        steps = magehand.production_steps('davidlarrimore/shop', 'unknown')
+        self.assertEqual(len(steps), 1)
+        self.assertIn('magehand new shop --no-clone --host railway', steps[0])
+        self.assertNotIn('add the ruleset', steps[0])
+
+
+class NewRailway(unittest.TestCase):
+    """`new --host railway`: the Railway scaffold and the production ruleset; the register decides afterwards."""
+
+    setUp_new = New.setUp
+    fake_new = New.fake
+
+    def setUp(self):
+        self.setUp_new()
+        self.entry = dict(LAB_ENTRY)
+        patch = mock.patch.object(magehand, 'host_entry', lambda name: dict(self.entry))
+        patch.start()
+        self.addCleanup(patch.stop)
+        def fake(**kw):
+            self.fake_new(**kw)
+            inner = magehand.gh_cli
+
+            def gh(*args, **kwargs):
+                if args[:2] == ('api', 'users/davidlarrimore-bot'):
+                    return 0, '42\n', ''
+                if args[:3] == ('api', '-H', 'Accept: application/vnd.github.raw'):  # no deploy/app.yaml yet
+                    return 1, '', 'gh: Not Found (HTTP 404)'
+                return inner(*args, **kwargs)
+            magehand.gh_cli = gh
+        self.fake = fake
+
+    def run_json(self, *argv):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            magehand.cmd_new(magehand.build_parser().parse_args(['new', *argv, '--json']))
+        return json.loads(out.getvalue())
+
+    def test_adds_the_production_ruleset_and_asks_for_the_register_entry(self):
+        self.fake()
+        report = self.run_json('elvis', '--host', 'railway', '--no-clone')
+        self.assertEqual((report['host'], report['production']), ('railway', 'created'))
+        production = [json.loads(body) for body in self.posted if 'production' in body]
+        self.assertEqual(production[0]['conditions']['ref_name']['include'], ['refs/heads/production'])
+        self.assertIn({'actor_id': 42, 'actor_type': 'User', 'bypass_mode': 'always'}, production[0]['bypass_actors'])
+        self.assertIn('production register', report['next'])
+
+    def test_a_failed_production_ruleset_names_the_rerun_with_its_host(self):
+        steps = magehand.production_steps('davidlarrimore/elvis', 'failed')
+        self.assertIn('magehand new elvis --host railway --no-clone', steps[0])
+
+    def test_a_lab_app_gets_no_production_ruleset(self):
+        self.fake()
+        report = self.run_json('elvis', '--no-clone')
+        self.assertEqual((report['host'], report['production']), ('lab', None))
+        self.assertFalse([body for body in self.posted if 'production' in body])
+
+    def test_the_register_decides_after_creation(self):
+        self.entry = dict(RAILWAY_ENTRY)
+        self.fake(exists='true\nfalse', collaborator=True, ruleset=True)
+        report = self.run_json('elvis', '--no-clone')  # no --host: the register's
+        self.assertEqual(report['host'], 'railway')
+        self.assertNotIn('production register', report['next'] or '')
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
+            magehand.cmd_new(magehand.build_parser().parse_args(['new', 'elvis', '--host', 'lab', '--no-clone']))
+        self.assertIn('the production register says elvis runs on railway', err.getvalue())
+
+    def test_seeds_env_in_a_named_railway_app(self):
+        self.fake()
+        self.run_json('elvis', '--app-name', 'shop', '--host', 'railway', '--no-clone')
+        seeds = [c for c in self.calls if c[:4] == ('api', '-X', 'PUT', 'repos/davidlarrimore/elvis/contents/deploy/app.yaml')]
+        body = base64.b64decode(seeds[0][-1].split('=', 1)[1]).decode()
+        self.assertIn('env: {}', body)
+        self.assertIn('app: "shop"', body)
+
+
+class DoctorRailway(unittest.TestCase):
+    """doctor checks a Railway app repo's `production` ruleset (and a lab app's not at all)."""
+
+    STATE = {'bot': 'write', 'ruleset': 'ok', 'ruleset_detail': '', 'checks': 'ok', 'checks_detail': '',
+             'private': True, 'archived': False, 'alerts': 'on'}
+
+    def doctor(self, entry, production):
+        seen = []
+
+        def status(repo):
+            seen.append(repo)
+            return production
+        with mock.patch.object(magehand, 'stale_agents', lambda: ([], None)), \
+                mock.patch.object(magehand, 'github_token', lambda: 't'), \
+                mock.patch.object(magehand, 'github_file', lambda *a, **k: 'x'), \
+                mock.patch.object(magehand, 'install_method', lambda: 'uv'), \
+                mock.patch.object(magehand, 'current_repo', lambda *a: 'davidlarrimore/shop'), \
+                mock.patch.object(magehand, 'checkout_app', lambda *a: 'shop'), \
+                mock.patch.object(magehand, 'repo_state', lambda repo: dict(self.STATE)), \
+                mock.patch.object(magehand, 'host_entry', lambda name: dict(entry)), \
+                mock.patch.object(magehand, 'production_ruleset_status', status), \
+                mock.patch.object(magehand, 'doctor_hook', lambda: None), \
+                mock.patch.object(magehand, 'cluster_access', lambda: None), \
+                mock.patch.object(magehand, 'approvals_missing', lambda: []), \
+                mock.patch.object(magehand, 'signin_left', lambda *a, **k: 3600), \
+                mock.patch.object(magehand, 'configured_runtime', lambda: 'none'), \
+                mock.patch.object(magehand.urllib.request, 'urlopen', lambda *a, **k: mock.Mock(status=200)):
+            code, out, _ = CommandLine.run_main(self, 'doctor', '--json')
+        return code, json.loads(out), seen
+
+    def test_a_railway_app_needs_the_production_ruleset(self):
+        label = "davidlarrimore/shop: ruleset 'production: owner's release only'"
+        code, report, _ = self.doctor(RAILWAY_ENTRY, ('ok', ''))
+        self.assertEqual(code, 0)
+        self.assertIn({'check': label, 'ok': True, 'hint': ''}, report['checks'])
+        code, report, _ = self.doctor(RAILWAY_ENTRY, ('missing', ''))
+        self.assertEqual(code, 1)
+        self.assertIn('magehand new shop', [c for c in report['checks'] if c['check'] == label][0]['hint'])
+        code, report, _ = self.doctor(RAILWAY_ENTRY, (None, 'HTTP 403'))
+        self.assertEqual((code, [c['ok'] for c in report['checks'] if c['check'] == label]), (0, [None]))
+
+    def test_a_lab_app_is_not_asked_for_it(self):
+        code, report, seen = self.doctor(LAB_ENTRY, ('missing', ''))
+        self.assertEqual((code, seen), (0, []))
