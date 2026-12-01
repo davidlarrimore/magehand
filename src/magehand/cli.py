@@ -1535,11 +1535,28 @@ def failing_checks(rollup):
 GREEN_CONCLUSIONS = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 
 
+def latest_checks(rollup):
+    """A PR's statusCheckRollup with only the latest run of each check, as `gh pr checks` shows it (#161). The
+    rollup keeps every run on the head: a run a newer one superseded (cancelled when a draft was readied, or re-run)
+    is history, not the check's result. A check is its workflow and name (a StatusContext: its context); the latest
+    is the one started last, and one not started yet (no time) is newer than any that has."""
+    latest = {}
+    for i, c in enumerate(rollup or []):
+        key = (c.get('__typename'), c.get('workflowName'), c.get('name') or c.get('context') or '?')
+        when = c.get('startedAt') or c.get('createdAt')
+        rank = (when is None and c.get('status') not in (None, 'COMPLETED'), when or '', -i)
+        if key not in latest or rank > latest[key][0]:
+            latest[key] = (rank, c)
+    keep = {id(c) for _, c in latest.values()}
+    return [c for c in rollup or [] if id(c) in keep]
+
+
 def not_green_checks(rollup):
     """'name (result)' for each finished entry of a PR's statusCheckRollup that isn't a pass: a CheckRun whose
-    conclusion isn't in GREEN_CONCLUSIONS, a StatusContext in FAILURE or ERROR."""
+    conclusion isn't in GREEN_CONCLUSIONS, a StatusContext in FAILURE or ERROR. Only each check's latest run
+    counts (latest_checks)."""
     out = []
-    for c in rollup or []:
+    for c in latest_checks(rollup):
         name = c.get('name') or c.get('context') or '?'
         if c.get('state') in ('FAILURE', 'ERROR'):
             out.append(f'{name} ({c["state"].lower()})')
@@ -1551,7 +1568,7 @@ def not_green_checks(rollup):
 def pending_checks(rollup):
     """Names of the entries of a PR's statusCheckRollup that haven't finished: CheckRuns not COMPLETED and
     StatusContexts still PENDING or EXPECTED."""
-    return [c.get('name') or c.get('context') or '?' for c in rollup or []
+    return [c.get('name') or c.get('context') or '?' for c in latest_checks(rollup)
             if (c.get('status') and c.get('status') != 'COMPLETED') or c.get('state') in ('PENDING', 'EXPECTED')]
 
 
@@ -2594,8 +2611,8 @@ GITHUB_API = 'https://api.github.com/'
 # The `gh pr list --json` fields magehand reads, as GraphQL: the same names and shapes gh returns.
 PR_LIST_FIELDS = {'number': 'number', 'state': 'state', 'mergedAt': 'mergedAt', 'title': 'title', 'body': 'body',
                   'statusCheckRollup': 'commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) '
-                                       '{ nodes { __typename ... on CheckRun { name status conclusion } '
-                                       '... on StatusContext { context state } } } } } } }'}
+                                       '{ nodes { __typename ... on CheckRun { name status conclusion startedAt } '
+                                       '... on StatusContext { context state createdAt } } } } } } }'}
 
 
 def github_request(method, path, body=None, accept='application/vnd.github+json'):
@@ -9227,7 +9244,7 @@ def cmd_pr(a):
 # needs the agent or the PR is done, then prints what happened and the next step and exits, so an agent that
 # runs it in the background (Claude Code wakes when it exits) or in the foreground (Codex) picks the work up.
 # Exit 0: done (`result` merged, held, green, reviewed); 1: something to do, `next:` says what (findings,
-# failed, closed, stalled, unrequested, live-test, timeout). Usage errors exit 2, as everywhere.
+# failed, cancelled, closed, stalled, unrequested, live-test, timeout). Usage errors exit 2, as everywhere.
 
 WATCH_FIELDS = PR_FIELDS + ',reviews,assignees,labels,files,comments'
 # The Requirements Owner's verdict on a head (homelab#742): OpenClaw's comment carries this mark, and a PR that closes
@@ -9334,6 +9351,12 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
         return 'merged', 'merged', None
     if pr.get('state') == 'CLOSED':
         return 'closed', 'closed without merging', 'ask the owner why, if you did not close it'
+    if failing and all(f.endswith(' (cancelled)') for f in failing):
+        # Nothing failed: a run was stopped (a runner went away, someone cancelled it). Re-running it costs no push,
+        # so the head, its review and its live test stay (#161).
+        return 'cancelled', f'checks cancelled on {head[:7]}: {", ".join(failing)}', \
+            (f're-run them (`gh pr checks {n}` links each run; `gh run rerun RUN_ID --failed`), no push needed, '
+             f'then `magehand pr watch {n}`')
     if failing:
         undo = '' if pr.get('isDraft') else f'`gh pr ready {n} --undo`, '
         return 'failed', f'checks failed on {head[:7]}: {", ".join(failing)}', \
