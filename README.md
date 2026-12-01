@@ -122,8 +122,8 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 
 | Command | What it does |
 | --- | --- |
-| `magehand new REPO` | Create an app's repo for the platform, or repair one (private, the bot with write, the approval and checks rulesets, security alerts on) |
-| `magehand icon set FILE / icon generate` | Set the app's icon (its tile in the app library) |
+| `magehand new REPO [--host lab\|railway]` | Create an app's repo for the platform, or repair one (private, the bot with write, the approval and checks rulesets, security alerts on). `--host railway`: the Railway scaffold (no Kubernetes files) and the `production` ruleset; afterwards the production register says where the app runs |
+| `magehand icon set FILE / icon generate` | Set the app's icon (its tile in the app library; lab apps only) |
 
 **Learn the platform and check an app**
 
@@ -132,7 +132,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | `magehand guide [TOPIC ["SECTION"]] / guide search WORDS` | Read the platform guide (homelab-apps `docs/platform/`): a topic, one section, or the sections that best answer a question |
 | `magehand app [APP]` | The app's blocks, the env vars its pod gets and where each comes from, its URLs |
 | `magehand status [APP] [--watch]` | Where the app is: set up, registered, built, on dev and prod |
-| `magehand check [APP] [--ui]` | Check the app against the platform's rules, `build.yaml` exactly the template's included (before every push; `--ui` runs CI's browser check) |
+| `magehand check [APP] [--ui]` | Check the app against the platform's rules, `build.yaml` exactly the template's included (before every push; `--ui` runs CI's browser check). A Railway app gets Railway's rules: `deploy/app.yaml` `env:` declares every variable, no Kubernetes files, nothing lab-only |
 | `magehand verify` | Run the platform's static checks on what you'll push, as CI does |
 | `magehand api PATH [--prod]` | Call the app's API on dev or production, as you (a write carries the app's own `Origin`, as a browser's does) |
 | `magehand llm usage [--env dev\|prod] [--by kind\|model\|stage\|prompt] [--since D] [--until D]` | The app's LLM tokens and cost from the platform: each llm block, dev and prod apart, the budget and its reset date; a lab agent sees its own key's |
@@ -145,8 +145,8 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | `magehand pr ready [N] / pr watch [N]` | Mark a green PR ready and request OpenClaw's review, then follow it until it needs you or is done (findings, a failed or cancelled check, or a verify verdict for its head that isn't `met`); a check counts by its latest run on the head, as `gh pr checks` shows it |
 | `magehand pr answer [N] [K]` | List the findings of OpenClaw's latest review (answered ones marked), or answer finding K with a PR comment (`-m TEXT`, `--body-file FILE`): the condition of the review's bar it fails and the fact that shows it, or the issue it's parked in. Then `pr ready` again: OpenClaw judges the answers on the same head, with no push and no CI run |
 | `magehand release [APP]` | Cut the app's production release (the next `vX.Y.Z`), only when the owner asks |
-| `magehand job add / rm / ls` | Add, remove and list the app's scheduled jobs (CronJobs) |
-| `magehand fetch init / fetch rm` | Scaffold the app's fetch zone (fetching URLs nobody vouches for) |
+| `magehand job add / rm / ls` | Add, remove and list the app's scheduled jobs (CronJobs; lab apps only) |
+| `magehand fetch init / fetch rm` | Scaffold the app's fetch zone (fetching URLs nobody vouches for; lab apps only) |
 
 **Run an app locally**
 
@@ -154,7 +154,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | --- | --- |
 | `magehand run -- CMD / run --container` | Run a command, or the app's image, with its pod's env |
 | `magehand dev up / down / status` | Local containers for the app's postgres, redis and bucket blocks |
-| `magehand bucket ls / cp / sync / url / usage` | Read and write the app's object storage |
+| `magehand bucket ls / cp / sync / url / usage` | Read and write the app's object storage (lab apps only) |
 | `magehand runtime` | Show or set the container runtime |
 | `magehand login` | Sign in to OpenBao and app APIs with your passkey |
 
@@ -163,7 +163,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | Command | What it does |
 | --- | --- |
 | `magehand setup` | Set this machine up (once) |
-| `magehand doctor` | Check this machine, the sign-in and this app repo's setup |
+| `magehand doctor` | Check this machine, the sign-in and this app repo's setup (a Railway app's `production` ruleset too) |
 | `magehand hooks install / status / remove` | The pre-push hook that runs `verify` |
 | `magehand upgrade` | Upgrade magehand, its skills (homelab-app and the pinned design skills) and approvals |
 | `magehand rules` | Write the platform's working rules for agents (`magehand guide workflow`) into this app checkout as `.magehand/workflow.md`, which its CLAUDE.md imports; kept out of Git. `status`, `check`, `verify`, `new` and a new Claude Code session do it too; run it before a headless agent run on a fresh clone |

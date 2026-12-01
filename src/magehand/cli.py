@@ -276,10 +276,15 @@ def pinned_source(spec):
     return source if isinstance(source, dict) and source.get('ref') else None
 
 
-def load_app(name, root=None):
+def load_app(name, root=None, entry=None):
     """The app's block requests and pod spec: from `root`/deploy/ when that checkout has one, else from
-    homelab-apps apps/<name>/. `where` says which."""
+    homelab-apps apps/<name>/. `where` says which. A Railway app (the register's host, hosts.json) has no
+    Kubernetes files: its blocks and env come from deploy/app.yaml's env: (load_railway_app)."""
     local = deploy_dir(root) if root else None
+    if not has_base(local):  # only then can it be a Railway app's layout: a lab app's base needs no lookup
+        entry = entry or host_entry(name)
+        if railway_layout(entry, local):
+            return load_railway_app(name, local, entry)
     pinned = None
     if local:
         where = DEPLOY
@@ -380,6 +385,139 @@ def registered_apps():
         except yaml.YAMLError:
             return None
     return found
+
+
+# --- where an app runs: the lab or Railway ------------------------------------
+# The production register (homelab platform/prod-apps/apps.yaml) decides where each app runs; OpenClaw's
+# catalog-sync publishes it to homelab-apps as hosts.json, beside catalog.yaml, so magehand and CI read it
+# without access to homelab. An app the map doesn't list runs in the lab. No command asks.
+HOSTS_FILE = 'hosts.json'
+HOSTS = ('lab', 'railway')
+HOST_FIELDS = ('repo', 'project', 'domain', 'dev', 'moving_to')
+RAILWAY_SEE = 'railway'  # the guide's topic for Railway apps
+
+
+def host_entry(name):
+    """Where app `name` runs, from homelab-apps hosts.json on main (read as catalog.yaml is): {'host': 'lab' or
+    'railway', 'repo', 'project', 'domain', 'dev', 'live', 'moving_to', 'listed' (the map names the app),
+    'problem' (why the map couldn't be read, else None)}. An app the map doesn't list, a map not published yet
+    and a map that can't be read all mean the lab; 'problem' tells the last apart (check reports it)."""
+    entry = {'host': 'lab', 'repo': None, 'project': None, 'domain': None, 'dev': None, 'live': False,
+             'moving_to': None, 'listed': False, 'problem': None}
+    try:
+        text = github_file(APPS_REPO, HOSTS_FILE, required=False)
+    except SystemExit as error:  # no GitHub token, or offline with nothing cached
+        return dict(entry, problem=str(error.code).replace('magehand: ', ''))
+    if not (text or '').strip():
+        return entry
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    apps = data.get('apps') if isinstance(data, dict) and data.get('schema') == 1 else None
+    if not isinstance(apps, dict):
+        return dict(entry, problem=f'{APPS_REPO} {HOSTS_FILE} is not a schema 1 host map')
+    found = apps.get(name)
+    if found is None:
+        return entry
+    if not isinstance(found, dict) or found.get('host') not in HOSTS or found.get('moving_to') not in (None,) + HOSTS:
+        return dict(entry, problem=f'{APPS_REPO} {HOSTS_FILE}: the entry for {name} is not understood')
+    entry.update({key: found.get(key) for key in HOST_FIELDS})
+    entry.update(host=found['host'], live=found.get('live') is True, listed=True)
+    return entry
+
+
+def on_railway(name):
+    """True when app `name` runs on Railway now (the register's host: an app moving to Railway still runs in
+    the lab until the move finishes)."""
+    return host_entry(name)['host'] == 'railway'
+
+
+def not_on_railway(command, name, why):
+    """Exit with one line when `name` runs on Railway, where `command` (a lab feature) doesn't apply."""
+    if on_railway(name):
+        die(f'`magehand {command}` is not for a Railway app: {name} runs on Railway, where {why} '
+            f'(`magehand guide {RAILWAY_SEE}`)')
+
+
+def has_base(local):
+    """True when deploy/ (`local`) has Kubernetes manifests in base/."""
+    return bool(local) and any((pathlib.Path(local) / 'base').glob('*.y*ml'))
+
+
+def railway_layout(entry, local):
+    """True when the app's deployment is read as a Railway app's (deploy/app.yaml's env:, no Kubernetes files):
+    it runs on Railway, or is moving there and its checkout already has the destination's layout (no base/).
+    While it moves either way, the other host's layout is accepted too. Without a checkout's deploy/ (`local`
+    None), the register's host alone decides."""
+    if not local:
+        return entry['host'] == 'railway'
+    if entry['host'] == 'railway':
+        return not (entry.get('moving_to') == 'lab' and has_base(local))
+    return entry.get('moving_to') == 'railway' and not has_base(local)
+
+
+ENV_VAR = re.compile(r'^[A-Z][A-Z0-9_]*$')
+
+
+def railway_container_env(spec):
+    """deploy/app.yaml's env: as a container's env list, so env_plan, app and check read a Railway app as they
+    read a lab one: `from: BLOCK.KEY` maps the block's key, a setting gives its value, and `local:` (a non-secret
+    placeholder) stands in for a value only the platform has. A secret without one is the platform's (OpenBao),
+    unknown here. Entries that aren't understood are skipped: check reports them."""
+    declared = spec.get('env') if isinstance(spec.get('env'), dict) else {}
+    services = spec.get('services') if isinstance(spec.get('services'), dict) else {}
+    env = []
+    for var, item in declared.items():
+        if not isinstance(var, str) or not isinstance(item, dict):
+            continue
+        if 'from' in item:
+            block, _, key = str(item['from']).partition('.')
+            svc = services.get(block)
+            kind = svc.get('type') if isinstance(svc, dict) else None
+            secret = SECRET_NAME[kind].format(block) if kind in SECRET_NAME else block
+            env.append({'name': var, 'valueFrom': {'secretKeyRef': {'name': secret, 'key': key}}})
+        elif 'local' in item:
+            env.append({'name': var, 'value': str(item['local'])})
+        elif item.get('setting') is True and 'value' in item:
+            env.append({'name': var, 'value': str(item['value'])})
+        else:  # a secret (or a setting without a value): the platform's, in OpenBao
+            env.append({'name': var, 'valueFrom': {'secretKeyRef': {'name': 'openbao', 'key': var}}})
+    return env
+
+
+def load_railway_app(name, local, entry):
+    """A Railway app's blocks and env from deploy/app.yaml (app:, services:, env:): from the checkout's deploy/
+    (`local`) when it has one, else from the app's repo on main. The same shape as load_app's, with a container
+    made from env: (there are no Kubernetes files: Railway runs the Dockerfile), and `host` 'railway'."""
+    if local:
+        where, root = DEPLOY, pathlib.Path(local).parent
+        text = (pathlib.Path(local) / 'app.yaml').read_text()
+    else:
+        repo = f"{OWNER}/{entry.get('repo') or name}"
+        where, root = f'{repo} {DEPLOY}', None
+        text = github_file(repo, f'{DEPLOY}/app.yaml', required=False)
+        if text is None:
+            die(f'{name} runs on Railway, but {repo} has no {DEPLOY}/app.yaml on main: write it (app:, services:, '
+                f'env:; `magehand guide {RAILWAY_SEE}`) and merge it')
+    try:
+        spec = yaml.safe_load(text) or {}
+    except yaml.YAMLError as error:
+        die(f'{where}/app.yaml is not valid YAML: {str(error).splitlines()[0] if str(error) else error}')
+    if not isinstance(spec, dict):
+        die(f'{where}/app.yaml must be a mapping (app:, services:, env:)')
+    port = 8000  # the port local runs use (Railway sets PORT itself): ui-check.yaml's, as CI's browser check
+    try:
+        ui = yaml.safe_load((root / 'ui-check.yaml').read_text()) if root else None
+    except (OSError, yaml.YAMLError):
+        ui = None
+    if isinstance(ui, dict) and isinstance(ui.get('port'), int) and not isinstance(ui.get('port'), bool):
+        port = ui['port']
+    container = {'name': 'app', 'env': railway_container_env(spec), 'ports': [{'containerPort': port}]}
+    services = spec.get('services') if isinstance(spec.get('services'), dict) else {}
+    return {'name': name, 'spec': spec, 'services': services, 'container': container,
+            'pod': {'containers': [container]}, 'where': where, 'deployment_file': f'{DEPLOY}/app.yaml',
+            'root': root, 'pin': None, 'selector': {}, 'host': 'railway', 'host_entry': entry}
 
 
 CHECK_STRICT = False  # cmd_check's --strict, for a rule that couldn't run
@@ -2618,7 +2756,7 @@ APP_NAME = re.compile(r'^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$')  # homelab-apps v
 RESERVED = {'argocd', 'authentik', 'cloudflared', 'external-secrets', 'ingress', 'kyverno', 'litellm', 'outbound-mail',
             'monitoring', 'openbao', 'openclaw', 'trivy-system', 'default', 'agent-app-groups', 'auth', 'llm', 'www',
             'tunnel-test', 'mail', 'api', 'status', 'object-storage', 'files', 'files-dev', 'github-hooks', 'lab-facts',
-            'sablier', 'grafana', 'prometheus', 'alertmanager', 'hooks',
+            'sablier', 'grafana', 'prometheus', 'alertmanager', 'hooks', 'staging',
             'homelab', 'homelab-apps', 'homelab-app-template', 'homelab-events', 'magehand'}
 
 
@@ -3041,6 +3179,120 @@ def ensure_checks(repo):
     return 'failed'
 
 
+# A Railway app's production environment deploys the `production` branch, so whoever moves it deploys production
+# (homelab docs/plans/railway-hosted-apps.md). Nobody may create, update or delete it but the owner (the admin role)
+# and the lab's deploy step, which moves it as OpenClaw's bot on the owner's release. The builder has the same write
+# role as the bot, so the bypass names the bot's account, not a role. Creation matters: before the first release the
+# branch doesn't exist, and whoever pushes it first deploys production.
+PRODUCTION_BRANCH = 'production'
+PRODUCTION_RULESET = {
+    'name': "production: owner's release only", 'target': 'branch', 'enforcement': 'active',
+    'conditions': {'ref_name': {'include': [f'refs/heads/{PRODUCTION_BRANCH}'], 'exclude': []}},
+    'rules': [{'type': 'creation'}, {'type': 'update'}, {'type': 'deletion'}, {'type': 'non_fast_forward'}],
+    'bypass_actors': [{'actor_id': 5, 'actor_type': 'RepositoryRole', 'bypass_mode': 'always'}],  # + the bot's account
+}
+PRODUCTION_RULES = ('creation', 'update', 'deletion')
+
+
+def bot_account_id():
+    """(OpenClaw's bot's GitHub account id, None), or (None, why) when it can't be read."""
+    code, out, err = gh_probe('api', f'users/{BOT}', '--jq', '.id')
+    out = (out or '').strip()
+    return (int(out), None) if code == 0 and out.isdigit() else (None, err or f'could not read {BOT}\'s account id')
+
+
+def production_ruleset_problems(ruleset, bot_id):
+    """Why a ruleset named like PRODUCTION_RULESET would not keep `production` to the owner and the deploy step
+    (a list, empty when it would): not active, not on refs/heads/production, a rule missing, or a bypass for
+    anyone else (or, when `bot_id` is known, none for the bot). None when its bypass list can't be read (GitHub
+    sends it only to an admin)."""
+    found = []
+    if ruleset.get('enforcement') != 'active':
+        found.append(f"enforcement is {ruleset.get('enforcement')!r}, not 'active'")
+    include = ((ruleset.get('conditions') or {}).get('ref_name') or {}).get('include') or []
+    if f'refs/heads/{PRODUCTION_BRANCH}' not in include:
+        found.append(f'it does not apply to the {PRODUCTION_BRANCH} branch')
+    types = {rule.get('type') for rule in ruleset.get('rules') or []}
+    missing = [rule for rule in PRODUCTION_RULES if rule not in types]
+    if missing:
+        found.append(f'it does not restrict {", ".join(missing)}')
+    if 'bypass_actors' not in ruleset:
+        return None
+    allowed = [(5, 'RepositoryRole')] + ([(bot_id, 'User')] if bot_id else [])
+    others = [actor for actor in ruleset['bypass_actors'] or []
+              if (actor.get('actor_id'), actor.get('actor_type')) not in allowed
+              and not (bot_id is None and actor.get('actor_type') == 'User')]
+    if others:
+        found.append('its bypass list lets others than the owner and the deploy step through')
+    if bot_id and not any((a.get('actor_id'), a.get('actor_type')) == (bot_id, 'User')
+                          for a in ruleset['bypass_actors'] or []):
+        found.append(f'{BOT} (the deploy step) is not on its bypass list, so a release never reaches production')
+    return found
+
+
+def production_ruleset_status(repo):
+    """(state, detail) of the repo's `production` ruleset: 'ok', 'missing', 'weak' (detail says why) or None when
+    it could not be read (no gh, no admin, rate limit, network: detail has the reason)."""
+    listed, err = gh_json_pages(f'repos/{repo}/rulesets')
+    if listed is None:
+        return None, err
+    listed = [r for r in listed if isinstance(r, dict) and r.get('name') == PRODUCTION_RULESET['name']]
+    if not listed:
+        return 'missing', ''
+    code, out, err = gh_probe('api', f"repos/{repo}/rulesets/{listed[0]['id']}")
+    if code != 0:
+        return None, err or 'gh api failed'
+    try:
+        ruleset = json.loads(out)
+    except ValueError:
+        return None, 'unreadable answer from GitHub'
+    bot_id, _ = bot_account_id()
+    problems = production_ruleset_problems(ruleset, bot_id)
+    if problems is None:
+        return None, 'its bypass list needs admin to read'
+    return ('weak', '; '.join(problems)) if problems else ('ok', '')
+
+
+def ensure_production_ruleset(repo):
+    """Make sure a Railway app's repo keeps `production` to the owner and the deploy step: 'exists', 'created',
+    'weak' or 'failed' (a warning, as for the other rulesets). An existing ruleset is never changed."""
+    state, detail = production_ruleset_status(repo)
+    name = PRODUCTION_RULESET['name']
+    if state == 'ok':
+        print(f"{repo}: ruleset '{name}' already there", file=sys.stderr)
+        return 'exists'
+    if state == 'weak':
+        print(f"{repo}: ruleset '{name}' exists but would not keep {PRODUCTION_BRANCH} to your releases ({detail}); "
+              "fix it in the repo's Settings > Rules (magehand leaves an existing ruleset alone)", file=sys.stderr)
+        return 'weak'
+    if state == 'missing':
+        bot_id, detail = bot_account_id()
+        if bot_id:
+            body = dict(PRODUCTION_RULESET, bypass_actors=PRODUCTION_RULESET['bypass_actors'] + [
+                {'actor_id': bot_id, 'actor_type': 'User', 'bypass_mode': 'always'}])
+            code, _, detail = gh_cli('api', '-X', 'POST', f'repos/{repo}/rulesets', '--input', '-',
+                                     stdin=json.dumps(body))
+            if code == 0:
+                print(f"{repo}: ruleset '{name}' added (only you and the deploy step, as {BOT}, may create, move or "
+                      f'delete {PRODUCTION_BRANCH})', file=sys.stderr)
+                return 'created'
+    print(f"{repo}: could not add the ruleset '{name}' ({detail or 'gh api failed'}); anyone who can push may "
+          f'deploy production by pushing {PRODUCTION_BRANCH} until it exists', file=sys.stderr)
+    return 'failed'
+
+
+def production_steps(repo, production):
+    """What the production ruleset leaves you, from ensure_production_ruleset's result."""
+    name = PRODUCTION_RULESET['name']
+    if production == 'weak':
+        return [f"do:    fix the ruleset '{name}' in the repo's Settings > Rules: only the admin role and {BOT} may "
+                f'create, move or remove the {PRODUCTION_BRANCH} branch (magehand leaves an existing ruleset alone)']
+    if production == 'failed':
+        return [f"do:    add the ruleset '{name}' (only an admin can): run `magehand new {repo.split('/', 1)[1]} "
+                "--no-clone` again, or add it in Settings > Rules"]
+    return []
+
+
 # GitHub's security alerts (Dependabot alerts only, never its update PRs: Renovate is the one source of dependency
 # PRs). Renovate's `vulnerabilityAlerts` reads them, transitive lockfile entries included, and opens a fix at once,
 # outside its schedule; with them off an advisory reaches nobody until a scan fails the builds (homelab, cross-spawn,
@@ -3352,13 +3604,119 @@ SCAFFOLD_CODE = ('Dockerfile', '.dockerignore', 'requirements-test.txt', '.cover
 OWN_CODE = ('Dockerfile', 'app.py', 'main.py', 'tests', 'src', 'package.json', 'pyproject.toml', 'requirements.txt',
             'go.mod', 'Cargo.toml', 'Gemfile', 'pom.xml')
 SCAFFOLD_BASE = tuple(f for f in SCAFFOLD_FILES if f.startswith('deploy/base/'))
+# A Railway app's scaffold (`new --host railway`): the same Dockerfile and tests, an app that needs no sign-in
+# headers (nothing sets them on Railway) and listens on $PORT, deploy/app.yaml with env:, the post-deploy probe, and
+# no Kubernetes files. Nothing in it keeps a sleeping dev awake: no database pool, nothing on a timer.
+RAILWAY_SCAFFOLD_FILES = dict(
+    {rel: SCAFFOLD_FILES[rel] for rel in ('Dockerfile', '.dockerignore', 'requirements-test.txt', '.coveragerc')},
+    **{
+        'app.py': '''\
+"""{app}: a starting point written by `magehand new --host railway`. Replace it freely; keep /healthz (Railway's
+health check and the post-deploy probe) and the PORT Railway gives."""
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get("PORT", "8000"))
 
 
-def scaffold(root, app, repo_name, skip=()):
-    """Write the scaffold's missing files into the checkout at `root` for app `app`: never over a file that
-    exists, the code only into a repo with no code of its own (OWN_CODE), the Kustomize base only when
-    deploy/base/ has no manifests, nothing in `skip`. Returns the paths written (relative)."""
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/healthz":
+            return self.reply(200, "text/plain", "ok")
+        if self.path in ("/", "/index.html"):
+            return self.reply(200, "text/html; charset=utf-8",
+                              "<!doctype html><html lang='en'><meta name='viewport' content='width=device-width'>"
+                              "<title>{app}</title><h1>{app}</h1><p>Hello.</p>")
+        return self.reply(404, "text/plain", "not found")
+
+    def reply(self, status, kind, body):
+        data = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):  # quiet: the log is for the app's own messages
+        pass
+
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("0.0.0.0", PORT), Handler) as server:
+        print(f"{app} listening on :{{PORT}}", flush=True)
+        server.serve_forever()
+''',
+        'tests/test_app.py': '''\
+import threading
+import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+import app
+
+
+class App(unittest.TestCase):
+    def setUp(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f"http://127.0.0.1:{{self.server.server_address[1]}}"
+
+    def test_healthz(self):
+        with urllib.request.urlopen(self.url + "/healthz") as reply:
+            self.assertEqual(reply.read(), b"ok")
+
+    def test_home(self):
+        with urllib.request.urlopen(self.url + "/") as reply:
+            self.assertIn(b"Hello.", reply.read())
+
+
+if __name__ == "__main__":
+    unittest.main()
+''',
+        'ui-check.yaml': """\
+# The browser check CI runs on every PR (homelab-apps .github/ui-check): each page must render, with these
+# elements visible. Add a page for every screen and the main action (magehand guide search ui-check).
+# env: gives the image every variable deploy/app.yaml declares that isn't optional and has no local:.
+port: 8000
+env: {{}}
+pages:
+  - name: home
+    path: /
+    visible: [h1]
+    text: [h1]
+""",
+        'deploy/app.yaml': """\
+# This app runs on Railway (the production register's host: railway). services: the blocks it asks the
+# platform for (magehand guide catalog). env: every variable the code reads, each one of
+#   NAME: {{from: BLOCK.KEY}}               a block's key, e.g. DATABASE_URL: {{from: db.uri}}
+#   NAME: {{secret: true}}                  a value the owner keeps in OpenBao (never in Git)
+#   NAME: {{setting: true, value: "..."}}   a plain setting
+# with optional: true for one an environment may leave unset, and local: "..." for a non-secret placeholder that
+# local runs and CI's browser check use. No deploy/base or deploy/dev: Railway builds and runs the Dockerfile.
+{app_line}services: {{}}
+env: {{}}
+""",
+        'deploy/checks.yaml': """\
+# Read-only dev checks run after each dev deploy. Keep /healthz as the app's health path.
+version: 1
+checks:
+  - method: GET
+    path: /healthz
+    status: 200
+    body_contains: ok
+""",
+    })
+
+
+def scaffold(root, app, repo_name, skip=(), host='lab'):
+    """Write the scaffold's missing files into the checkout at `root` for app `app` (a lab app's, or with
+    host='railway' a Railway app's): never over a file that exists, the code only into a repo with no code of its
+    own (OWN_CODE), the Kustomize base only when deploy/base/ has no manifests, nothing in `skip`. Returns the
+    paths written (relative)."""
     root = pathlib.Path(root)
+    files = RAILWAY_SCAFFOLD_FILES if host == 'railway' else SCAFFOLD_FILES
     skip = set(skip or ())
     if any((root / own).exists() for own in OWN_CODE):
         skip.update(SCAFFOLD_CODE)
@@ -3367,7 +3725,7 @@ def scaffold(root, app, repo_name, skip=()):
     values = {'app': app, 'lab': LAB, 'python': SCAFFOLD_PYTHON,
               'app_line': f'app: "{app}"  # the repo is {repo_name}; keep this line\n' if app != repo_name else ''}
     written = []
-    for rel, text in SCAFFOLD_FILES.items():
+    for rel, text in files.items():
         path = root / rel
         if rel in skip or path.exists():
             continue
@@ -3385,9 +3743,10 @@ APP_SEED = ('# This repo is {repo}; the app it deploys is named {app} (its hostn
             '# Keep `app:` here: without it the platform names the app after the repo.\n'
             'app: "{app}"\n'  # quoted: true, null and 123 are valid names and not YAML strings bare
             'services: {{}}\n')
+RAILWAY_SEED = APP_SEED + 'env: {{}}\n'  # a Railway app declares every variable it reads (`magehand guide railway`)
 
 
-def ensure_app_name(repo, app):
+def ensure_app_name(repo, app, host='lab'):
     """Make the repo's deploy/app.yaml say `app: APP`: 'seeded' (written, as the owner, on main), 'present'
     (already says it), 'differs' (says another app, left alone) or 'failed' (couldn't write). deploy/ with only
     app.yaml is not deployed: registration waits for deploy/base/."""
@@ -3399,7 +3758,7 @@ def ensure_app_name(repo, app):
             spec = {}
         found = spec.get('app') if isinstance(spec, dict) else None
         return 'present' if found == app else 'differs'
-    body = APP_SEED.format(repo=repo.split('/', 1)[1], app=app)
+    body = (RAILWAY_SEED if host == 'railway' else APP_SEED).format(repo=repo.split('/', 1)[1], app=app)
     for attempt in range(6):  # a repo made from a template has its files a moment later
         code, _, err = gh_cli('api', '-X', 'PUT', f'repos/{repo}/contents/deploy/app.yaml',
                               '-f', f'message=Name the app {app} (deploy/app.yaml app:)',
@@ -3482,6 +3841,12 @@ def cmd_new(a):
     dest = pathlib.Path(a.dir or name)
     if not a.no_clone and dest.exists() and not dest.is_dir():  # before anything is created on GitHub
         usage('new', f'{dest} exists and is not a directory: pick another with --dir, or use --no-clone')
+    # Where the app runs: --host for a new app; after that the production register (hosts.json) decides.
+    entry = host_entry(app)
+    if a.host and entry['listed'] and a.host not in (entry['host'], entry['moving_to']):
+        usage('new', f"the production register says {app} runs on {entry['host']}, and only the register changes "
+                     'that (a move starts with its moving_to:); leave out --host')
+    host = a.host or entry['host']
     code, out, _ = gh_cli('api', f'repos/{repo}', '--jq', '.private, .archived')
     created = code != 0
     if created:
@@ -3516,7 +3881,7 @@ def cmd_new(a):
                f'{repo}` and run `magehand new` again; otherwise restore the files through a pull request'))
     bot = ensure_bot(repo)
     # Before the ruleset: the owner's one commit to main, so deploy/app.yaml names the app from the start.
-    named = ensure_app_name(repo, app) if app != name else None
+    named = ensure_app_name(repo, app, host) if app != name else None
     if named == 'seeded':
         print(f'{repo}: deploy/app.yaml says `app: {app}` (the repo keeps its name)', file=sys.stderr)
     elif named == 'differs':
@@ -3524,6 +3889,8 @@ def cmd_new(a):
               '--app-name', file=sys.stderr)
     ruleset = ensure_ruleset(repo)
     checks = ensure_checks(repo)
+    railway = 'railway' in (host, entry['moving_to'])  # a move to Railway needs it before its first release there
+    production = ensure_production_ruleset(repo) if railway else None
     alerts = ensure_alerts(repo)
     unnamed = named in ('failed', 'differs')  # the repo does not say `app: APP`: its app is still the repo's name
     here = not a.dir and current_repo() == repo  # repairing the checkout you are in: no second copy inside it
@@ -3549,7 +3916,10 @@ def cmd_new(a):
         live = app_override(work) or app
         # A seed `new` just committed to main isn't in a checkout made before it: pull it, don't write a rival.
         pull = named == 'seeded' and not (pathlib.Path(work) / DEPLOY / 'app.yaml').exists()
-        wrote = [] if named == 'differs' else scaffold(work, live, name, skip={f'{DEPLOY}/app.yaml'} if pull else ())
+        if entry['moving_to'] and not a.host:  # mid-move: the layout the checkout already has
+            host = 'railway' if railway_layout(entry, deploy_dir(work)) else 'lab'
+        wrote = [] if named == 'differs' else scaffold(work, live, name, skip={f'{DEPLOY}/app.yaml'} if pull else (),
+                                                       host=host)
         try:
             current, text, problem = agents_text(pathlib.Path(work) / 'AGENTS.md')
         except SystemExit as error:  # GitHub unreachable and nothing cached: report it, keep what was written
@@ -3573,31 +3943,41 @@ def cmd_new(a):
         print(f'{dest}: not touched (it is not a checkout of {repo})', file=sys.stderr)
     if named == 'differs' and work:
         print(f'{work}: no scaffold written: deploy/app.yaml on main names another app', file=sys.stderr)
-    steps = (new_steps(repo, name, app, dest, named, cloned, wrote) + checks_steps(repo, checks) if created else
-             repair_steps(repo, private, bot, ruleset, cloned, dest, app, named, wrote, checks))
-    steps += alerts_steps(repo, alerts)
+    steps = (new_steps(repo, name, app, dest, named, cloned, wrote, host) + checks_steps(repo, checks) if created else
+             repair_steps(repo, private, bot, ruleset, cloned, dest, app, named, wrote, checks, host))
+    steps += production_steps(repo, production) + alerts_steps(repo, alerts)
+    if host == 'railway' and not entry['listed']:  # the register goes first: until then everything reads `lab`
+        steps.insert(0, register_step(app))
     if pull:
         steps.insert(0, f'run:   git -C {shell_path(work)} pull   # new committed deploy/app.yaml (`app: {app}`) to main')
     if a.json:
-        print(json.dumps({'repo': repo, 'app': app, 'created': created, 'private': private, 'bot': bot,
-                          'ruleset': ruleset, 'checks': checks, 'alerts': alerts, 'app_name': named, 'clone': cloned,
+        print(json.dumps({'repo': repo, 'app': app, 'host': host, 'created': created, 'private': private, 'bot': bot,
+                          'ruleset': ruleset, 'checks': checks, 'production': production, 'alerts': alerts,
+                          'app_name': named, 'clone': cloned,
                           'dir': str(work or dest) if work or cloned in ('cloned', 'exists') else None, 'wrote': wrote,
                           'next': step_text(steps[0]) if steps else None}, indent=1))
     elif created:
-        print(new_summary(repo, name, app, dest, named, cloned, wrote, steps))
+        print(new_summary(repo, name, app, dest, named, cloned, wrote, steps, host))
     else:
         print(repair_summary(repo, private, bot, ruleset, cloned, dest, app, named, wrote, steps, checks))
     if unnamed:  # everything else is set up; a script must not carry on as if the app were named
         sys.exit(1)
 
 
-def commit_step(wrote):
+def register_step(app):
+    """The step a new Railway app needs first: its production register entry, which only the owner approves."""
+    return (f'do:    add {app} to the production register (homelab platform/prod-apps/apps.yaml: host: railway, '
+            'domain:, dev:, live: false) in a PR the owner approves; until it merges, the platform and check treat '
+            f'{app} as a lab app')
+
+
+def commit_step(wrote, host='lab'):
     """The step after `new` wrote files into the checkout, worded for what it wrote."""
     deploy = any(path.startswith('deploy/') for path in wrote)
     if wrote == ['AGENTS.md']:
         return 'do:    review the AGENTS.md diff (its platform rules were refreshed) and commit it'
     return ('do:    commit what new wrote, `magehand check`, `gh pr create --draft`, then `magehand pr ready`'
-            + ('; merging it registers the app' if deploy else ''))
+            + ('; merging it registers the app' if deploy and host != 'railway' else ''))
 
 
 def step_text(step):
@@ -3605,7 +3985,7 @@ def step_text(step):
     return step.split(':', 1)[1].strip() if re.match(r'^[a-z]+:\s', step) else step
 
 
-def new_steps(repo, name, app, dest, named, cloned, wrote=()):
+def new_steps(repo, name, app, dest, named, cloned, wrote=(), host='lab'):
     """The steps `new` leaves you after creating a repo, in order."""
     # run: a command to type, write:/edit: work in the repo, do: a decision or action of yours. A program
     # can't change its parent shell's directory, so `cd` is a step even when it cloned.
@@ -3615,8 +3995,13 @@ def new_steps(repo, name, app, dest, named, cloned, wrote=()):
         steps.append(f'edit:  make the first line of deploy/app.yaml `app: "{app}"` (the repo still names the app '
                      f'{name})')
     if wrote:  # the scaffold deploys as it is: the first PR registers the app before any feature code
-        steps += [commit_step(wrote), 'write: the app' + (' (app.py is a starting point)' if 'app.py' in wrote else '')
+        steps += [commit_step(wrote, host), 'write: the app' + (' (app.py is a starting point)' if 'app.py' in wrote else '')
                   + '   guide: magehand guide search new app']
+    elif host == 'railway':
+        steps += [f'write: the code, a Dockerfile, and {DEPLOY}/app.yaml (app:, services:, env:)   guide: magehand '
+                  f'guide {RAILWAY_SEE}',
+                  'run:   magehand check          # the platform\'s rules, before you push',
+                  'do:    open a PR and merge it  # a merge to main deploys dev on Railway']
     else:
         steps += ['write: the code, and deploy/ (app.yaml, base/ and dev/)   guide: magehand guide search new app',
                   'run:   magehand check          # the platform\'s rules, before you push',
@@ -3624,13 +4009,20 @@ def new_steps(repo, name, app, dest, named, cloned, wrote=()):
     return steps
 
 
-def new_summary(repo, name, app, dest, named, cloned, wrote=(), steps=None):
+def new_summary(repo, name, app, dest, named, cloned, wrote=(), steps=None, host='lab'):
     """What `new` leaves for you, in two lists: the steps that are yours (commands first, plainly marked) and
     what the platform does by itself afterwards, then the first step as `next:`. Everything already done went
     to stderr as it happened."""
     live = name if named in ('failed', 'differs') else app
-    steps = new_steps(repo, name, app, dest, named, cloned, wrote) if steps is None else steps
+    steps = new_steps(repo, name, app, dest, named, cloned, wrote, host) if steps is None else steps
     lines = ['You:'] + [f'  {i}. {step}' for i, step in enumerate(steps, 1)]
+    if host == 'railway':
+        return '\n'.join(lines + [
+            '', 'Then, by itself (once its register entry is merged):',
+            f'  - the platform sets up {live}\'s Railway project: dev (behind the lab\'s sign-in, asleep when idle) and '
+            'production',
+            '  - each merge to main deploys dev; your release (`magehand release`) deploys production',
+            next_line(step_text(steps[0]))])
     lines += ['', 'Then, by itself (about 5 minutes after deploy/ with base/ is merged to main):',
               f'  - {live} is registered and deployed to https://{live}-dev.{LAB}/',
               '  - its blocks and its own LLM key are created (until then, mock the LLM)',
@@ -3638,7 +4030,7 @@ def new_summary(repo, name, app, dest, named, cloned, wrote=(), steps=None):
     return '\n'.join(lines)
 
 
-def repair_steps(repo, private, bot, ruleset, cloned, dest, app=None, named=None, wrote=(), checks=None):
+def repair_steps(repo, private, bot, ruleset, cloned, dest, app=None, named=None, wrote=(), checks=None, host='lab'):
     """The steps `new` on an existing repo leaves you: only what it could not do itself."""
     steps = []
     if named in ('failed', 'differs'):
@@ -3659,7 +4051,7 @@ def repair_steps(repo, private, bot, ruleset, cloned, dest, app=None, named=None
     if cloned == 'failed':
         steps.append(f'run:   gh repo clone {repo} {shell_path(dest)}')
     if wrote:
-        steps.append(commit_step(list(wrote)))
+        steps.append(commit_step(list(wrote), host))
     return steps
 
 
@@ -4478,6 +4870,17 @@ def cmd_doctor(a):
                     print(f'--   {label}: {note}')
             else:
                 check(label, value, hint)
+        entry = host_entry(checkout_app() or repo.split('/', 1)[1])
+        if 'railway' in (entry['host'], entry['moving_to']):  # a Railway app: production deploys its own branch
+            production, detail = production_ruleset_status(repo)
+            label = f"{repo}: ruleset '{PRODUCTION_RULESET['name']}'"
+            if production is None:
+                results.append({'check': label, 'ok': None, 'hint': f'{unread} ({detail})'})
+                if not a.json:
+                    print(f'--   {label}: {unread} ({detail})')
+            else:
+                check(label, production == 'ok', f"{detail}; fix it in the repo's Settings > Rules (magehand new "
+                      'leaves it alone)' if production == 'weak' else fix)
     hook = doctor_hook()
     if hook:
         check(*hook)
@@ -5284,6 +5687,198 @@ def check_deploy_files(root, name=None):
     return found
 
 
+# --- check for a Railway app (homelab docs/plans/railway-hosted-apps.md) --------------
+# No Kubernetes files: Railway builds the Dockerfile; deploy/app.yaml's env: is the one declaration of what the app
+# reads. The blocks Railway has (postgres and redis as Railway databases, bucket on R2, llm through the lab's public
+# LiteLLM route, secret from OpenBao); everything else is a lab feature.
+RAILWAY_BLOCKS = ('postgres', 'redis', 'bucket', 'llm', 'secret')
+RAILWAY_ENV = {'PORT'}  # Railway sets it
+RAILWAY_HEALTH = '/healthz'  # the platform's health path for every Railway app (Railway's health check, the probe)
+RAILWAY_ENTRY_KEYS = {'from', 'secret', 'setting', 'value', 'optional', 'local'}
+LAB_HOST = re.compile(r'\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.lab\.davidlarrimore\.com\b')
+AUTHENTIK_HEADER = re.compile(r'x[-_]authentik[-_][a-z]+', re.IGNORECASE)
+# A connection pool that keeps idle connections open keeps a sleeping dev (and its database) awake:
+# (the library, its pool call, what makes the pool close idle connections, advice).
+LONG_LIVED_POOLS = [
+    (re.compile(r'\bsqlalchemy\b'), re.compile(r'\bcreate(?:_async)?_engine\s*\('), re.compile(r'\bNullPool\b'),
+     'SQLAlchemy keeps idle connections open: pass poolclass=NullPool'),
+    (re.compile(r'\bpsycopg_pool\b'), re.compile(r'\b(?:Async)?ConnectionPool\s*\('),
+     re.compile(r'\bmin_size\s*=\s*0\b'), 'the pool keeps min_size connections open: pass min_size=0 and a short '
+     'max_idle'),
+    (re.compile(r'\basyncpg\b'), re.compile(r'\bcreate_pool\s*\('), re.compile(r'\bmin_size\s*=\s*0\b'),
+     'the pool keeps min_size connections open: pass min_size=0 and a short max_inactive_connection_lifetime'),
+    (re.compile(r'''(?:require\(\s*|from\s+)["']pg["']'''), re.compile(r'\bnew\s+Pool\s*\('),
+     re.compile(r'^(?![\s\S]*\b(?:idleTimeoutMillis\s*:\s*0\b|min\s*:\s*[1-9]))'),
+     'the pool keeps idle connections open: leave min at 0 and idleTimeoutMillis at about 10000'),
+]
+
+
+def railway_code_findings(rel, text):
+    """The rules for a Railway app's code file: nothing lab-only (authentik's headers, *.lab names), and no pool
+    that keeps idle database connections open (it keeps a sleeping dev awake)."""
+    found = []
+    for match in LAB_HOST.finditer(text):
+        found.append(finding('error', f'{rel}:{line_of(text, match.start())}', f'{match.group(0)}: *.lab names are '
+                             "the lab's private network, which a Railway app can't reach; read URLs from env (the "
+                             "llm block's base_url is the public route)", RAILWAY_SEE))
+    for match in AUTHENTIK_HEADER.finditer(text):
+        found.append(finding('error', f'{rel}:{line_of(text, match.start())}', f'{match.group(0)}: nothing signs a '
+                             "Railway app's users in with authentik, and nothing strips the header, so anyone can "
+                             'send it; sign customers in in the app (Better Auth)', RAILWAY_SEE))
+    for library, call, closes, advice in LONG_LIVED_POOLS:
+        for match in call.finditer(text) if library.search(text) else ():
+            args = call_arguments(text, match.start())
+            if args is not None and not closes.search(args[0]):
+                found.append(finding('warning', f'{rel}:{line_of(text, match.start())}', f'{advice}: open idle '
+                                     'connections keep a sleeping dev awake, and it costs while idle', RAILWAY_SEE))
+    return found
+
+
+def railway_deploy_files(root, entry):
+    """deploy/ of a Railway app holds app.yaml and checks.yaml only: no base/, dev/, prod/ or fetch/ (Kubernetes
+    files), except while it moves to the lab (moving_to: lab), when the destination's layout is accepted."""
+    local = pathlib.Path(root) / DEPLOY
+    if not (local / 'app.yaml').is_file():
+        return [finding('error', f'{DEPLOY}/app.yaml', 'missing: a Railway app declares its blocks and every '
+                        'variable it reads there (app:, services:, env:)', RAILWAY_SEE)]
+    found = check_post_checks(root)
+    if not (local / 'checks.yaml').is_file():
+        found.append(finding('warning', f'{DEPLOY}/checks.yaml', f'missing: the post-deploy probe (GET '
+                             f'{RAILWAY_HEALTH}, status 200) runs from it', 'rules "Post-deploy checks"'))
+    reported = set()
+    for path in sorted(local.rglob('*')):
+        rel = path.relative_to(local)
+        if not path.is_file() or rel.as_posix() in ('app.yaml', 'checks.yaml'):
+            continue
+        top = rel.parts[0] if len(rel.parts) > 1 else None
+        if top in DEPLOY_DIRS + (FETCH_DIR,):
+            if entry.get('moving_to') == 'lab' or top in reported:
+                continue
+            reported.add(top)
+            found.append(finding('error', f'{DEPLOY}/{top}', 'a Railway app has no Kubernetes files (Railway '
+                                 f'runs the Dockerfile): remove {DEPLOY}/{top}/', RAILWAY_SEE))
+        else:
+            found.append(finding('error', f'{DEPLOY}/{rel.as_posix()}', 'not used: deploy/ of a Railway app holds '
+                                 'app.yaml and checks.yaml only', RAILWAY_SEE))
+    return found
+
+
+def railway_env_entry(var, item, services, catalog):
+    """Why deploy/app.yaml env: VAR's entry is wrong (a list of texts, empty when it is fine)."""
+    if not isinstance(var, str) or not ENV_VAR.match(var):
+        return [f'{var!r} is not a variable name (capitals, digits and _)']
+    if not isinstance(item, dict):
+        return [f'{var}: must be a mapping: {{from: BLOCK.KEY}}, {{secret: true}} or {{setting: true, value: ...}}']
+    problems = []
+    unknown = sorted(set(map(str, item)) - RAILWAY_ENTRY_KEYS)
+    if unknown:
+        problems.append(f'{var}: unknown keys {", ".join(unknown)} (from, secret, setting, value, optional, local)')
+    kinds = [k for k in ('from', 'secret', 'setting') if k in item]
+    if len(kinds) != 1:
+        return problems + [f'{var}: needs exactly one of from: BLOCK.KEY, secret: true, setting: true']
+    if var in RAILWAY_ENV:
+        problems.append(f'{var}: Railway sets it; leave it out')
+    if kinds == ['from']:
+        block, _, key = str(item['from']).partition('.')
+        svc = services.get(block)
+        kind = svc.get('type') if isinstance(svc, dict) else None
+        if not key or kind is None:
+            problems.append(f'{var}: from: {item["from"]!r} names no block of services: (BLOCK.KEY)')
+        else:
+            spec = block_spec(catalog, kind)
+            if spec['keys'] and key not in spec['keys']:
+                problems.append(f'{var}: block {block} ({kind}) has no key {key!r}; keys: {", ".join(spec["keys"])}')
+            option = spec['key_options'].get(key)
+            wanted = ENUM_OPTION_VALUES.get(option, True)
+            if option and svc.get(option) != wanted:
+                problems.append(f'{var}: key {key} exists only with `{option}: '
+                                f'{"true" if wanted is True else wanted}` on block {block}')
+    elif item[kinds[0]] is not True:
+        problems.append(f'{var}: {kinds[0]}: must be true')
+    if 'value' in item and kinds != ['setting']:
+        problems.append(f'{var}: value: is for a setting only (a secret\'s value is in OpenBao, never in Git)')
+    if 'value' in item and not isinstance(item['value'], (str, int, float, bool)):
+        problems.append(f'{var}: value: must be one plain value')
+    if isinstance(item.get('value'), str) and LAB_HOST.search(item['value']):
+        problems.append(f'{var}: value: names a *.lab host, which a Railway app can\'t reach')
+    for field in ('value', 'local'):
+        if field in item and SECRET_VALUE_RE.match(str(item[field])):
+            problems.append(f'{var}: {field}: looks like a key or token: this file is in Git; a secret is '
+                            '{secret: true} and its value goes in OpenBao')
+    if 'optional' in item and not isinstance(item['optional'], bool):
+        problems.append(f'{var}: optional: must be true or false')
+    if 'local' in item and not isinstance(item['local'], (str, int, float, bool)):
+        problems.append(f'{var}: local: must be one plain value')
+    return problems
+
+
+def check_railway_app(app, catalog, root=None):
+    """The rules for a Railway app's deploy/app.yaml: its name, the blocks Railway has, and env: (every variable
+    the app reads, each from a block's key, a secret or a setting); with the checkout (`root`), also its deploy/
+    files and whether ui-check.yaml gives CI's browser check every variable the app needs."""
+    at = f'{DEPLOY}/app.yaml'
+    found = check_app_name(app)
+    spec = app['spec']
+    if 'source' in spec:
+        found.append(finding('error', at, 'source: is added by the copy in homelab-apps; remove it here',
+                             'README "How an app is put together"'))
+    if 'fetch' in spec:
+        found.append(finding('error', at, 'fetch: fetch zones are a lab feature; a Railway app has none',
+                             RAILWAY_SEE))
+    services = spec.get('services', {})
+    if not isinstance(services, dict):
+        found.append(finding('error', at, 'services: must be a mapping of block name to {type: ...}', 'blocks'))
+        services = {}
+    for block, svc in sorted(services.items(), key=lambda kv: str(kv[0])):
+        kind = svc.get('type') if isinstance(svc, dict) else None
+        if kind not in RAILWAY_BLOCKS:
+            found.append(finding('error', at, f'block {block}: type {kind!r} is not available on Railway (it has '
+                                 f'{", ".join(RAILWAY_BLOCKS)})', RAILWAY_SEE))
+        elif kind == 'bucket' and svc.get('access') == 'internal':
+            found.append(finding('error', at, f'block {block}: access: internal is the lab\'s own object store; '
+                                 'a Railway app\'s buckets are on R2 (private or public)', RAILWAY_SEE))
+    declared = spec.get('env', {})
+    if not isinstance(declared, dict):
+        found.append(finding('error', at, 'env: must be a mapping of VAR to {from: BLOCK.KEY}, {secret: true} or '
+                             '{setting: true, value: ...}', RAILWAY_SEE))
+        declared = {}
+    for var, item in declared.items():
+        for problem in railway_env_entry(var, item, services, catalog):
+            found.append(finding('error', at, f'env {problem}', RAILWAY_SEE))
+    if root is None:
+        return found
+    found += railway_deploy_files(root, app.get('host_entry') or {})
+    path = pathlib.Path(root) / 'ui-check.yaml'
+    try:
+        ui = yaml.safe_load(path.read_text()) if path.is_file() else None
+    except (OSError, yaml.YAMLError):
+        ui = None  # the browser check reports it
+    supplied = set(map(str, ui.get('env') or {})) if isinstance(ui, dict) and isinstance(ui.get('env') or {}, dict) else set()
+    for var, item in declared.items():
+        if not isinstance(item, dict) or item.get('optional') is True or var in supplied or 'local' in item \
+                or (item.get('setting') is True and 'value' in item):
+            continue
+        found.append(finding('error', 'ui-check.yaml', f'{var} is required ({at} env:, not optional) and nothing '
+                             "gives it to CI's browser check, so the image can't start there: add it to "
+                             f'ui-check.yaml env:, or give it a non-secret local: placeholder in {at}', RAILWAY_SEE))
+    return found
+
+
+def lab_env_declared(root, entry):
+    """A lab app's deploy/app.yaml with env: (a Railway app's declaration): the register says the lab."""
+    local = deploy_dir(root)
+    try:
+        spec = yaml.safe_load((local / 'app.yaml').read_text()) if local else None
+    except (OSError, yaml.YAMLError):
+        return []
+    if not isinstance(spec, dict) or 'env' not in spec or entry.get('moving_to') == 'railway':
+        return []
+    return [finding('error', f'{DEPLOY}/app.yaml', 'env: is a Railway app\'s declaration, but the production '
+                    'register says this app runs in the lab (homelab platform/prod-apps/apps.yaml host:, published '
+                    'as homelab-apps hosts.json): add its register entry first, or map env in deploy/base',
+                    RAILWAY_SEE)]
+
+
 FETCH_DIR = 'fetch'
 FETCH_QUEUE_SIZES = ('1Gi',)  # the zone's quota: one 1Gi volume
 
@@ -5619,28 +6214,41 @@ def check_code(root, app, catalog=None):
     model_re = re.compile(r'["\'](' + '|'.join(re.escape(m) for m in sorted(models, key=len, reverse=True)) + r')["\']') \
         if models else None
     requested = requested_models(app, catalog) if app else set()
-    pod_env = {item.get('name') for item in (app['container'].get('env') or [])} if app else set()
+    railway = bool(app) and app.get('host') == 'railway'
+    pod_env = ({item.get('name') for item in (app['container'].get('env') or [])} | (RAILWAY_ENV if railway else set())
+               if app else set())
     for name in ('Dockerfile', 'ui-check.yaml'):
         if not (root / name).is_file():
             found.append(finding('error', name, 'missing: the build needs it at the repo root',
                                  'rules "Apps with their own repo"'))
     found += check_dockerfile(root) + check_build_workflow(root) + check_dotenv(root, app)
     reported = set()
+    reads_port, health = False, False
     for rel, path in code_files(root):
         try:
             text = path.read_text(errors='replace')
         except OSError:
             continue
+        health = health or RAILWAY_HEALTH.strip('/') in text
+        if railway:
+            found += railway_code_findings(rel, text)
         defaults = []  # spans of env reads, whose fallback values may name a lab URL
         for match in ENV_READ.finditer(text):
             end = text.find(')', match.end())
             defaults.append((match.start(), end if end != -1 else match.end()))
             var = next(g for g in match.groups() if g)
             where = f'{rel}:{line_of(text, match.start())}'
+            reads_port = reads_port or var == 'PORT'
             if PROVIDER_KEY.match(var):
                 found.append(finding('error', where, f'reads {var}: apps never hold provider keys; AI and web search '
                                      'go through the llm block (base_url + api_key, search_url)', 'blocks'))
-            elif app and var not in pod_env and var not in RUNTIME_ENV and var not in reported:
+            elif railway and var not in pod_env and var not in RUNTIME_ENV and not var.startswith('RAILWAY_') \
+                    and var not in reported:
+                reported.add(var)
+                found.append(finding('warning', where, f'reads {var}, which {DEPLOY}/app.yaml env: doesn\'t declare, '
+                                     'so Railway never sets it and the code\'s default applies. Declare it there '
+                                     '(from: a block\'s key, secret: true or setting: true), or drop it', RAILWAY_SEE))
+            elif app and not railway and var not in pod_env and var not in RUNTIME_ENV and var not in reported:
                 reported.add(var)
                 found.append(finding('warning', where, f'reads {var}, which the pod doesn\'t set, so the code\'s '
                                      f'default applies in the cluster. Set it in {app.get("deployment_file") or "homelab-apps apps/" + app["name"] + "/base/deployment.yaml"} '
@@ -5666,29 +6274,49 @@ def check_code(root, app, catalog=None):
                 found.append(finding('error', f'{rel}:{line_of(text, match.start())}', f'calls {host} directly: '
                                      'AI and web search go through the llm block (LiteLLM: base_url, search_url)',
                                      'blocks'))
-        for match in LAB_URL.finditer(text):
+        for match in LAB_URL.finditer(text) if not railway else ():  # Railway: railway_code_findings
             if any(start <= match.start() <= end for start, end in defaults):
                 continue
             found.append(finding('warning', f'{rel}:{line_of(text, match.start())}', f'hardcoded {match.group(0)}: '
                                  'read URLs from the env the pod gets (a block\'s base_url/search_url); they differ '
                                  'locally and in production', 'blocks'))
-        for match in OWN_AUTH.finditer(text):
+        for match in OWN_AUTH.finditer(text) if not railway else ():  # Railway: the app signs its users in
             lib = next(g for g in match.groups() if g)
             found.append(finding('warning', f'{rel}:{line_of(text, match.start())}', f'{lib}: authentik signs users '
                                  'in before a request reaches the app; read the X-authentik-* headers instead of '
                                  'building login, sessions or password storage',
                                  'rules "Knowing who the user is"'))
         for match in LOCAL_DB.finditer(text):
-            found.append(finding('warning', f'{rel}:{line_of(text, match.start())}', 'a database file: the pod\'s '
+            found.append(finding('warning', f'{rel}:{line_of(text, match.start())}',
+                                 'a database file: Railway replaces the filesystem on every deploy; keep data in a '
+                                 'postgres block' if railway else 'a database file: the pod\'s '
                                  'root filesystem is read-only and replaced on every deploy; keep data in a postgres '
                                  'block, or on a mounted volume (PVC) if it must be a file',
-                                 'rules "Storage and resources"'))
+                                 RAILWAY_SEE if railway else 'rules "Storage and resources"'))
         for match in IN_PROCESS_SCHEDULER.finditer(text):
             lib = next(g for g in match.groups() if g)
             found.append(finding('warning', f'{rel}:{line_of(text, match.start())}', f'{lib}: a scheduler in the '
+                                 "app's process keeps a sleeping dev awake (it costs while idle) and runs once per "
+                                 'replica; run scheduled work as a Railway cron service' if railway else
+                                 f'{lib}: a scheduler in the '
                                  "app's process runs once per replica and stops when the pod restarts; run scheduled "
-                                 'work as a CronJob (`magehand job add`)', JOB_SEE))
+                                 'work as a CronJob (`magehand job add`)', RAILWAY_SEE if railway else JOB_SEE))
+    if railway and not reads_port and not re.search(r'\$\{?PORT\b', dockerfile_text(root)):
+        found.append(finding('warning', 'Dockerfile', 'nothing reads PORT: Railway tells the server which port to '
+                             'listen on in $PORT (read it, with a default for local runs)', RAILWAY_SEE))
+    if railway and not health:
+        found.append(finding('error', 'code', f'no {RAILWAY_HEALTH} in the code: Railway\'s health check '
+                             f'asks for it before a deploy takes traffic (and the post-deploy probe reads it); serve '
+                             f'200 there', RAILWAY_SEE))
     return found
+
+
+def dockerfile_text(root):
+    """The checkout's Dockerfile, or '' without one."""
+    try:
+        return (pathlib.Path(root) / 'Dockerfile').read_text(errors='replace')
+    except OSError:
+        return ''
 
 
 def check_dotenv(root, app):
@@ -5755,17 +6383,20 @@ def provided_secrets(name, root=None, pin=None):
     return names - {None}
 
 
-def try_load_app(name, root=None):
+def try_load_app(name, root=None, entry=None):
     """load_app (with the Secrets its manifests make): from `root`'s deploy/ when it has one, else homelab-apps';
-    None when neither has a deployment for it yet."""
+    None when neither has a deployment for it yet. A Railway app's comes from its deploy/app.yaml (load_app)."""
     local = deploy_dir(root) if root else None
+    entry = None if has_base(local) else entry or host_entry(name)
+    if entry and railway_layout(entry, local):
+        return dict(load_app(name, root, entry), provided=set())
     if local and not any((local / 'base').glob('*.y*ml')):
         # deploy/app.yaml alone (`new --app-name` seeds it): no deployment to check yet. A base that has
         # manifests but no (valid) Deployment is a mistake, and load_app says so.
         return None
     if not local and github_file(APPS_REPO, f'apps/{name}/app.yaml', required=False) is None:
         return None
-    app = load_app(name, root)
+    app = load_app(name, root, entry)
     app['provided'] = provided_secrets(name, root, pin=app.get('pin'))
     return app
 
@@ -6163,10 +6794,18 @@ def cmd_check(a):
     name = scoped_app('check', a.app_flag or a.app, root, repo_name=True)
     refresh_workflow(root)
     catalog = yaml.safe_load(github_file(APPS_REPO, 'catalog.yaml', required=False) or '') or {}
+    # Where the app runs (the register, through homelab-apps hosts.json) decides which rules apply.
+    entry = host_entry(name)
+    hosted = []
+    if entry['problem']:
+        hosted.append(finding('error' if a.strict else 'warning', HOSTS_FILE, f"couldn't read where {name} runs "
+                              f"({entry['problem']}), so it is checked as a lab app", RAILWAY_SEE))
+    if railway_layout(entry, deploy_dir(root)):
+        check_railway(a, name, root, entry, catalog, hosted)
     # The deployment is the checkout's deploy/ when it has one (else homelab-apps'), with or without the code rules.
-    pinned_here = []  # a pinned app checked with --apps-dir from a checkout without deploy/app.yaml
+    pinned_here = hosted  # and a pinned app checked with --apps-dir from a checkout without deploy/app.yaml
     try:
-        app = try_load_app(name, root)
+        app = try_load_app(name, root, entry)
     except PinnedApp as pinned:
         repo, ref = pinned.pin.get('repo') or name, str(pinned.pin['ref'])
         if manifests_only:  # homelab-apps' own CI: only the pin is there, and the app repo's build checks the rest
@@ -6188,6 +6827,7 @@ def cmd_check(a):
                                        'README "How an app is put together"'))
     found = pinned_here + (check_manifests(app, catalog) + check_jobs(app, catalog) + check_icon(app) if app
                            else seeded_name_findings(name, root)) + check_deploy_files(root, name)
+    found += lab_env_declared(root, entry)
     rendered, skipped = check_rendered(root, name)
     found += rendered
     access, missed = check_bucket_access(app)
@@ -6205,18 +6845,36 @@ def cmd_check(a):
     if not manifests_only:
         found += (check_code(root, app, catalog) + check_agents_drift(root) + check_merged_branch(root)
                   + check_pr_line_caps(root))
+    report_check(a, name, root, app, found, skipped, 'lab')
+
+
+def check_railway(a, name, root, entry, catalog, found):
+    """check for a Railway app (or one moving there whose checkout has Railway's layout): deploy/app.yaml's
+    blocks and env:, deploy/ without Kubernetes files, and the code rules for Railway; then exit."""
+    local = deploy_dir(root)
+    app = load_railway_app(name, local, entry) if local else None
+    found = found + (check_railway_app(app, catalog, root) if app else railway_deploy_files(root, entry))
+    if not a.manifests_only:
+        found += (check_code(root, app, catalog) + check_agents_drift(root) + check_merged_branch(root)
+                  + check_pr_line_caps(root))
+    report_check(a, name, root, app, found, [], 'railway')
+
+
+def report_check(a, name, root, app, found, skipped, host):
+    """Print check's findings (or --json) and exit 1 when any is an error."""
+    manifests_only = a.manifests_only
     errors = sum(f['level'] == 'error' for f in found)
     step = ('fix the errors, then `magehand check` again' if errors else
             'fix each warning or say in the PR why it is fine, then push' if found else
             'push (CI runs this check too)')
     if a.json:
-        print(json.dumps({'app': name, 'code': None if manifests_only else str(root.resolve()),
+        print(json.dumps({'app': name, 'host': host, 'code': None if manifests_only else str(root.resolve()),
                           'deployment': app['where'] if app else None, 'errors': errors,
                           'findings': sorted(found, key=lambda f: (f['level'] != 'error', f['where'])),
                           'skipped': skipped, 'next': step}, indent=1))
         sys.exit(1 if errors else 0)
     print(f'magehand check {name}: code {"(skipped)" if manifests_only else root.resolve()}, deployment '
-          + (app['where'] if app else 'none yet (code rules only)'))
+          + (app['where'] if app else 'none yet (code rules only)') + (' (Railway)' if host == 'railway' else ''))
     for f in sorted(found, key=lambda f: (f['level'] != 'error', f['where'])):
         print(f"{f['level']:7} {f['where']}: {f['text']}\n        -> magehand guide {f['see']}")
     for line in skipped:
@@ -8123,6 +8781,7 @@ def bucket_app(named=None):
     if named and named != here:
         die(f"this checkout is {here}'s code: `magehand bucket` works only on {here}'s buckets, not {named}'s. "
             f'Run it from {named}\'s own repo')
+    not_on_railway('bucket', here, RAILWAY_NOT['bucket'])
     return app_here(here)
 
 
@@ -8863,13 +9522,22 @@ def check_job_documents(app, catalog, documents, own, base, listed, fetch=False)
     return found
 
 
-def job_app(named=None):
+RAILWAY_NOT = {  # the lab features a Railway app doesn't have: what it has instead
+    'job': 'scheduled work is a Railway cron service, at least 5 minutes apart',
+    'fetch': 'fetch zones are a lab feature',
+    'icon': "it has no tile in the lab's app library",
+    'bucket': "its buckets are on R2 and set up by the platform's Railway reconciler",
+}
+
+
+def job_app(named=None, command='job'):
     """The app of this checkout, from its deploy/: `magehand job` edits and lists that app's jobs only."""
     here = app_repo_here()
     if not here:
-        die("run `magehand job` inside the app's repo: its jobs are files in that repo's deploy/base")
+        die(f"run `magehand {command}` inside the app's repo: its jobs are files in that repo's deploy/base")
     if named and named != here:
-        die(f"this checkout is {here}'s code: `magehand job` works only on {here}'s jobs, not {named}'s")
+        die(f"this checkout is {here}'s code: `magehand {command}` works only on {here}'s jobs, not {named}'s")
+    not_on_railway(command, here, RAILWAY_NOT[command])
     app = app_here(here)
     if app.get('where') != DEPLOY or not app.get('root'):
         die(f'{here} has no deploy/ with a base in this checkout: its jobs go in deploy/base next to the Deployment')
@@ -9928,6 +10596,7 @@ def cmd_icon(a):
     here = app_repo_here()
     if not here:
         die("run `magehand icon` inside the app's repo: the icon is a file in its deploy/base")
+    not_on_railway('icon', here, RAILWAY_NOT['icon'])
     app = app_here(here)
     if app.get('where') != DEPLOY or not app.get('root'):
         die(f'{here} has no deploy/ with a base in this checkout: the icon goes in deploy/base next to the Deployment')
@@ -10047,7 +10716,7 @@ def fetch_queue_secret(zone):
 
 
 def cmd_fetch(a):
-    app = job_app(getattr(a, 'app_flag', None))
+    app = job_app(getattr(a, 'app_flag', None), 'fetch')
     local = pathlib.Path(app['root']) / DEPLOY
     if a.fetch_action == 'init':
         fetch_init(a, app, local)
@@ -10288,7 +10957,14 @@ def build_parser():
                 'The app is named after the repo unless --app-name says otherwise (the repo lab-website\n'
                 'for the app lab: lab-dev.lab.davidlarrimore.com). It clones the repo into ./REPO (--dir\n'
                 'DIR, or --no-clone), then lists what is left for you and what the platform does by itself.\n\n'
+                'Where the app runs: --host lab (the default) or --host railway. A Railway app gets its own\n'
+                'scaffold (the Dockerfile, deploy/app.yaml with env:, deploy/checks.yaml, ui-check.yaml; no\n'
+                "Kubernetes files) and a third ruleset, 'production: owner's release only' (only the admin role\n"
+                f'and {BOT}, the deploy step, may create, update or delete the production branch). Its entry in\n'
+                'the production register (homelab platform/prod-apps/apps.yaml, host: railway) goes in by the\n'
+                "owner's PR; after that the register decides and --host is only for a new repo.\n\n"
                 'examples:\n  magehand new elvis\n  magehand new lab-website --app-name lab\n'
+                '  magehand new shop --host railway\n'
                 '  magehand new elvis                 # in elvis\'s checkout: repair it, clone nothing\n'
                 '  magehand new elvis --no-clone --json')
     p.add_argument('name', metavar='REPO', help="the repo's name (also the app's, unless --app-name)")
@@ -10297,6 +10973,8 @@ def build_parser():
     p.add_argument('--app-name', metavar='APP', dest='app_name',
                    help="name the app APP when the repo isn't named after it (hostnames, namespace and image "
                         'use APP); written to deploy/app.yaml as app:')
+    p.add_argument('--host', choices=HOSTS, default=None,
+                   help='where a new app runs: lab (default) or railway; afterwards the production register decides')
     json_option(p)
     # learn the platform and check an app
     p = command('guide', cmd_guide, 'read the platform guide: search it, recipes, a topic', 'read the platform guide for apps (live from homelab-apps docs/platform)',
