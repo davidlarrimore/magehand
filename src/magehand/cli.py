@@ -397,11 +397,21 @@ HOST_FIELDS = ('repo', 'project', 'domain', 'dev', 'moving_to')
 RAILWAY_SEE = 'railway'  # the guide's topic for Railway apps
 
 
+HOST_ENTRIES = {}  # host_entry's answers for this run: one read of hosts.json per app per command
+
+
 def host_entry(name):
     """Where app `name` runs, from homelab-apps hosts.json on main (read as catalog.yaml is): {'host': 'lab' or
     'railway', 'repo', 'project', 'domain', 'dev', 'live', 'moving_to', 'listed' (the map names the app),
     'problem' (why the map couldn't be read, else None)}. An app the map doesn't list, a map not published yet
-    and a map that can't be read all mean the lab; 'problem' tells the last apart (check reports it)."""
+    and a map that can't be read all mean the lab; 'problem' tells the last apart (check reports it). Read once
+    per app per run (HOST_ENTRIES): agents call `api` often, and every read counts against GitHub's API budget."""
+    if name not in HOST_ENTRIES:
+        HOST_ENTRIES[name] = read_host_entry(name)
+    return dict(HOST_ENTRIES[name])
+
+
+def read_host_entry(name):
     entry = {'host': 'lab', 'repo': None, 'project': None, 'domain': None, 'dev': None, 'live': False,
              'moving_to': None, 'listed': False, 'problem': None}
     try:
@@ -1266,9 +1276,10 @@ def production_exposure(name):
 
 
 def api_base(name, prod, entry=None):
-    """The app's base URL: dev's, or production's. A Railway app's (`entry`, its register entry) are its register
-    names: dev's, and production's domain once the owner has made it live."""
-    if entry and entry.get('host') == 'railway':
+    """The app's base URL: dev's, or production's. A Railway app's (`entry`, its register entry, given only for an
+    app read as a Railway app: railway_now) are its register names: dev's, and production's domain once the owner
+    has made it live."""
+    if entry:
         if not prod:
             return railway_url(entry, 'dev') or die(f'{name} runs on Railway and its register entry has no dev name '
                                                     'yet: tell the owner')
@@ -1380,8 +1391,8 @@ def cmd_api(a):
         except ValueError:
             pass
     entry = host_entry(name)
-    railway = entry['host'] == 'railway'
-    base = api_base(name, a.prod, entry)
+    railway = railway_now(entry, repo_root(name))  # as status and pr watch: an app moving follows its layout
+    base = api_base(name, a.prod, entry if railway else None)
     url = base + a.path
     if urllib.parse.urlsplit(url).netloc != urllib.parse.urlsplit(base).netloc:  # the token goes to the app only
         usage('api', f'{a.path!r} would leave {urllib.parse.urlsplit(base).netloc}')
@@ -1431,7 +1442,7 @@ def cmd_api(a):
             status, got, data, error = 0, {}, b'', 'unreachable'
             print(f'magehand: cannot reach {url}: {why}', file=sys.stderr)
             break
-        if replayable and not retried and forward_auth_refused(status, got):
+        if sign_in and replayable and not retried and forward_auth_refused(status, got):
             retried = True
             problem = []
             fresh = api_token(rejected=token, problem=problem)[0]
@@ -3015,9 +3026,11 @@ def read_spec(repo, ref, problems, required):
 def plan_release(repo, name, forced=None, cluster=True, wake=False, entry=None):
     """Everything `release` decides, from reads only: {app, repo, commit, previous, version, bump, why,
     changes, notes, problems, warnings}. A problem is a reason the release would not deploy. A Railway app
-    (`entry`, its register entry, host railway) has no deploy/prod/: its dev is Railway's deploy of the commit, and
-    `secrets` lists the env: secrets and settings production needs that the last release didn't."""
-    railway = bool(entry) and entry.get('host') == 'railway'
+    (`entry`, its register entry, given only for an app read as a Railway app: load_app's host, which an app moving
+    to Railway has once its main has the Railway layout) has no deploy/prod/: its dev is Railway's deploy of the
+    commit. `required` lists the env: secrets and settings production must have (not the optional ones), and
+    `secrets` those of them the last release didn't need."""
+    railway = entry is not None
     problems, warnings = [], []
     commit, err = gh_query('api', f'repos/{repo}/commits/main')
     if err:
@@ -3063,7 +3076,8 @@ def plan_release(repo, name, forced=None, cluster=True, wake=False, entry=None):
     new_spec = read_spec(repo, head, problems, required=True)
     removed, added = spec_changes(old_spec, new_spec) if previous else ([], [])
     before = railway_openbao_vars(old_spec) if previous else {}
-    secrets = [var for var in railway_openbao_vars(new_spec) if var not in before] if railway else []
+    required = [var for var, kind in railway_openbao_vars(new_spec).items() if not kind['optional']] if railway else []
+    secrets = [var for var in required if var not in before]
     bump, why = choose_bump(changes, removed, added, forced) if previous else ('major', 'major: the first release')
     version = next_version(previous, bump)
     if previous and ahead == 0:
@@ -3080,10 +3094,6 @@ def plan_release(repo, name, forced=None, cluster=True, wake=False, entry=None):
                 continue
             if st.get('state') != 'ok':
                 problems.append(f'{"dev" if stage == "deploy" else stage} of {head[:7]} is not done: {st["text"]}')
-        if secrets:
-            warnings.append(f'production needs {", ".join(secrets)} (deploy/app.yaml env:, new since '
-                            f'{previous or "nothing was released"}) in OpenBao {railway_secrets_path(name, prod=True)}: '
-                            'the platform deploys the release only once each is there')
     else:
         # Wake a sleeping dev only for a real release that nothing else already refuses: a dry run stays read-only.
         stages = {st['stage']: st for st in collect_status(repo, name, cluster, ref=head,
@@ -3101,8 +3111,50 @@ def plan_release(repo, name, forced=None, cluster=True, wake=False, entry=None):
             'why': why, 'commits': ahead, 'changes': [{'kind': k, 'pr': n, 'title': t} for k, n, t in changes],
             'notes': notes, 'problems': problems, 'warnings': warnings}
     if railway:
-        plan.update(host='railway', secrets=secrets)
+        plan.update(host='railway', required=required, secrets=secrets)
     return plan
+
+
+def railway_stored_keys(name, prod):
+    """(the keys set in OpenBao's path for a Railway app's env, None), or (None, why it can't be read). An empty
+    value counts as unset; a path that doesn't exist yet has no keys."""
+    path = railway_secrets_path(name, prod)
+    token = None if AGENT_TOKEN else saved_token()
+    if not token:
+        return None, 'not signed in (`magehand login`)'
+    status, body = bao('GET', path.replace('/', '/data/', 1), token, soft=True)
+    if status == 404:
+        return set(), None
+    if status == 200:
+        data = ((body or {}).get('data') or {}).get('data')
+        if isinstance(data, dict):
+            return {key for key, value in data.items() if value not in (None, '')}, None
+        return None, f'{path} is not a key-value secret'
+    return None, (f'{OPENBAO} could not be reached' if status == 0 else
+                  f'your sign-in may not read {path} (HTTP {status})' if status in (401, 403) else f'HTTP {status}')
+
+
+def railway_release_secrets(plan):
+    """The release's secrets gate (homelab docs/plans/railway-hosted-apps.md, "A new variable must never be a silent
+    stall"): every required env: secret and setting must be in OpenBao's production path, or the release is
+    refused. When the path can't be read, the ones new since the last release are left for the owner to confirm
+    (plan['secrets']: the question, or --yes); when it can, nothing is asked."""
+    where = railway_secrets_path(plan['app'], prod=True)
+    if not plan.get('required'):
+        plan['secrets'] = []
+        return
+    stored, why = railway_stored_keys(plan['app'], prod=True)
+    if stored is None:
+        if plan['secrets']:
+            plan['warnings'].append(f'OpenBao {where} could not be read ({why}): production needs '
+                                    f'{", ".join(plan["secrets"])} there (new since '
+                                    f'{plan["previous"] or "nothing was released"}); you are asked before it is created')
+        return
+    plan['secrets'] = []
+    missing = [var for var in plan['required'] if var not in stored]
+    if missing:
+        plan['problems'].append(f'production needs {", ".join(missing)} (deploy/app.yaml env:) in OpenBao {where}, '
+                                'which has no value for them: the owner sets them there first')
 
 
 def render_release(plan):
@@ -3136,6 +3188,8 @@ def cmd_release(a):
     app = app_here(scoped_app('release', a.app_flag or a.app, why='it would release that app to production'))
     plan = plan_release(code_repo(app), app['name'], forced, cluster=not a.no_cluster, wake=not a.dry_run,
                         entry=app.get('host_entry') if app.get('host') == 'railway' else None)
+    if plan.get('host') == 'railway':
+        railway_release_secrets(plan)
     plan['created'] = False
     refuse = f'not releasing {plan["version"]}: ' + '; '.join(plan['problems']) if plan['problems'] else None
     plan['next'] = release_next(plan, refuse)
@@ -3150,7 +3204,7 @@ def cmd_release(a):
         sys.exit(1 if refuse else 0)
     if not a.json:
         print(render_release(plan))
-    if plan.get('secrets') and not a.yes:  # a Railway app's new secrets: only the owner knows they are set
+    if plan.get('secrets') and not a.yes:  # OpenBao couldn't be read: only the owner knows the new ones are set
         where = railway_secrets_path(plan['app'], prod=True)
         if not sys.stdin.isatty():
             die(f'not a terminal: production needs {", ".join(plan["secrets"])} in OpenBao {where}; once they are '
@@ -5061,7 +5115,8 @@ def railway_local_secrets(app, names, container):
     found = {var: str(values[var]) for var in wanted if var in values}
     missing = [var for var in wanted if var not in found]
     if missing:
-        why = ("a lab agent reads no app's secrets (use test values in your shell)" if AGENT_TOKEN
+        why = (f"a lab agent can't read {path} yet (the agents' access to dev's test-mode keys is the platform's "
+               'to add)' if AGENT_TOKEN
                else 'not signed in (`magehand login`)' if not token
                else f'{OPENBAO} could not be reached' if status == 0
                else f'{path} does not exist yet (the owner stores it)' if status == 404
@@ -10833,7 +10888,7 @@ def pr_watch(a):
         elif dev and dev['state'] == 'ok':
             deploy = f'`magehand status {app} --watch` (the post-deploy probe on dev)'
         elif dev and dev['state'] == 'error':
-            deploy = f'fix the access problem it names, then `magehand status {app} --watch`'
+            deploy = dev.get('next') or f'fix the access problem it names, then `magehand status {app} --watch`'
         step = ', then '.join(s for s in (answer, deploy) if s) or None
     code = 0 if result in WATCH_DONE else 1
     if a.json:
@@ -11535,7 +11590,10 @@ def host_move_steps(app, entry, dest):
     switch = ("the owner sets live: true in the register once production is verified on Railway's own address"
               if dest == 'railway' else "the owner adds the app's tunnel route (exposure) once production is "
                                         'verified on the lab')
-    return [f'build: merge this PR; {build}cut a release there (`magehand release {app}`). Data moves now, with '
+    frozen = ([f"lab dev: once this merges, main has no deploy/base/, so {app}-dev stays at its last deploy and stops "
+               "following main (the platform's dev deploy reports it until finish); Railway's dev takes over"]
+              if dest == 'railway' and old == 'lab' else [])
+    return frozen + [f'build: merge this PR; {build}cut a release there (`magehand release {app}`). Data moves now, with '
             "the owner's go-ahead, if production has any (dump and restore, copy the buckets): nothing here moves it",
             f'switch: {switch}',
             f'finish: a register PR sets host: {dest} and drops moving_to; the {old} registration goes '
@@ -11598,7 +11656,9 @@ def cmd_host(a):
         git_step(root, 'commit', '--quiet', '-m', title)
         git_step(root, 'push', '--quiet', '-u', 'origin', branch)
         body = '\n'.join([f'The scaffold for {dest}, from `magehand host move {dest}` (the register says '
-                          f'`moving_to: {dest}`). Nothing on {entry["host"]} is removed and no data moves.', '',
+                          f'`moving_to: {dest}`). Nothing on {entry["host"]} is removed and no data moves'
+                          + ('; but once it merges, the lab\'s dev stops following main (it has no deploy/base/)'
+                             if dest == 'railway' else '') + '.', '',
                           '**Before merging:** `magehand check`, and each note:', '',
                           *([f'- {note}' for note in plan['notes']] or ['- none']), '', '**After merging:**', '',
                           *[f'- {step}' for step in steps]])
@@ -11786,8 +11846,9 @@ def build_parser():
                 "exists. The platform deploys the release; follow it with `status`.\n\n"
                 "A Railway app (the production register's host): dev is Railway's deploy of the commit and its\n"
                 "post-deploy probe, and there is no deploy/prod/. The platform moves the production branch to the\n"
-                "release (magehand doesn't). Before creating it, it lists the env: secrets and settings added since\n"
-                "the last release and asks whether they are set in OpenBao's production path (--yes: they are).\n\n"
+                "release (magehand doesn't). It refuses while a required env: secret or setting has no value in\n"
+                "OpenBao's production path (apps/APP/env); when your sign-in can't read it, it asks whether the ones\n"
+                "added since the last release are set (--yes: they are).\n\n"
                 'examples:\n  magehand release --dry-run           the version, notes and checks only\n'
                 '  magehand release                     create it when every check passes\n'
                 '  magehand release --minor --confirm   force the bump, ask first')
@@ -11799,7 +11860,8 @@ def build_parser():
     p.add_argument('--dry-run', action='store_true', dest='dry_run', help='print the version, notes and checks; create nothing')
     p.add_argument('--confirm', action='store_true', help='ask before creating (default: a release that passes every check is created)')
     p.add_argument('--yes', action='store_true',
-                   help="a Railway app: don't ask whether the secrets new in env: are set for production")
+                   help="a Railway app whose OpenBao production path can't be read: don't ask whether the secrets "
+                        'new in env: are set')
     p.add_argument('--no-cluster', action='store_true', dest='no_cluster',
                    help="don't read the dev pods with kubectl (GitHub only)")
     json_option(p)
@@ -11875,7 +11937,8 @@ def build_parser():
                 "dev, prod and fetch go, and deploy/app.yaml gets env: from the Deployment's env. To the lab: the\n"
                 "lab's deploy/base and dev/ are added with env: mapped into the Deployment. It lists what it can't\n"
                 "convert (secrets, blocks the other host has none of). It never deletes data or anything outside\n"
-                "the repo, and changes no host.\n\n"
+                "the repo. Merging the PR changes what main deploys: to Railway, the lab's dev stays at its last\n"
+                "deploy and stops following main (main has no deploy/base/); to the lab, main registers lab dev.\n\n"
                 'examples:\n  magehand host move railway --dry-run\n  magehand host move railway\n'
                 '  magehand host move lab --json')
     hsub = p.add_subparsers(dest='host_action', metavar='ACTION', required=True, parser_class=Parser)

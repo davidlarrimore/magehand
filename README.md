@@ -124,7 +124,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | --- | --- |
 | `magehand new REPO [--host lab\|railway]` | Create an app's repo for the platform, or repair one (private, the bot with write, the approval and checks rulesets, security alerts on). `--host railway`: the Railway scaffold (no Kubernetes files) and the `production` ruleset; afterwards the production register says where the app runs |
 | `magehand icon set FILE / icon generate` | Set the app's icon (its tile in the app library; lab apps only) |
-| `magehand host move lab\|railway [--dry-run]` | Move the app to the other host, in stages: once the owner's register PR says `moving_to`, open the PR that gives the repo the destination's scaffold (`env:` converted from or into the Deployment), and print the rest (switch, finish, the leftovers check). Removes nothing from either host |
+| `magehand host move lab\|railway [--dry-run]` | Move the app to the other host, in stages: once the owner's register PR says `moving_to`, open the PR that gives the repo the destination's scaffold (`env:` converted from or into the Deployment), and print the rest (switch, finish, the leftovers check). Removes nothing from either host; once a move to Railway merges, the lab's dev stops following main |
 
 **Learn the platform and check an app**
 
@@ -145,7 +145,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | `magehand spec check N / spec verify N` | Ask OpenClaw whether an issue's spec is buildable, or whether a PR meets it |
 | `magehand pr ready [N] / pr watch [N]` | Mark a green PR ready and request OpenClaw's review, then follow it until it needs you or is done (findings, a failed or cancelled check, or a verify verdict for its head that isn't `met`); a check counts by its latest run on the head, as `gh pr checks` shows it. After a Railway app's merge it follows Railway's dev deploy of the merge commit |
 | `magehand pr answer [N] [K]` | List the findings of OpenClaw's latest review (answered ones marked), or answer finding K with a PR comment (`-m TEXT`, `--body-file FILE`): the condition of the review's bar it fails and the fact that shows it, or the issue it's parked in. Then `pr ready` again: OpenClaw judges the answers on the same head, with no push and no CI run |
-| `magehand release [APP] [--yes]` | Cut the app's production release (the next `vX.Y.Z`), only when the owner asks. A Railway app: dev is Railway's deploy of the commit; it asks whether the secrets new in `env:` are set for production (`--yes`: they are) |
+| `magehand release [APP] [--yes]` | Cut the app's production release (the next `vX.Y.Z`), only when the owner asks. A Railway app: dev is Railway's deploy of the commit; it refuses while a required `env:` secret or setting has no value in OpenBao `apps/APP/env` (production's path; dev's is `apps/APP-dev/env`), and asks about the new ones only when your sign-in can't read it (`--yes`: they are set) |
 | `magehand job add / rm / ls` | Add, remove and list the app's scheduled jobs (CronJobs; lab apps only) |
 | `magehand fetch init / fetch rm` | Scaffold the app's fetch zone (fetching URLs nobody vouches for; lab apps only) |
 
