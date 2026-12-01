@@ -124,27 +124,28 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | --- | --- |
 | `magehand new REPO [--host lab\|railway]` | Create an app's repo for the platform, or repair one (private, the bot with write, the approval and checks rulesets, security alerts on). `--host railway`: the Railway scaffold (no Kubernetes files) and the `production` ruleset; afterwards the production register says where the app runs |
 | `magehand icon set FILE / icon generate` | Set the app's icon (its tile in the app library; lab apps only) |
+| `magehand host move lab\|railway [--dry-run]` | Move the app to the other host, in stages: once the owner's register PR says `moving_to`, open the PR that gives the repo the destination's scaffold (`env:` converted from or into the Deployment), and print the rest (switch, finish, the leftovers check). Removes nothing from either host |
 
 **Learn the platform and check an app**
 
 | Command | What it does |
 | --- | --- |
 | `magehand guide [TOPIC ["SECTION"]] / guide search WORDS` | Read the platform guide (homelab-apps `docs/platform/`): a topic, one section, or the sections that best answer a question |
-| `magehand app [APP]` | The app's blocks, the env vars its pod gets and where each comes from, its URLs |
-| `magehand status [APP] [--watch]` | Where the app is: set up, registered, built, on dev and prod |
+| `magehand app [APP]` | The app's blocks, the env vars its pod gets and where each comes from, its URLs (a Railway app's from the register) |
+| `magehand status [APP] [--watch]` | Where the app is: set up, registered, built, on dev and prod (a Railway app's dev and production from Railway's GitHub Deployments, held deploys included, and the `production` branch against the latest release) |
 | `magehand check [APP] [--ui]` | Check the app against the platform's rules, `build.yaml` exactly the template's included (before every push; `--ui` runs CI's browser check). A Railway app gets Railway's rules: `deploy/app.yaml` `env:` declares every variable, no Kubernetes files, nothing lab-only |
 | `magehand verify` | Run the platform's static checks on what you'll push, as CI does |
-| `magehand api PATH [--prod]` | Call the app's API on dev or production, as you (a write carries the app's own `Origin`, as a browser's does) |
-| `magehand llm usage [--env dev\|prod] [--by kind\|model\|stage\|prompt] [--since D] [--until D]` | The app's LLM tokens and cost from the platform: each llm block, dev and prod apart, the budget and its reset date; a lab agent sees its own key's |
+| `magehand api PATH [--prod]` | Call the app's API on dev or production, as you (a write carries the app's own `Origin`, as a browser's does). A Railway app: its register names, a sleeping dev's 502 retried, `--prod` once it is live and without the lab's token |
+| `magehand llm usage [--env dev\|prod] [--by kind\|model\|stage\|prompt] [--since D] [--until D]` | The app's LLM tokens and cost from the platform: each llm block, dev and prod apart, the budget and its reset date; a lab agent sees its own key's; not yet for a Railway app |
 
 **Ship an app**
 
 | Command | What it does |
 | --- | --- |
 | `magehand spec check N / spec verify N` | Ask OpenClaw whether an issue's spec is buildable, or whether a PR meets it |
-| `magehand pr ready [N] / pr watch [N]` | Mark a green PR ready and request OpenClaw's review, then follow it until it needs you or is done (findings, a failed or cancelled check, or a verify verdict for its head that isn't `met`); a check counts by its latest run on the head, as `gh pr checks` shows it |
+| `magehand pr ready [N] / pr watch [N]` | Mark a green PR ready and request OpenClaw's review, then follow it until it needs you or is done (findings, a failed or cancelled check, or a verify verdict for its head that isn't `met`); a check counts by its latest run on the head, as `gh pr checks` shows it. After a Railway app's merge it follows Railway's dev deploy of the merge commit |
 | `magehand pr answer [N] [K]` | List the findings of OpenClaw's latest review (answered ones marked), or answer finding K with a PR comment (`-m TEXT`, `--body-file FILE`): the condition of the review's bar it fails and the fact that shows it, or the issue it's parked in. Then `pr ready` again: OpenClaw judges the answers on the same head, with no push and no CI run |
-| `magehand release [APP]` | Cut the app's production release (the next `vX.Y.Z`), only when the owner asks |
+| `magehand release [APP] [--yes]` | Cut the app's production release (the next `vX.Y.Z`), only when the owner asks. A Railway app: dev is Railway's deploy of the commit; it asks whether the secrets new in `env:` are set for production (`--yes`: they are) |
 | `magehand job add / rm / ls` | Add, remove and list the app's scheduled jobs (CronJobs; lab apps only) |
 | `magehand fetch init / fetch rm` | Scaffold the app's fetch zone (fetching URLs nobody vouches for; lab apps only) |
 
@@ -152,7 +153,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 
 | Command | What it does |
 | --- | --- |
-| `magehand run -- CMD / run --container` | Run a command, or the app's image, with its pod's env |
+| `magehand run -- CMD / run --container` | Run a command, or the app's image, with its pod's env (a Railway app's `env:`, its secrets from OpenBao `apps/APP-dev/env` when you may read them) |
 | `magehand dev up / down / status` | Local containers for the app's postgres, redis and bucket blocks |
 | `magehand bucket ls / cp / sync / url / usage` | Read and write the app's object storage (lab apps only) |
 | `magehand runtime` | Show or set the container runtime |
