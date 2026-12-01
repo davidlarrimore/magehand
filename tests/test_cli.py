@@ -1623,6 +1623,23 @@ class AgentIdentity(unittest.TestCase):
                 magehand.api_session_token()
             self.assertIn('homelab-agent-token', str(caught.exception))
 
+    def test_a_token_put_in_the_variable_itself_is_never_printed(self):
+        """#160: MAGEHAND_AGENT_TOKEN names a file. Set to the token by mistake, the error says so without the value."""
+        jwt = 'eyJhbGciOiJSUzI1NiJ9.' + 'eyJzdWIiOiJ0ZXN0In0' * 4 + '.' + 'c2lnbmF0dXJl' * 8
+        for value in (jwt, 'x' * 80):
+            with mock.patch.object(magehand, 'AGENT_TOKEN', value), self.assertRaises(SystemExit) as caught:
+                magehand.api_session_token()
+            self.assertNotIn(value, str(caught.exception))
+            self.assertIn('must name the token file', str(caught.exception))
+        # Missing, expired or unreadable: the value isn't printed either, and the message names the lab's timer.
+        for prepare in (lambda: None, lambda: self.token(left=-5)):
+            self.path.unlink(missing_ok=True)
+            prepare()
+            with self.assertRaises(SystemExit) as caught:
+                magehand.api_session_token()
+            self.assertNotIn(str(self.path), str(caught.exception))
+            self.assertIn('homelab-agent-token', str(caught.exception))
+
     def test_dev_requests_carry_the_agents_token(self):
         self.token('agent-tok')
         calls = []
