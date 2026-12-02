@@ -9338,6 +9338,16 @@ class PostDeployChecks(unittest.TestCase):
         with mock.patch.object(magehand, 'gh_query', return_value=(None, 'access denied')):
             self.assertEqual(magehand.post_deploy_stage('example/demo', 'abc', 'demo')['state'], 'error')
 
+    def test_a_railway_app_reads_its_own_dev_probe_context(self):
+        # The Railway dev probe publishes homelab/railway-post-deploy; the lab's homelab/post-deploy never comes.
+        result = {'statuses': [{'id': 3, 'context': 'homelab/railway-post-deploy', 'state': 'success',
+                                'description': '1 Railway dev HTTP checks passed'}]}
+        with mock.patch.object(magehand, 'gh_query', return_value=(result, None)):
+            self.assertEqual(magehand.post_deploy_stage('example/demo', 'a' * 40, 'demo')['state'], 'unknown')
+            stage = magehand.post_deploy_stage('example/demo', 'a' * 40, 'demo', magehand.RAILWAY_POST_DEPLOY)
+        self.assertEqual(stage['state'], 'ok')
+        self.assertEqual(stage['text'], 'homelab/railway-post-deploy: 1 Railway dev HTTP checks passed')
+
 
 
 

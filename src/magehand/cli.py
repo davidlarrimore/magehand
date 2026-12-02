@@ -2210,20 +2210,24 @@ def build_runs(repo, head):
     return runs, None
 
 
-def post_deploy_stage(repo, sha, name):
-    """Read the context on this deployed commit, never an unrelated branch tip."""
+RAILWAY_POST_DEPLOY = 'homelab/railway-post-deploy'  # homelab tools/homelab POST_DEPLOY_CONTEXT for Railway dev
+
+
+def post_deploy_stage(repo, sha, name, context='homelab/post-deploy'):
+    """Read the context on this deployed commit, never an unrelated branch tip. A Railway app's dev probe publishes
+    `homelab/railway-post-deploy` (homelab's Railway dev probe), a lab app's `homelab/post-deploy`."""
     result, err = gh_query('api', f'repos/{repo}/commits/{sha}/status')
     if err:
-        return query_error('post-deploy', 'homelab/post-deploy', err)
-    statuses = [s for s in result.get('statuses', []) if s.get('context') == 'homelab/post-deploy']
+        return query_error('post-deploy', context, err)
+    statuses = [s for s in result.get('statuses', []) if s.get('context') == context]
     if not statuses:
         return {'stage': 'post-deploy', 'state': 'unknown', 'commit': sha,
-                'text': 'homelab/post-deploy: no result for this commit yet'}
+                'text': f'{context}: no result for this commit yet'}
     latest = max(statuses, key=lambda s: s.get('id', 0))
     state = {'success': 'ok', 'failure': 'failed', 'error': 'failed', 'pending': 'pending'}.get(
         latest.get('state'), 'unknown')
     return {'stage': 'post-deploy', 'state': state, 'commit': sha,
-            'text': 'homelab/post-deploy: ' + (latest.get('description') or latest.get('state', 'unknown')),
+            'text': f'{context}: ' + (latest.get('description') or latest.get('state', 'unknown')),
             'url': latest.get('target_url'),
             **({'next': f'fix deploy/checks.yaml or the failing endpoint, push, then `magehand status {name} --watch`'}
                if state == 'failed' else {})}
@@ -2487,7 +2491,7 @@ def railway_collect_status(repo, name, entry, ref='main'):
         prod = railway_prod_stage(repo, entry)
     stages = [build, deploy, prod]
     if deploy['state'] == 'ok':
-        stages.insert(2, post_deploy_stage(repo, head, name))
+        stages.insert(2, post_deploy_stage(repo, head, name, RAILWAY_POST_DEPLOY))
     return {'app': name, 'repo': repo, 'commit': head, 'subject': subject, 'stages': stages, 'host': 'railway'}
 
 
