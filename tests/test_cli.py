@@ -11037,6 +11037,114 @@ class RailwayDeployments(unittest.TestCase):
         self.assertIn('shop.example.com is not live yet', stage['text'])
 
 
+class RegisterLive(unittest.TestCase):
+    """hosts.json is homelab-apps' copy of the production register and lags it until the catalog sync's PR
+    merges: status, app and api ask the register itself when the copy says a Railway app isn't live."""
+
+    def setUp(self):
+        magehand.REGISTER_LIVE.clear()
+        self.addCleanup(magehand.REGISTER_LIVE.clear)
+
+    def read(self, register, pulls=None, pulls_err=None):
+        asked = []
+
+        def file_at(repo, path, ref):
+            asked.append((repo, path, ref))
+            return register
+
+        def gh(*args):
+            asked.append(args)
+            return pulls, pulls_err
+        with mock.patch.object(magehand, 'file_at', file_at), mock.patch.object(magehand, 'gh_query', gh):
+            return magehand.register_live('shop', dict(RAILWAY_ENTRY)), asked
+
+    def test_the_register_wins_and_the_pending_sync_pr_is_named(self):
+        entry, asked = self.read(('shop:\n  host: railway\n  live: true\n', None), pulls=[{'number': 912}])
+        self.assertTrue(entry['live'])
+        self.assertEqual(entry['live_note'], 'live in the register; homelab-apps hosts.json catches up when the '
+                                             'catalog sync PR homelab-apps#912 merges with the change (the owner '
+                                             'approves it)')
+        self.assertEqual(asked[0], (f'{magehand.OWNER}/homelab', 'platform/prod-apps/apps.yaml', 'main'))
+        self.assertIn(f'head={magehand.OWNER}:openclaw/sync-catalog&state=open', asked[1][1])
+
+    def test_the_registers_names_replace_the_lagging_copys(self):
+        register = 'shop:\n  live: true\n  domain: new.example.com\n  dev: dev.new.example.com\n  project: "1111"\n'
+        entry, _ = self.read((register, None), pulls=[])
+        self.assertEqual((entry['domain'], entry['dev'], entry['project']),
+                         ('new.example.com', 'dev.new.example.com', '1111'))
+        self.assertEqual(magehand.api_base('shop', True, entry), 'https://new.example.com')
+        magehand.REGISTER_LIVE.clear()
+        with mock.patch.object(magehand, 'file_at', lambda *a: ('shop:\n  live: true\n  domain: s.example.com\n',
+                                                                None)), \
+                mock.patch.object(magehand, 'gh_query', lambda *a: ([], None)):
+            entry = magehand.register_live('shop', dict(RAILWAY_ENTRY, domain=None))
+        self.assertEqual((entry['live'], entry['domain']), (True, 's.example.com'), 'a copy without a domain yet')
+
+    def test_without_a_sync_pr_it_waits_for_the_sync(self):
+        entry, _ = self.read(('shop:\n  live: true\n', None), pulls=[])
+        self.assertIn("catches up when OpenClaw's catalog sync publishes it", entry['live_note'])
+        magehand.REGISTER_LIVE.clear()
+        entry, _ = self.read(('shop:\n  live: true\n', None), pulls_err='HTTP 403')
+        self.assertTrue(entry['live'])
+        self.assertIn('could not look for its PR: HTTP 403', entry['live_note'])
+
+    def test_a_register_that_agrees_changes_nothing(self):
+        for register in ('shop:\n  live: false\n', 'shop:\n  host: railway\n', 'other:\n  live: true\n', ''):
+            magehand.REGISTER_LIVE.clear()
+            entry, asked = self.read((register, None))
+            self.assertEqual((entry['live'], entry.get('live_note')), (False, None), register)
+            self.assertEqual(entry['domain'], RAILWAY_ENTRY['domain'])
+            self.assertEqual(len(asked), 1, 'no PR lookup when the register agrees')
+
+    def test_a_register_that_cannot_be_read_says_so(self):
+        cases = {(None, 'HTTP 403: Resource not accessible'): 'HTTP 403',
+                 (None, None): 'not found: is gh signed in as someone who can read homelab',  # private repo: 404
+                 ('shop: [\n', None): 'not valid YAML',
+                 ('- shop\n', None): 'not a map of apps'}
+        for register, why in cases.items():
+            magehand.REGISTER_LIVE.clear()
+            entry, _ = self.read(register)
+            self.assertFalse(entry['live'], register)
+            self.assertIn("the register couldn't be read to confirm", entry['live_note'])
+            self.assertIn(why, entry['live_note'])
+        with self.assertRaises(SystemExit) as stop, mock.patch('sys.stderr', io.StringIO()) as err:
+            magehand.api_base('shop', True, entry)
+        self.assertIn("couldn't be read to confirm", str(stop.exception.code) + err.getvalue())
+
+    def test_read_once_per_run_and_only_for_a_railway_app_not_live(self):
+        _, asked = self.read(('shop:\n  live: true\n', None), pulls=[])
+        _, again = self.read(('shop:\n  live: true\n', None), pulls=[])
+        self.assertEqual((len(asked), again), (2, []))
+        for entry in (dict(RAILWAY_ENTRY, live=True), dict(LAB_ENTRY)):
+            with mock.patch.object(magehand, 'file_at', lambda *a: self.fail('read the register')):
+                self.assertEqual(magehand.register_live('shop', entry), entry)
+
+    def test_status_says_where_production_is_live_and_why_hosts_json_disagrees(self):
+        tagged = 'a' * 40
+        answers = {'repos/o/shop/releases?per_page=20': [{'tag_name': 'v1.0.0', 'author': {'login': magehand.OWNER}}],
+                   'repos/o/shop/compare/v1.0.0...main': {'ahead_by': 0},
+                   'repos/o/shop/commits/v1.0.0': {'sha': tagged}}
+        deploys = [{'env': 'production', 'state': 'success', 'at': '2026-12-01T10:01:00Z', 'description': '',
+                    'log': ''}]
+        entry = dict(RAILWAY_ENTRY, live=True, live_note='live in the register; hosts.json catches up when x#1 merges')
+        with mock.patch.object(magehand, 'gh_query', FakeGitHub(answers)), \
+                mock.patch.object(magehand, 'branch_head', lambda repo, branch: (tagged, None)), \
+                mock.patch.object(magehand, 'railway_deployments', lambda repo, project, sha: (deploys, None)):
+            stage = magehand.railway_prod_stage('o/shop', entry)
+        self.assertIn('; live at https://shop.example.com (live in the register; hosts.json catches up', stage['text'])
+        self.assertNotIn('not live yet', stage['text'])
+        with mock.patch.object(magehand, 'gh_query', FakeGitHub(answers)), \
+                mock.patch.object(magehand, 'branch_head', lambda repo, branch: (tagged, None)), \
+                mock.patch.object(magehand, 'railway_deployments', lambda repo, project, sha: (deploys, None)):
+            stage = magehand.railway_prod_stage('o/shop', dict(entry, domain=None))
+        self.assertIn('; live at its domain', stage['text'])
+        self.assertNotIn('None', stage['text'])
+        with mock.patch.object(magehand, 'github_listing', lambda repo, path: (['app.yaml'], None)), \
+                mock.patch.object(magehand, 'repo_setup_stage', lambda repo: {'stage': 'repo', 'state': 'ok'}):
+            register = magehand.railway_lifecycle_stages('o/shop', 'shop', entry)[2]
+        self.assertIn('production https://shop.example.com (live) (live in the register', register['text'])
+
+
 class RailwayCommands(unittest.TestCase):
     """status, app, api, run, release, pr watch, llm and host move for a Railway app; lab apps as before."""
 
@@ -11045,6 +11153,12 @@ class RailwayCommands(unittest.TestCase):
         patch = mock.patch.object(magehand, 'host_entry', lambda name: dict(self.entry))
         patch.start()
         self.addCleanup(patch.stop)
+        self.register = (None, None)  # the register agrees with hosts.json unless a test says otherwise
+        live = mock.patch.object(magehand, 'read_register_live', lambda name: self.register)
+        live.start()
+        self.addCleanup(live.stop)
+        magehand.REGISTER_LIVE.clear()
+        self.addCleanup(magehand.REGISTER_LIVE.clear)
         sleep = mock.patch.object(magehand.time, 'sleep', lambda s: None)
         sleep.start()
         self.addCleanup(sleep.stop)
@@ -11144,6 +11258,18 @@ class RailwayCommands(unittest.TestCase):
         code, _, _, calls = self.api('/api/x', '--prod', replies=[(200, {}, b'ok')])
         self.assertEqual((code, calls[0][0]), (0, 'https://shop.example.com/api/x'))
         self.assertNotIn('Authorization', calls[0][2])
+
+    def test_production_follows_the_register_when_hosts_json_lags(self):
+        self.register = ({'live': True}, 'live in the register; homelab-apps hosts.json catches up when homelab-apps#7 merges')
+        code, _, _, calls = self.api('/api/x', '--prod', replies=[(200, {}, b'ok')])
+        self.assertEqual((code, calls[0][0]), (0, 'https://shop.example.com/api/x'))
+        self.railway_repo()
+        app = magehand.load_railway_app('shop', self.root / 'deploy', self.entry)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(magehand, 'remote_repo', lambda root=None: 'shop'):
+            magehand.railway_app_view(app, False)
+        self.assertIn('https://shop.example.com  (live); live in the register; homelab-apps hosts.json catches up '
+                      'when homelab-apps#7 merges', out.getvalue())
 
     def test_an_app_moving_to_railway_follows_its_layout_as_status_does(self):
         self.entry = dict(RailwayRelease.MOVING)

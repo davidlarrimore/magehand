@@ -437,6 +437,58 @@ def read_host_entry(name):
     return entry
 
 
+SYNC_BRANCH = 'openclaw/sync-catalog'  # where OpenClaw's catalog sync keeps its PR in homelab-apps
+REGISTER_LIVE = {}  # register_live's answers for this run: one read of the register per app per command
+
+
+def register_live(name, entry):
+    """`entry` (host_entry's) as the production register has it, when hosts.json says a Railway app is not live
+    yet. hosts.json is homelab-apps' copy of the register: OpenClaw's catalog sync publishes it through a PR the
+    owner approves, so it lags the register until that PR merges, and an app the owner had switched live read
+    "not live yet" for hours (lfg-scout, 2026-12-03). When the register says live, its `live` and its names
+    (`domain`, `dev`, `project`: they lag through the same PR) replace the copy's, and 'live_note' says why the
+    copy disagrees and what brings it level. When the register can't be read, the copy's answer stands and
+    'live_note' says it couldn't be confirmed. Read once per run, so a `status --watch` shows the answer from
+    its start. For status, app and api only: `check` and CI read hosts.json alone (they may have no access to
+    homelab)."""
+    if entry.get('host') != 'railway' or entry.get('live'):
+        return entry
+    if name not in REGISTER_LIVE:
+        REGISTER_LIVE[name] = read_register_live(name)
+    found, note = REGISTER_LIVE[name]
+    if not found:
+        return dict(entry, live_note=note)
+    names = {key: found[key] for key in ('domain', 'dev', 'project') if isinstance(found.get(key), str)}
+    return dict(entry, **names, live=True, live_note=note)
+
+
+def read_register_live(name):
+    """(the app's register entry, why hosts.json still says not live) when the register says live; (None, None)
+    when the register agrees with the copy; (None, why) when it can't be read. GitHub answers 404 for a private
+    repo the token can't see, so an absent register is a failed read, never agreement: a failed read never
+    reads as "not live" without saying so."""
+    unconfirmed = "hosts.json says not live; the register couldn't be read to confirm"
+    text, err = file_at(f'{OWNER}/homelab', 'platform/prod-apps/apps.yaml', 'main')
+    if err or text is None:
+        why = err or 'not found: is gh signed in as someone who can read homelab? `gh auth status`'
+        return None, f'{unconfirmed} ({why})'
+    try:
+        register = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return None, f'{unconfirmed} (platform/prod-apps/apps.yaml is not valid YAML)'
+    if not isinstance(register, dict):
+        return None, f'{unconfirmed} (platform/prod-apps/apps.yaml is not a map of apps)'
+    found = register.get(name)
+    if not isinstance(found, dict) or found.get('live') is not True:
+        return None, None
+    pulls, err = gh_query('api', f'repos/{APPS_REPO}/pulls?head={OWNER}:{SYNC_BRANCH}&state=open')
+    number = pulls[0].get('number') if not err and isinstance(pulls, list) and pulls else None
+    when = (f'the catalog sync PR {APPS_REPO.split("/")[1]}#{number} merges with the change (the owner approves it)'
+            if number else "OpenClaw's catalog sync publishes it" + (f' (could not look for its PR: {err})'
+                                                                     if err else ''))
+    return found, f'live in the register; homelab-apps hosts.json catches up when {when}'
+
+
 def on_railway(name):
     """True when app `name` runs on Railway and stays there (the register's host: an app moving to Railway still
     runs in the lab until the move finishes, and one moving to the lab needs the lab's commands to build the
@@ -1289,8 +1341,8 @@ def api_base(name, prod, entry=None):
             return railway_url(entry, 'dev') or die(f'{name} runs on Railway and its register entry has no dev name '
                                                     'yet: tell the owner')
         if not entry.get('live'):
-            die(f"{name}'s production isn't live yet (the register's live: false until the owner switches it on): "
-                'drop --prod to call dev')
+            die(f"{name}'s production isn't live yet (" + (entry.get('live_note') or "the register's live: false "
+                'until the owner switches it on') + '): drop --prod to call dev')
         return railway_url(entry, 'domain') or die(f'{name} runs on Railway and its register entry has no domain')
     if not prod:
         return f'https://{name}-dev.{LAB}'
@@ -1401,6 +1453,8 @@ def cmd_api(a):
             pass
     entry = host_entry(name)
     railway = railway_now(entry, repo_root(name))  # as status and pr watch: an app moving follows its layout
+    if railway and a.prod:
+        entry = register_live(name, entry)  # the register's live, not hosts.json's copy of it, decides --prod
     base = api_base(name, a.prod, entry if railway else None)
     url = base + a.path
     if urllib.parse.urlsplit(url).netloc != urllib.parse.urlsplit(base).netloc:  # the token goes to the app only
@@ -2464,8 +2518,11 @@ def railway_prod_stage(repo, entry):
         return query_error('prod', "Railway's production deployments", err)
     stage = railway_stage('prod', 'production', railway_env_deploy(deployments, 'production'), branch,
                           'the platform approves it once the release gates pass')
-    live = '' if entry.get('live') else (f'; {entry.get("domain") or "its domain"} is not live yet (the owner sets '
-                                         'live: true in the register after checking it)')
+    live = (f'; live at {railway_url(entry, "domain") or "its domain"}' if entry.get('live') else
+            f'; {entry.get("domain") or "its domain"} is not live yet (the owner sets live: true in the register '
+            'after checking it)')
+    if entry.get('live_note'):
+        live += f' ({entry["live_note"]})'
     return {**base, **stage, 'text': f'{tag}: {stage["text"]}{live}{since}'}
 
 
@@ -2518,6 +2575,7 @@ def railway_lifecycle_stages(repo, name, entry):
         urls = ', '.join(part for part in (
             f'dev https://{entry["dev"]}' if entry.get('dev') else 'no dev name yet',
             f'production https://{entry["domain"]} ' + ('(live)' if entry.get('live') else '(not live yet)')
+            + (f' ({entry["live_note"]})' if entry.get('live_note') else '')
             if entry.get('domain') else 'no production domain yet') if part)
         moving = f'; moving to {entry["moving_to"]}' if entry.get('moving_to') else ''
         register = {'state': 'ok', 'text': f'in the production register on Railway: {urls}{moving}'}
@@ -2560,7 +2618,8 @@ def railway_openbao_vars(spec):
 def railway_app_view(app, as_json):
     """`magehand app` for a Railway app: its URLs from the register, its blocks and env: (no Kubernetes, no
     homelab-apps registration)."""
-    name, entry = app['name'], app.get('host_entry') or host_entry(app['name'])
+    name = app['name']
+    entry = register_live(name, app.get('host_entry') or host_entry(name))
     source = remote_repo(app['root']) if app['root'] else (entry.get('repo') or name)
     dev, prod = railway_url(entry, 'dev'), railway_url(entry, 'domain')
     kept = railway_openbao_vars(app['spec'])
@@ -2577,13 +2636,15 @@ def railway_app_view(app, as_json):
                 env.append({'name': item[0], 'block': item[1], 'type': item[2], 'key': item[3]})
         print(json.dumps({'name': name, 'host': 'railway', 'code': f'{OWNER}/{source}', 'deployment': app['where'],
                           'dev_url': dev, 'prod_url': prod, 'live': entry.get('live') is True,
+                          'live_note': entry.get('live_note'),
                           'moving_to': entry.get('moving_to'), 'project': entry.get('project'),
                           'port': app_port(app), 'blocks': app['services'], 'env': env, 'next': step}, indent=1))
         return
     print(f'{name}  (code: {OWNER}/{source}; runs on Railway; deployment: {app["where"]}/app.yaml)')
     print(f'  dev:      {dev or "no dev name in the register yet"}  (behind the lab\'s sign-in; asleep when idle)')
     print(f'  prod:     {prod or "no domain in the register yet"}'
-          + ('' if not prod else '  (live)' if entry.get('live') else '  (not live yet)'))
+          + ('' if not prod else '  (live)' if entry.get('live') else '  (not live yet)')
+          + (f'; {entry["live_note"]}' if prod and entry.get('live_note') else ''))
     if entry.get('moving_to'):
         print(f'  moving:   to {entry["moving_to"]} (`magehand host move {entry["moving_to"]}`)')
     print('Blocks (app.yaml services:):')
@@ -2764,6 +2825,8 @@ def cmd_status(a):
     # homelab-apps deploy PRs (homelab docs/plans/railway-hosted-apps.md, "The path of a change").
     entry = host_entry(name)
     railway = railway_now(entry, repo_root(name))
+    if railway:
+        entry = register_live(name, entry)
 
     def lifecycle_of():
         return railway_lifecycle_stages(repo, name, entry) if railway else lifecycle_stages(repo, name)
