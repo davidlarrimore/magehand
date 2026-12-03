@@ -6240,7 +6240,48 @@ def check_deploy_files(root, name=None):
 # No Kubernetes files: Railway builds the Dockerfile; deploy/app.yaml's env: is the one declaration of what the app
 # reads. The blocks Railway has (postgres and redis as Railway databases, bucket on R2, llm through the lab's public
 # LiteLLM route, secret from OpenBao); everything else is a lab feature.
-RAILWAY_BLOCKS = ('postgres', 'redis', 'bucket', 'llm', 'secret')
+RAILWAY_BLOCKS = ('postgres', 'redis', 'bucket', 'llm', 'secret')  # when the catalog says nothing (an older copy)
+RAILWAY_JOB_NAME = re.compile(r'^[a-z0-9]([a-z0-9-]{0,28}[a-z0-9])?$')
+RAILWAY_JOB_MIN_MINUTES = 5  # Railway runs a cron service at most every 5 minutes
+
+
+def railway_block_refusal(catalog, kind):
+    """Why block type `kind` isn't available on Railway, or None when it is. The catalog says, per block
+    (homelab#985: `railway: reconciler`, `broker` or `{refused: why}`); a catalog without it (an older copy, or none
+    read) falls back on RAILWAY_BLOCKS."""
+    blocks = (catalog or {}).get('blocks') or {}
+    block = blocks.get(kind)
+    how = block.get('railway') if isinstance(block, dict) else None
+    if how in ('reconciler', 'broker'):
+        return None
+    if isinstance(how, dict) and how.get('refused'):
+        return str(how['refused'])
+    if how is None and kind in RAILWAY_BLOCKS:
+        return None
+    available = sorted(k for k, b in blocks.items() if isinstance(b, dict) and b.get('railway') in
+                       ('reconciler', 'broker')) or list(RAILWAY_BLOCKS)
+    return f'Railway has {", ".join(available)}'
+
+
+def railway_job_problem(name, item):
+    """Why a deploy/app.yaml `jobs:` entry can't run on Railway, or None (the homelab reconciler's own rules,
+    railway_job_problem there: it leaves such a job out). An entry is {schedule: five cron fields in UTC, at least
+    RAILWAY_JOB_MIN_MINUTES apart; command: what the app's image runs, then exits}."""
+    if not isinstance(name, str) or not RAILWAY_JOB_NAME.match(name):
+        return 'a job name is lowercase letters, digits and dashes (30 at most)'
+    if not isinstance(item, dict) or set(item) != {'schedule', 'command'}:
+        return 'needs exactly schedule: and command:'
+    fields = str(item['schedule']).split()
+    if len(fields) != 5 or not all(re.fullmatch(r'[0-9*,/-]+', f) for f in fields):
+        return 'schedule: five cron fields (minute hour day month weekday), digits and * , / - only'
+    minute = fields[0]
+    step = re.fullmatch(r'(?:\*|\d+-\d+)/(\d+)', minute)
+    if minute == '*' or (step and int(step.group(1)) < RAILWAY_JOB_MIN_MINUTES) or (
+            ',' in minute and len(minute.split(',')) > 60 // RAILWAY_JOB_MIN_MINUTES):
+        return f"schedule: runs more often than every {RAILWAY_JOB_MIN_MINUTES} minutes (Railway's limit)"
+    if not str(item['command']).strip():
+        return 'command: is empty'
+    return None
 RAILWAY_ENV = {'PORT'}  # Railway sets it
 RAILWAY_HEALTH = '/healthz'  # the platform's health path for every Railway app (Railway's health check, the probe)
 RAILWAY_ENTRY_KEYS = {'from', 'secret', 'setting', 'value', 'optional', 'local'}
@@ -6385,9 +6426,10 @@ def check_railway_app(app, catalog, root=None):
         services = {}
     for block, svc in sorted(services.items(), key=lambda kv: str(kv[0])):
         kind = svc.get('type') if isinstance(svc, dict) else None
-        if kind not in RAILWAY_BLOCKS:
-            found.append(finding('error', at, f'block {block}: type {kind!r} is not available on Railway (it has '
-                                 f'{", ".join(RAILWAY_BLOCKS)})', RAILWAY_SEE))
+        refused = railway_block_refusal(catalog, kind)
+        if refused:
+            found.append(finding('error', at, f'block {block}: type {kind!r} is not available on Railway: {refused}',
+                                 RAILWAY_SEE))
         elif kind == 'bucket' and svc.get('access') == 'internal':
             found.append(finding('error', at, f'block {block}: access: internal is the lab\'s own object store; '
                                  'a Railway app\'s buckets are on R2 (private or public)', RAILWAY_SEE))
@@ -6399,6 +6441,15 @@ def check_railway_app(app, catalog, root=None):
     for var, item in declared.items():
         for problem in railway_env_entry(var, item, services, catalog):
             found.append(finding('error', at, f'env {problem}', RAILWAY_SEE))
+    jobs = spec.get('jobs', {})
+    if not isinstance(jobs, dict):
+        found.append(finding('error', at, 'jobs: must be a mapping of NAME to {schedule: ..., command: ...}',
+                             RAILWAY_SEE))
+        jobs = {}
+    for job, item in jobs.items():
+        problem = railway_job_problem(job, item)
+        if problem:
+            found.append(finding('error', at, f'job {job}: {problem}; the platform leaves it out', RAILWAY_SEE))
     if root is None:
         return found
     found += railway_deploy_files(root, app.get('host_entry') or {})
@@ -10093,7 +10144,8 @@ def check_job_documents(app, catalog, documents, own, base, listed, fetch=False)
 
 
 RAILWAY_NOT = {  # the lab features a Railway app doesn't have: what it has instead
-    'job': 'scheduled work is a Railway cron service, at least 5 minutes apart',
+    'job': 'scheduled work is a `jobs:` entry in deploy/app.yaml (NAME: {schedule: "0 3 * * *", command: "..."}), '
+           'which the platform runs as a Railway cron service, at least 5 minutes apart',
     'fetch': 'fetch zones are a lab feature',
     'icon': "it has no tile in the lab's app library",
     'bucket': "its buckets are on R2 and set up by the platform's Railway reconciler",

@@ -10625,6 +10625,34 @@ env:
             self.assertIn(expected, texts)
         self.assertTrue(all(f['level'] == 'error' for f in found))
 
+    def test_the_catalog_says_which_blocks_railway_has(self):
+        # homelab#985: each block's railway: in the catalog; a refusal carries its reason
+        catalog = {'blocks': {'postgres': {'railway': 'reconciler'}, 'llm': {'railway': 'broker'},
+                              'outbound-mail': {'railway': {'refused': 'waits for a per-app sender'}},
+                              'newthing': {'keys': ['x']}}}
+        self.assertIsNone(magehand.railway_block_refusal(catalog, 'postgres'))
+        self.assertIsNone(magehand.railway_block_refusal(catalog, 'llm'))
+        self.assertEqual(magehand.railway_block_refusal(catalog, 'outbound-mail'), 'waits for a per-app sender')
+        self.assertEqual(magehand.railway_block_refusal(catalog, 'newthing'), 'Railway has llm, postgres')
+        # an older catalog copy without railway: keys, or none: the built-in list
+        self.assertIsNone(magehand.railway_block_refusal({}, 'secret'))
+        self.assertIsNone(magehand.railway_block_refusal({'blocks': {'redis': {'keys': []}}}, 'redis'))
+        self.assertIn('Railway has', magehand.railway_block_refusal({}, 'outbound-mail'))
+
+    def test_jobs_are_checked(self):
+        app_yaml = RAILWAY_APP + (
+            'jobs:\n  nightly: {schedule: "0 3 * * *", command: "python -m app.nightly"}\n'
+            '  often: {schedule: "* * * * *", command: x}\n  Bad: {schedule: "0 3 * * *", command: x}\n'
+            '  short: {schedule: "0 3 * *", command: x}\n  extra: {schedule: "0 3 * * *", command: x, y: z}\n')
+        found = magehand.check_railway_app(magehand.load_railway_app('demo', self.repo(app_yaml=app_yaml) / 'deploy',
+                                                                     self.entry), CATALOG_MODELS)
+        texts = [f['text'] for f in found if f['text'].startswith('job ')]
+        self.assertEqual(len(texts), 4, texts)
+        for expected in ('job often: schedule: runs more often than every 5 minutes', 'job Bad: a job name',
+                         'job short: schedule: five cron fields', 'job extra: needs exactly schedule: and command:'):
+            self.assertTrue(any(t.startswith(expected) for t in texts), (expected, texts))
+        self.assertFalse(any('nightly' in t for t in texts))
+
     def test_pools_and_schedulers_that_keep_dev_awake_warn(self):
         code = RAILWAY_CODE + ('import sqlalchemy\nfrom apscheduler.schedulers.background import BackgroundScheduler\n'
                                'engine = sqlalchemy.create_engine(DATABASE_URL)\n'
