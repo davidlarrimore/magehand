@@ -442,38 +442,51 @@ REGISTER_LIVE = {}  # register_live's answers for this run: one read of the regi
 
 
 def register_live(name, entry):
-    """`entry` (host_entry's) with the production register's own `live`, when hosts.json says a Railway app is not
-    live yet. hosts.json is homelab-apps' copy of the register: OpenClaw's catalog sync publishes it through a PR
-    the owner approves, so it lags the register until that PR merges, and an app the owner had switched live read
-    "not live yet" for hours (lfg-scout, 2026-12-03). Adds 'live_note': why hosts.json disagrees and what brings
-    it level (the sync PR), or that the register couldn't be read to confirm. For status, app and api only:
-    `check` and CI read hosts.json alone (they may have no access to homelab)."""
-    if entry.get('host') != 'railway' or entry.get('live') or not entry.get('domain'):
+    """`entry` (host_entry's) as the production register has it, when hosts.json says a Railway app is not live
+    yet. hosts.json is homelab-apps' copy of the register: OpenClaw's catalog sync publishes it through a PR the
+    owner approves, so it lags the register until that PR merges, and an app the owner had switched live read
+    "not live yet" for hours (lfg-scout, 2026-12-03). When the register says live, its `live` and its names
+    (`domain`, `dev`, `project`: they lag through the same PR) replace the copy's, and 'live_note' says why the
+    copy disagrees and what brings it level. When the register can't be read, the copy's answer stands and
+    'live_note' says it couldn't be confirmed. Read once per run, so a `status --watch` shows the answer from
+    its start. For status, app and api only: `check` and CI read hosts.json alone (they may have no access to
+    homelab)."""
+    if entry.get('host') != 'railway' or entry.get('live'):
         return entry
     if name not in REGISTER_LIVE:
         REGISTER_LIVE[name] = read_register_live(name)
-    live, note = REGISTER_LIVE[name]
-    return dict(entry, live=live, live_note=note)
+    found, note = REGISTER_LIVE[name]
+    if not found:
+        return dict(entry, live_note=note)
+    names = {key: found[key] for key in ('domain', 'dev', 'project') if isinstance(found.get(key), str)}
+    return dict(entry, **names, live=True, live_note=note)
 
 
 def read_register_live(name):
-    """(live, note) from homelab's production register: (True, why hosts.json still says otherwise), (False, None)
-    when the register agrees, or (False, why it couldn't be read): a failed read never reads as "not live"
-    without saying so."""
+    """(the app's register entry, why hosts.json still says not live) when the register says live; (None, None)
+    when the register agrees with the copy; (None, why) when it can't be read. GitHub answers 404 for a private
+    repo the token can't see, so an absent register is a failed read, never agreement: a failed read never
+    reads as "not live" without saying so."""
+    unconfirmed = "hosts.json says not live; the register couldn't be read to confirm"
     text, err = file_at(f'{OWNER}/homelab', 'platform/prod-apps/apps.yaml', 'main')
-    if err:
-        return False, f"hosts.json says not live; the register couldn't be read to confirm ({err})"
+    if err or text is None:
+        why = err or 'not found: is gh signed in as someone who can read homelab? `gh auth status`'
+        return None, f'{unconfirmed} ({why})'
     try:
-        found = (yaml.safe_load(text or '') or {}).get(name)
-    except (yaml.YAMLError, AttributeError):
-        return False, 'hosts.json says not live; the register (platform/prod-apps/apps.yaml) is not valid YAML'
+        register = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return None, f'{unconfirmed} (platform/prod-apps/apps.yaml is not valid YAML)'
+    if not isinstance(register, dict):
+        return None, f'{unconfirmed} (platform/prod-apps/apps.yaml is not a map of apps)'
+    found = register.get(name)
     if not isinstance(found, dict) or found.get('live') is not True:
-        return False, None
+        return None, None
     pulls, err = gh_query('api', f'repos/{APPS_REPO}/pulls?head={OWNER}:{SYNC_BRANCH}&state=open')
     number = pulls[0].get('number') if not err and isinstance(pulls, list) and pulls else None
-    when = (f'{APPS_REPO.split("/")[1]}#{number} merges (the owner approves it)' if number else
-            "OpenClaw's catalog sync publishes it" + (f' (could not look for its PR: {err})' if err else ''))
-    return True, f'live in the register; homelab-apps hosts.json catches up when {when}'
+    when = (f'the catalog sync PR {APPS_REPO.split("/")[1]}#{number} merges with the change (the owner approves it)'
+            if number else "OpenClaw's catalog sync publishes it" + (f' (could not look for its PR: {err})'
+                                                                     if err else ''))
+    return found, f'live in the register; homelab-apps hosts.json catches up when {when}'
 
 
 def on_railway(name):
@@ -1328,8 +1341,8 @@ def api_base(name, prod, entry=None):
             return railway_url(entry, 'dev') or die(f'{name} runs on Railway and its register entry has no dev name '
                                                     'yet: tell the owner')
         if not entry.get('live'):
-            die(f"{name}'s production isn't live yet (the register's live: false until the owner switches it on): "
-                'drop --prod to call dev')
+            die(f"{name}'s production isn't live yet (" + (entry.get('live_note') or "the register's live: false "
+                'until the owner switches it on') + '): drop --prod to call dev')
         return railway_url(entry, 'domain') or die(f'{name} runs on Railway and its register entry has no domain')
     if not prod:
         return f'https://{name}-dev.{LAB}'
@@ -2505,7 +2518,7 @@ def railway_prod_stage(repo, entry):
         return query_error('prod', "Railway's production deployments", err)
     stage = railway_stage('prod', 'production', railway_env_deploy(deployments, 'production'), branch,
                           'the platform approves it once the release gates pass')
-    live = (f'; live at https://{entry.get("domain")}' if entry.get('live') else
+    live = (f'; live at {railway_url(entry, "domain") or "its domain"}' if entry.get('live') else
             f'; {entry.get("domain") or "its domain"} is not live yet (the owner sets live: true in the register '
             'after checking it)')
     if entry.get('live_note'):
