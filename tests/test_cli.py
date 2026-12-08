@@ -6397,7 +6397,10 @@ class Release(unittest.TestCase):
 
         def run(*argv):
             out = io.StringIO()
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            # No terminal, whatever runs the tests: on one, `--confirm` would wait for an answer forever
+            # (homelab#1200: a reviewer runs commands on a terminal).
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                    mock.patch.object(magehand.sys.stdin, 'isatty', lambda: False):
                 try:
                     magehand.main(['release', 'lab', *argv])
                     return 0, out.getvalue()
