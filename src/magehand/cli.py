@@ -10467,7 +10467,7 @@ def spec_next(mode, number, verdict):
     """The step after an answer."""
     if verdict == SPEC_PASS[mode]:
         return (f'label #{number} `autopilot` for the builder, or build it yourself with each requirement mapped in the '
-                'PR description' if mode == 'check' else f'`magehand pr ready {number}`')
+                'PR description' if mode == 'check' else f'`magehand pr watch {number}`')
     if verdict is None:
         return f'the answer says why it could not judge; `magehand spec {mode} {number}` again later'
     return (f'change the spec as the answer says, then `magehand spec check {number}` again' if mode == 'check' else
@@ -10825,7 +10825,7 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
         verdict = head_verdict(pr, head)
         if verdict and verdict != 'met':  # homelab#742: the merge waits for `met`; this verdict holds it
             return 'findings', f"the Requirements Owner's verify of {head[:7]}: `{verdict}`; the merge waits for `met`", \
-                (f'`gh pr ready {n} --undo`, fix what its answer on the PR lists (the spec, for a spec_defect), push '
+                (f'`gh pr ready {n} --undo`, fix what its answer on the PR lists, push '
                  f'until green, then `magehand pr ready {n}` and `magehand pr watch {n}`. Nothing to push (the owner '
                  f'fixed the spec or answered): `magehand spec verify {n}` judges the same head again')
         memory.setdefault('approved', now)
