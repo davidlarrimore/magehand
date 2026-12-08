@@ -4611,7 +4611,7 @@ class SpecCommand(unittest.TestCase):
 
     def test_exit_and_next_follow_the_verdict(self):
         for mode, verdict, code_, step in (
-                ('verify', 'met', 0, '`magehand pr ready 12`'), ('verify', 'not_met', 1, '`magehand spec verify 12` again'),
+                ('verify', 'met', 0, '`magehand pr watch 12`'), ('verify', 'not_met', 1, '`magehand pr ready 12` (OpenClaw verifies the new head)'),
                 ('check', 'fix_spec', 1, '`magehand spec check 12` again'), ('check', None, 1, 'could not judge')):
             with self.subTest(mode=mode, verdict=verdict):
                 code, out, calls = self.run_spec(mode, [([self.answer(verdict=verdict, mode=mode)], None)], json_=True)
@@ -6397,7 +6397,10 @@ class Release(unittest.TestCase):
 
         def run(*argv):
             out = io.StringIO()
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            # No terminal, whatever runs the tests: on one, `--confirm` would wait for an answer forever
+            # (homelab#1200: a reviewer runs commands on a terminal).
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                    mock.patch.object(magehand.sys.stdin, 'isatty', lambda: False):
                 try:
                     magehand.main(['release', 'lab', *argv])
                     return 0, out.getvalue()

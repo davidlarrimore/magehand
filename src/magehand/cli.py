@@ -8320,9 +8320,10 @@ says a newer magehand is available, tell the user (`magehand upgrade`).
    on it before you build (build only when it says `ready`; a changed spec is
    checked again), a PR description with `Closes #N` for each issue it
    delivers and a `## Requirements` table mapping every requirement ID to
-   its change and test, and `magehand spec verify N` on the PR before
-   `magehand pr ready` (it must say `met`; a miss is fixed in the same PR,
-   never moved to a new issue).
+   its change and test. Don't run `magehand spec verify N` before
+   `magehand pr ready`: OpenClaw verifies the approved head and the merge
+   waits for `met` (a miss is fixed in the same PR, never moved to a new
+   issue).
 7. Opening a PR: open it as a draft (`gh pr create --draft`); CI runs on
    drafts and OpenClaw ignores them. Push until `magehand check` and CI are
    green, run `magehand verify` on the final head (the push hook does it when
@@ -10466,11 +10467,12 @@ def spec_next(mode, number, verdict):
     """The step after an answer."""
     if verdict == SPEC_PASS[mode]:
         return (f'label #{number} `autopilot` for the builder, or build it yourself with each requirement mapped in the '
-                'PR description' if mode == 'check' else f'`magehand pr ready {number}`')
+                'PR description' if mode == 'check' else f'`magehand pr watch {number}`')
     if verdict is None:
         return f'the answer says why it could not judge; `magehand spec {mode} {number}` again later'
     return (f'change the spec as the answer says, then `magehand spec check {number}` again' if mode == 'check' else
-            f'fix what the answer lists (the spec, for a spec_defect), push, then `magehand spec verify {number}` again')
+            f'fix what the answer lists, push, then `magehand pr ready {number}` (OpenClaw verifies the new head); for '
+            f'a spec_defect with nothing to push, `magehand spec verify {number}` again once the spec is fixed')
 
 
 def cmd_spec(a):
@@ -10823,8 +10825,9 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
         verdict = head_verdict(pr, head)
         if verdict and verdict != 'met':  # homelab#742: the merge waits for `met`; this verdict holds it
             return 'findings', f"the Requirements Owner's verify of {head[:7]}: `{verdict}`; the merge waits for `met`", \
-                (f'`gh pr ready {n} --undo`, fix what its answer on the PR lists (the spec, for a spec_defect), push '
-                 f'until green, `magehand spec verify {n}`, then `magehand pr ready {n}` and `magehand pr watch {n}`')
+                (f'`gh pr ready {n} --undo`, fix what its answer on the PR lists, push '
+                 f'until green, then `magehand pr ready {n}` and `magehand pr watch {n}`. Nothing to push (the owner '
+                 f'fixed the spec or answered): `magehand spec verify {n}` judges the same head again')
         memory.setdefault('approved', now)
         if now - memory['approved'] > WATCH_UNMERGED:
             return 'stalled', f'approved and green, not merged after {WATCH_UNMERGED // 60} minutes', \
@@ -12024,7 +12027,8 @@ def build_parser():
                 'It posts one comment as you (`/spec check` or `/spec verify`), and OpenClaw answers there\n'
                 'from a fresh run, usually in a few minutes; this waits for that answer (every 20 s, up to\n'
                 f'--timeout, default {SPEC_TIMEOUT} minutes), prints it, and exits 0 when it is `ready` or `met`\n'
-                'and 1 otherwise. Check before an issue gets `autopilot`; verify before `magehand pr ready`.\n\n'
+                'and 1 otherwise. Check before an issue gets `autopilot`. OpenClaw verifies an approved PR itself;\n'
+                'run `spec verify` only to judge the same head again.\n\n'
                 'examples:\n  magehand spec check 183\n  magehand spec verify 189\n  magehand spec verify 189 --json')
     ssub = p.add_subparsers(dest='spec_action', metavar='ACTION', required=True, parser_class=Parser)
     for name, short, what in (('check', "check an issue's spec: can it be built as written?", 'the issue'),
