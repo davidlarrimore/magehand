@@ -4671,8 +4671,8 @@ class SpecCommand(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual([c for c in calls if '-f' in c and c[0] == 'api' and c[1] != 'graphql'], [])  # nothing posted
         query = next(c for c in calls if c[:2] == ('api', 'graphql'))[3]
-        self.assertIn('i5:issue(number:5)', query)
-        self.assertIn('i6:issue(number:6)', query)
+        self.assertIn('i5:issueOrPullRequest(number:5){... on Issue{lastEditedAt ', query)
+        self.assertIn('i6:issueOrPullRequest(number:6)', query)
         self.assertNotIn('number:7)', query)  # only the issues it closes
         self.assertIn('issue #5 was edited at 12:00Z, after its last `ready` check (11:00Z)', out)
         self.assertNotIn('#6', out)
@@ -4742,6 +4742,13 @@ class SpecCommand(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([c[:4] for c in calls if '-f' in c and c[1] != 'graphql'],
                          [('api', 'repos/davidlarrimore/demo/issues/12/comments', '-f', 'body=/spec verify')])
+        # magehand#175's review: `fixes #9` naming a PR reads as {} (issue(number:) would be an error every run)
+        answered['i9'] = {}
+        code, _, calls = self.run_spec('verify', [([self.answer(mode='verify', verdict='met')], None)],
+                                       body='Closes #5, fixes #9', graph=answered)
+        self.assertEqual(code, 0)
+        self.assertIn('i9:issueOrPullRequest(number:9)', next(c for c in calls if c[:2] == ('api', 'graphql'))[3])
+        self.assertEqual(len([c for c in calls if '-f' in c and c[1] != 'graphql']), 1)
         code, _, calls = self.run_spec('verify', [], graph_err='HTTP 502')
         self.assertIn("cannot read PR #12's comments", str(code))  # die(): neither asked nor waited
         self.assertEqual([c for c in calls if '-f' in c and c[1] != 'graphql'], [])
