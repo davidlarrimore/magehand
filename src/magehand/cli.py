@@ -10462,9 +10462,12 @@ SPEC_COMMENTS = 'comments(last:100){nodes{databaseId author{login} body createdA
 
 
 def spec_verify_query(number, issues):
-    """One GraphQL read for `spec verify`: the PR's comments, and each closed issue's last edit and comments."""
+    """One GraphQL read for `spec verify`: the PR's comments, and each closed issue's last edit and comments. A
+    `fixes #N` can name a PR, where `issue(number:)` is an error that would stop every run (magehand#175's review):
+    issueOrPullRequest gives a PR as {}, which has nothing to check."""
     parts = [f'pr:pullRequest(number:{int(number)}){{{SPEC_COMMENTS}}}']
-    parts += [f'i{int(n)}:issue(number:{int(n)}){{lastEditedAt {SPEC_COMMENTS}}}' for n in issues]
+    parts += [f'i{int(n)}:issueOrPullRequest(number:{int(n)}){{... on Issue{{lastEditedAt {SPEC_COMMENTS}}}}}'
+              for n in issues]
     return ('query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){' + ' '.join(parts) + '}}')
 
 
