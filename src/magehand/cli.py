@@ -10453,6 +10453,44 @@ SPEC_TIMEOUT = 45       # minutes, by default: a check takes 1-3, but it waits i
 SPEC_REPLY_MARK = '<!-- spec-reply to='
 SPEC_VERDICT = re.compile(r'\*\*Spec (?:check|verify)(?::\s*`([a-z_]+)`)?')
 SPEC_PASS = {'check': 'ready', 'verify': 'met'}
+SPEC_READY = re.compile(r'\*\*Spec check:\s*`ready`')
+# A `/spec verify` OpenClaw hasn't answered this many minutes after it was asked is taken as lost, and asked again;
+# until then another `spec verify` waits on it (a second run would judge the same thing twice: davidlarrimore-dot-com
+# #74 and #76). Twice the default wait, so a run that timed out and is started again still finds it.
+SPEC_PENDING = 2 * SPEC_TIMEOUT
+SPEC_COMMENTS = 'comments(last:100){nodes{databaseId author{login} body createdAt}}'
+
+
+def spec_verify_query(number, issues):
+    """One GraphQL read for `spec verify`: the PR's comments, and each closed issue's last edit and comments."""
+    parts = [f'pr:pullRequest(number:{int(number)}){{{SPEC_COMMENTS}}}']
+    parts += [f'i{int(n)}:issue(number:{int(n)}){{lastEditedAt {SPEC_COMMENTS}}}' for n in issues]
+    return ('query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){' + ' '.join(parts) + '}}')
+
+
+def spec_edited_after_ready(issue):
+    """(edited, checked) when the issue's text was edited after OpenClaw's last `ready` check of it, else None. Verify
+    holds a PR to the spec as it was when checked ready, so a later edit is judged only after a new check (the
+    development model's "A ready spec is frozen"). An issue never checked ready isn't this rule's to stop."""
+    ready = [c.get('createdAt') or '' for c in ((issue or {}).get('comments') or {}).get('nodes') or []
+             if login_of((c or {}).get('author')) == BOT.lower() and SPEC_READY.search((c or {}).get('body') or '')]
+    edited = (issue or {}).get('lastEditedAt')
+    return (edited, max(ready)) if ready and edited and edited > max(ready) else None
+
+
+def spec_unanswered(comments, mode, now):
+    """(id, asked at) of the latest `/spec MODE` among a PR's or issue's comments when OpenClaw hasn't answered it and
+    it is less than SPEC_PENDING minutes old at `now` (epoch seconds), else None."""
+    asked = [c for c in comments or [] if ((c or {}).get('body') or '').strip() == f'/spec {mode}'
+             and login_of(c.get('author')) != BOT.lower() and c.get('databaseId')]
+    if not asked:
+        return None
+    last = max(asked, key=lambda c: c.get('createdAt') or '')
+    answered = any(login_of((c or {}).get('author')) == BOT.lower()
+                   and ((c or {}).get('body') or '').startswith(f'{SPEC_REPLY_MARK}{last["databaseId"]} -->')
+                   for c in comments)
+    cutoff = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now - 60 * SPEC_PENDING))
+    return None if answered or (last.get('createdAt') or '') < cutoff else (last['databaseId'], last['createdAt'])
 
 
 def spec_answer(comments, asked):
@@ -10475,29 +10513,70 @@ def spec_next(mode, number, verdict):
             f'a spec_defect with nothing to push, `magehand spec verify {number}` again once the spec is fixed')
 
 
+def spec_verify_ready(a, number, repo, pr, since):
+    """Before `/spec verify` on PR `number`: (the id of an earlier `/spec verify` still unanswered, and the time to
+    read its answer from), or (None, since) to ask. It stops, without asking, when an issue the PR closes was edited
+    after its last `ready` check: verify would judge the old text (davidlarrimore-dot-com#74 and #76)."""
+    closes = sorted({int(n) for n in CLOSING.findall(pr.get('body') or '')})
+    owner, name = repo.split('/', 1)
+    found, err = gh_query('api', 'graphql', '-f', f'query={spec_verify_query(number, closes)}', '-f', f'owner={owner}',
+                          '-f', f'repo={name}')
+    data = ((found or {}).get('data') or {}).get('repository') if not err else None
+    if not data or not data.get('pr'):
+        die(f"cannot read PR #{number}'s comments and the edits of the issues it closes: "
+            f'{err or (found or {}).get("errors") or "no data"}; `magehand spec verify {number}` again')
+    edited = [(n, spec_edited_after_ready(data.get(f'i{n}'))) for n in closes]
+    edited = [(n, times) for n, times in edited if times]
+    if edited:
+        why = 'not asked: ' + '; '.join(f'issue #{n} was edited at {clock(at)}, after its last `ready` check ({clock(ok)})'
+                                        for n, (at, ok) in edited)
+        why += ', and verify holds the PR to the spec as it was checked ready'
+        checks = ' and '.join(f'`magehand spec check {n}`' for n, _ in edited)
+        step = f'{checks} (until it says `ready`), then `magehand spec verify {number}` again'
+        if a.json:
+            print(json.dumps({'number': number, 'mode': 'verify', 'verdict': None, 'answer': None, 'url': pr['url'],
+                              'why': why, 'check': [n for n, _ in edited], 'next': step}))
+        else:
+            print(f'#{number}: {why}')
+            print(next_line(step))
+        sys.exit(1)
+    pending = spec_unanswered((data['pr'].get('comments') or {}).get('nodes'), 'verify', time.time())
+    if pending is None:
+        return None, since
+    asked, at = pending
+    print(f'{time.strftime("%H:%M")} #{number} ({repo}) has a `/spec verify` from {clock(at)} with no answer yet; '
+          'waiting for that one instead of asking again', file=sys.stderr, flush=True)
+    fmt = '%Y-%m-%dT%H:%M:%SZ'
+    return asked, (datetime.datetime.strptime(at, fmt) - datetime.timedelta(seconds=60)).strftime(fmt)
+
+
 def cmd_spec(a):
     mode, number = a.spec_action, a.number
     if a.timeout is not None and a.timeout <= 0:
         usage('spec', '--timeout is minutes, more than 0')
     kind = 'issue' if mode == 'check' else 'pr'
-    item, err = gh_query(kind, 'view', str(number), '--json', 'number,url,state')
+    item, err = gh_query(kind, 'view', str(number), '--json', 'number,url,state' + (',body' if kind == 'pr' else ''))
     if err:
         die(f'cannot read {kind} #{number}: {err}' + (' (`magehand spec check` is for an issue, `spec verify` for a PR)'
                                                        if 'Could not resolve' in err or 'not found' in err else
                                                        ' (`gh auth status`; is it in this repo?)'))
     repo = '/'.join(item['url'].split('/')[3:5])
     since = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60))
-    try:
-        code, out, err = gh_cli('api', f'repos/{repo}/issues/{number}/comments', '-f', f'body=/spec {mode}', '--jq', '.id',
-                                timeout=SPEC_READ_TIMEOUT)
-    except subprocess.TimeoutExpired:  # GitHub may have taken it: asking again could start a second run
-        die(f'posting `/spec {mode}` on #{number} got no answer from GitHub, so it may or may not be there: look at '
-            f'{item["url"]} before asking again (its answer will appear there if it was posted)')
-    if code != 0 or not out.strip().isdigit():
-        die(f'could not post `/spec {mode}` on #{number}: {err or "gh failed"}')
-    asked = int(out.strip())
-    print(f'{time.strftime("%H:%M")} asked for the spec {mode} of #{number} ({repo}); waiting for its answer',
-          file=sys.stderr, flush=True)
+    asked = None
+    if mode == 'verify':
+        asked, since = spec_verify_ready(a, number, repo, item, since)
+    if asked is None:
+        try:
+            code, out, err = gh_cli('api', f'repos/{repo}/issues/{number}/comments', '-f', f'body=/spec {mode}', '--jq',
+                                    '.id', timeout=SPEC_READ_TIMEOUT)
+        except subprocess.TimeoutExpired:  # GitHub may have taken it: asking again could start a second run
+            die(f'posting `/spec {mode}` on #{number} got no answer from GitHub, so it may or may not be there: look at '
+                f'{item["url"]} before asking again (its answer will appear there if it was posted)')
+        if code != 0 or not out.strip().isdigit():
+            die(f'could not post `/spec {mode}` on #{number}: {err or "gh failed"}')
+        asked = int(out.strip())
+        print(f'{time.strftime("%H:%M")} asked for the spec {mode} of #{number} ({repo}); waiting for its answer',
+              file=sys.stderr, flush=True)
     deadline = time.monotonic() + 60 * (a.timeout or SPEC_TIMEOUT)
     answer = None
     # --timeout bounds the whole wait: each sleep and each read gets only the time left (magehand#130's review).
@@ -10517,8 +10596,9 @@ def cmd_spec(a):
             continue
         answer = spec_answer(comments if isinstance(comments, list) else [], asked)
     if answer is None:
-        step = (f'its answer will appear on #{number} ({item["url"]}); asking again starts another run, so wait for '
-                'it there')
+        step = (f'its answer will appear on #{number} ({item["url"]}); ' +
+                (f'`magehand spec verify {number}` again waits for that same one' if mode == 'verify' else
+                 'asking again starts another run, so wait for it there'))
         if a.json:
             print(json.dumps({'number': number, 'mode': mode, 'verdict': None, 'answer': None, 'url': item['url'],
                               'next': step}))
@@ -12028,7 +12108,10 @@ def build_parser():
                 'from a fresh run, usually in a few minutes; this waits for that answer (every 20 s, up to\n'
                 f'--timeout, default {SPEC_TIMEOUT} minutes), prints it, and exits 0 when it is `ready` or `met`\n'
                 'and 1 otherwise. Check before an issue gets `autopilot`. OpenClaw verifies an approved PR itself;\n'
-                'run `spec verify` only to judge the same head again.\n\n'
+                'run `spec verify` only to judge the same head again. It asks nothing while an issue the PR closes\n'
+                "was edited after its last `ready` check (verify holds the PR to the checked text): it names the\n"
+                '`magehand spec check N` to run first. While an earlier `/spec verify` on the PR has no answer\n'
+                f'(for up to {SPEC_PENDING} minutes), it waits for that one instead of asking again.\n\n'
                 'examples:\n  magehand spec check 183\n  magehand spec verify 189\n  magehand spec verify 189 --json')
     ssub = p.add_subparsers(dest='spec_action', metavar='ACTION', required=True, parser_class=Parser)
     for name, short, what in (('check', "check an issue's spec: can it be built as written?", 'the issue'),

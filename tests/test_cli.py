@@ -4559,15 +4559,21 @@ class SpecCommand(unittest.TestCase):
     """`spec check|verify`: one command comment, then OpenClaw's answer to exactly that comment."""
     URL = 'https://github.com/davidlarrimore/demo/issues/12'
 
-    def run_spec(self, mode, reads, post=(0, '9001\n', ''), json_=False, timeout=None):
-        """cmd_spec with gh faked: `reads` are the successive comment reads ((list, None) or (None, error)).
-        Returns (exit code, stdout, the gh calls)."""
+    def run_spec(self, mode, reads, post=(0, '9001\n', ''), json_=False, timeout=None, body='', graph=None,
+                 graph_err=None):
+        """cmd_spec with gh faked: `reads` are the successive comment reads ((list, None) or (None, error)); `body`
+        is the PR's description and `graph` the repository of `spec verify`'s GraphQL read (default: a PR with no
+        comments). Returns (exit code, stdout, the gh calls)."""
         calls, left, clock = [], list(reads), [0.0]
-        self.timeouts, self.clock = [], clock
+        self.timeouts, self.clock, self.err = [], clock, io.StringIO()
 
         def query(*args):
             calls.append(args)
-            return {'number': 12, 'url': self.URL, 'state': 'OPEN'}, None
+            if args[:2] == ('api', 'graphql'):
+                if graph_err:
+                    return None, graph_err
+                return {'data': {'repository': graph if graph is not None else {'pr': {'comments': {'nodes': []}}}}}, None
+            return {'number': 12, 'url': self.URL, 'state': 'OPEN', 'body': body}, None
 
         def cli(*args, stdin=None, timeout=60):
             calls.append(args)
@@ -4588,7 +4594,7 @@ class SpecCommand(unittest.TestCase):
         with mock.patch.object(magehand, 'gh_query', query), mock.patch.object(magehand, 'gh_cli', cli), \
                 mock.patch.object(magehand.time, 'sleep', sleep), \
                 mock.patch.object(magehand.time, 'monotonic', lambda: clock[0]), \
-                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(self.err):
             with self.assertRaises(SystemExit) as end:
                 magehand.cmd_spec(a)
         return end.exception.code, out.getvalue(), calls
@@ -4643,6 +4649,102 @@ class SpecCommand(unittest.TestCase):
         code, _, calls = self.run_spec('check', [], post=(1, '', 'HTTP 403'))
         self.assertIn('could not post `/spec check`', str(code))  # die(): nothing is waited for
         self.assertEqual([c for c in calls if c[0] == 'api' and '-f' not in c], [])
+
+    @staticmethod
+    def ago(minutes):
+        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60 * minutes))
+
+    def comment(self, body, at, who=magehand.BOT, id_=None):
+        return {'databaseId': id_, 'author': {'login': who}, 'body': body, 'createdAt': at}
+
+    def issue(self, edited, *checks):
+        """An issue last edited at `edited`, with OpenClaw's check answers (verdict, at)."""
+        return {'lastEditedAt': edited, 'comments': {'nodes': [
+            self.comment(f'{magehand.SPEC_REPLY_MARK}1 -->\n**Spec check: `{v}`** · summary', at) for v, at in checks]}}
+
+    def test_a_spec_edited_after_its_ready_check_is_not_verified(self):
+        # davidlarrimore-dot-com#74 and #76: the spec was edited after its check, and verify judged the old text twice.
+        graph = {'pr': {'comments': {'nodes': []}},
+                 'i5': self.issue('2026-12-01T12:00:00Z', ('ready', '2026-12-01T11:00:00Z')),
+                 'i6': self.issue('2026-12-01T10:00:00Z', ('ready', '2026-12-01T11:00:00Z'))}
+        code, out, calls = self.run_spec('verify', [], body='Closes #5\nfixes #6\nsee #7', graph=graph)
+        self.assertEqual(code, 1)
+        self.assertEqual([c for c in calls if '-f' in c and c[0] == 'api' and c[1] != 'graphql'], [])  # nothing posted
+        query = next(c for c in calls if c[:2] == ('api', 'graphql'))[3]
+        self.assertIn('i5:issue(number:5)', query)
+        self.assertIn('i6:issue(number:6)', query)
+        self.assertNotIn('number:7)', query)  # only the issues it closes
+        self.assertIn('issue #5 was edited at 12:00Z, after its last `ready` check (11:00Z)', out)
+        self.assertNotIn('#6', out)
+        self.assertIn('next: `magehand spec check 5` (until it says `ready`), then `magehand spec verify 12` again', out)
+        code, out, _ = self.run_spec('verify', [], body='Closes #5', graph=graph, json_=True)
+        got = json.loads(out)
+        self.assertEqual((code, got['verdict'], got['check']), (1, None, [5]))
+        self.assertIn('`magehand spec check 5`', got['next'])
+
+    def test_what_counts_as_edited_after_the_ready_check(self):
+        edited = magehand.spec_edited_after_ready
+        self.assertEqual(edited(self.issue('2026-12-01T12:00:00Z', ('ready', '2026-12-01T11:00:00Z'))),
+                         ('2026-12-01T12:00:00Z', '2026-12-01T11:00:00Z'))
+        self.assertIsNone(edited(self.issue('2026-12-01T12:00:00Z', ('ready', '2026-12-01T13:00:00Z'))))
+        self.assertIsNone(edited(self.issue(None, ('ready', '2026-12-01T11:00:00Z'))))  # never edited
+        self.assertIsNone(edited(self.issue('2026-12-01T12:00:00Z')))  # never checked ready: not this rule's
+        self.assertIsNone(edited(self.issue('2026-12-01T12:00:00Z', ('fix_spec', '2026-12-01T11:00:00Z'))))
+        # the last ready one counts: a later fix_spec answer doesn't make the edit checked
+        self.assertTrue(edited(self.issue('2026-12-01T12:00:00Z', ('ready', '2026-12-01T09:00:00Z'),
+                                          ('ready', '2026-12-01T11:00:00Z'), ('fix_spec', '2026-12-01T13:00:00Z'))))
+        self.assertIsNone(edited(self.issue('2026-12-01T12:00:00Z', ('ready', '2026-12-01T11:00:00Z'),
+                                            ('ready', '2026-12-01T13:00:00Z'))))
+        someone = self.issue('2026-12-01T12:00:00Z', ('ready', '2026-12-01T13:00:00Z'))
+        someone['comments']['nodes'][0]['author'] = {'login': 'someone'}
+        self.assertIsNone(edited(someone))  # only OpenClaw's answer is a check
+
+    def test_verify_waits_on_an_earlier_one_with_no_answer_instead_of_asking_again(self):
+        at = self.ago(10)
+        graph = {'pr': {'comments': {'nodes': [self.comment('/spec verify', at, who='davidlarrimore', id_=77)]}}}
+        code, out, calls = self.run_spec('verify', [([self.answer(asked=77, mode='verify', verdict='met')], None)],
+                                         graph=graph, json_=True)
+        self.assertEqual((code, json.loads(out)['verdict']), (0, 'met'))
+        self.assertEqual([c for c in calls if '-f' in c and c[1] != 'graphql'], [])  # nothing posted
+        read = next(c for c in calls if c[0] == 'api' and c[1].startswith('repos/'))
+        self.assertIn('since=', read[1])
+        self.assertLess(read[1].split('since=')[1].split('&')[0], at)  # reads from before it was asked
+        self.assertIn('with no answer yet; waiting for that one instead of asking again', self.err.getvalue())
+        # its answer never comes in time: the next run is told it waits on the same one
+        code, out, calls = self.run_spec('verify', [], graph=graph, timeout=1)
+        self.assertEqual(code, 1)
+        self.assertIn('`magehand spec verify 12` again waits for that same one', out)
+        self.assertEqual([c for c in calls if '-f' in c and c[1] != 'graphql'], [])
+
+    def test_which_earlier_verify_is_still_waited_on(self):
+        unanswered, now = magehand.spec_unanswered, time.time()
+        asked = self.comment('/spec verify', self.ago(10), who='davidlarrimore', id_=77)
+        reply = self.comment(f'{magehand.SPEC_REPLY_MARK}77 -->\n**Spec verify: `met`**', self.ago(5))
+        self.assertEqual(unanswered([asked], 'verify', now), (77, asked['createdAt']))
+        self.assertIsNone(unanswered([asked, reply], 'verify', now))
+        self.assertIsNone(unanswered([], 'verify', now))
+        self.assertIsNone(unanswered([asked], 'check', now))
+        old = self.comment('/spec verify', self.ago(magehand.SPEC_PENDING + 1), who='davidlarrimore', id_=70)
+        self.assertIsNone(unanswered([old], 'verify', now))  # taken as lost: asked again
+        newer = self.comment('/spec verify', self.ago(2), who='davidlarrimore', id_=78)
+        self.assertEqual(unanswered([asked, reply, newer], 'verify', now)[0], 78)
+        self.assertIsNone(unanswered([asked, newer, reply, self.comment(f'{magehand.SPEC_REPLY_MARK}78 -->\nx',
+                                                                        self.ago(1))], 'verify', now))
+        self.assertIsNone(unanswered([self.comment('/spec verify', self.ago(1), id_=79)], 'verify', now))  # the bot's
+
+    def test_verify_asks_when_nothing_is_pending_and_stops_when_it_cannot_read(self):
+        answered = {'pr': {'comments': {'nodes': [
+            self.comment('/spec verify', self.ago(30), who='davidlarrimore', id_=77),
+            self.comment(f'{magehand.SPEC_REPLY_MARK}77 -->\n**Spec verify: `not_met`**', self.ago(20))]}},
+            'i5': self.issue(self.ago(60), ('ready', self.ago(40)))}
+        code, _, calls = self.run_spec('verify', [([self.answer(mode='verify', verdict='met')], None)], body='Closes #5',
+                                       graph=answered)
+        self.assertEqual(code, 0)
+        self.assertEqual([c[:4] for c in calls if '-f' in c and c[1] != 'graphql'],
+                         [('api', 'repos/davidlarrimore/demo/issues/12/comments', '-f', 'body=/spec verify')])
+        code, _, calls = self.run_spec('verify', [], graph_err='HTTP 502')
+        self.assertIn("cannot read PR #12's comments", str(code))  # die(): neither asked nor waited
+        self.assertEqual([c for c in calls if '-f' in c and c[1] != 'graphql'], [])
 
     def test_help_and_parsing(self):
         parser = magehand.build_parser()

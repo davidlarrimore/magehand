@@ -142,7 +142,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 
 | Command | What it does |
 | --- | --- |
-| `magehand spec check N / spec verify N` | Ask OpenClaw whether an issue's spec is buildable, or whether a PR meets it |
+| `magehand spec check N / spec verify N` | Ask OpenClaw whether an issue's spec is buildable, or whether a PR meets it (verify refuses a spec edited since its `ready` check, and waits on an unanswered `/spec verify`) |
 | `magehand pr ready [N] / pr watch [N]` | Mark a green PR ready and request OpenClaw's review, then follow it until it needs you or is done (findings, a failed or cancelled check, or a verify verdict for its head that isn't `met`); a check counts by its latest run on the head, as `gh pr checks` shows it. After a Railway app's merge it follows Railway's dev deploy of the merge commit |
 | `magehand pr answer [N] [K]` | List the findings of OpenClaw's latest review (answered ones marked), or answer finding K with a PR comment (`-m TEXT`, `--body-file FILE`): the condition of the review's bar it fails and the fact that shows it, or the issue it's parked in. Then `pr ready` again: OpenClaw judges the answers on the same head, with no push and no CI run |
 | `magehand release [APP] [--yes]` | Cut the app's production release (the next `vX.Y.Z`), only when the owner asks. A Railway app: dev is Railway's deploy of the commit; it refuses while a required `env:` secret or setting has no value in OpenBao `apps/APP/env` (production's path; dev's is `apps/APP-dev/env`), and asks about the new ones only when your sign-in can't read it (`--yes`: they are set) |
