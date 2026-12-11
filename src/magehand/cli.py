@@ -7206,6 +7206,42 @@ def check_pr_line_caps(root):
     return found
 
 
+DESIGN_SIDECAR = '.impeccable/design.json'
+
+
+def check_design_sidecar(root):
+    """A warning when DESIGN.md changed after Impeccable's companion file, .impeccable/design.json, was written
+    (homelab#844): its ramps, shadows, motion tokens and component snippets may then contradict DESIGN.md, and
+    nothing else notices, since a DESIGN.md edit is an ordinary PR. Impeccable's own doctor compares the files'
+    modification times, which a clone or CI resets, so this compares Git's history: DESIGN.md's last commit not
+    in design.json's history, or DESIGN.md changed in the working tree and design.json not. Skipped outside an
+    app's own repo, without either file or without git; a shallow clone that has only HEAD sees nothing."""
+    root = pathlib.Path(root)
+    if not is_app_checkout(root) or not (root / 'DESIGN.md').is_file() or not (root / DESIGN_SIDECAR).is_file():
+        return []
+    paths = ['DESIGN.md', DESIGN_SIDECAR]
+    edited = git_out(['diff', '--name-only', 'HEAD', '--', *paths], root)
+    new = git_out(['ls-files', '--others', '--exclude-standard', '--', *paths], root)
+    if edited is None or new is None:
+        return []
+    local = set((edited + '\n' + new).split())
+    if DESIGN_SIDECAR in local:
+        return []  # being written now: it is as new as this checkout's DESIGN.md
+    fix = ('run `/impeccable document` to refresh it from DESIGN.md (it keeps DESIGN.md as it is) and commit it '
+           'with the DESIGN.md change')
+    see = 'design "The app\'s design files"'
+    if 'DESIGN.md' in local:
+        return [finding('warning', DESIGN_SIDECAR, 'DESIGN.md has changes here that this file doesn\'t, so its '
+                        f'tokens and component snippets may contradict DESIGN.md: {fix}', see)]
+    md, sidecar = (git_out(['log', '-1', '--format=%H', '--', p], root) for p in paths)
+    if not md or not sidecar or md == sidecar:
+        return []
+    if git_out(['merge-base', '--is-ancestor', md, sidecar], root) is not None:
+        return []
+    return [finding('warning', DESIGN_SIDECAR, f'DESIGN.md changed ({md[:7]}) after this file was last written '
+                    f'({sidecar[:7]}), so its tokens and component snippets may contradict DESIGN.md: {fix}', see)]
+
+
 def check_merged_branch(root):
     """A warning when the checked-out branch already had a pull request merged (squash merges keep other
     hashes, so `git log main..` still lists its commits) and has gone on since: new work on a merged branch
@@ -7519,7 +7555,7 @@ def cmd_check(a):
     skipped = [s for s in skipped if s not in hard]
     if not manifests_only:
         found += (check_code(root, app, catalog) + check_agents_drift(root) + check_merged_branch(root)
-                  + check_pr_line_caps(root))
+                  + check_pr_line_caps(root) + check_design_sidecar(root))
     report_check(a, name, root, app, found, skipped, 'lab')
 
 
@@ -7531,7 +7567,7 @@ def check_railway(a, name, root, entry, catalog, found):
     found = found + (check_railway_app(app, catalog, root) if app else railway_deploy_files(root, entry))
     if not a.manifests_only:
         found += (check_code(root, app, catalog, host='railway') + check_agents_drift(root)
-                  + check_merged_branch(root) + check_pr_line_caps(root))
+                  + check_merged_branch(root) + check_pr_line_caps(root) + check_design_sidecar(root))
     report_check(a, name, root, app, found, [], 'railway')
 
 
