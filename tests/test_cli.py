@@ -10460,6 +10460,87 @@ class PrLineCaps(unittest.TestCase):
             self.assertEqual(magehand.check_pr_line_caps(root), [])
 
 
+class DesignSidecar(unittest.TestCase):
+    """DESIGN.md changed after Impeccable's .impeccable/design.json is a warning (homelab#844: job-hunt#290 edited
+    DESIGN.md in review and the committed companion file kept the older system)."""
+
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.git('init', '-q')
+        for k, v in (('user.name', 'T'), ('user.email', 't@example.com'), ('commit.gpgsign', 'false')):
+            self.git('config', k, v)
+
+    def git(self, *args):
+        return subprocess.run(['git', '-C', str(self.root), *args], check=True, capture_output=True, text=True).stdout
+
+    def commit(self, files):
+        for rel, text in files.items():
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / rel).write_text(text)
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'x')
+        return self.git('rev-parse', 'HEAD').strip()
+
+    def check(self):
+        with mock.patch.object(magehand, 'is_app_checkout', lambda r: True):
+            return magehand.check_design_sidecar(self.root)
+
+    def test_design_md_committed_after_the_sidecar_is_a_warning(self):
+        self.commit({'DESIGN.md': '# v1\n', '.impeccable/design.json': '{}\n'})
+        self.assertEqual(self.check(), [], 'written together: current')
+        later = self.commit({'README.md': 'x\n'})
+        md = self.commit({'DESIGN.md': '# v2\n'})
+        found = self.check()
+        self.assertEqual([(f['level'], f['where']) for f in found], [('warning', '.impeccable/design.json')])
+        self.assertIn(md[:7], found[0]['text'])
+        self.assertNotIn(later[:7], found[0]['text'], 'names the commit that last wrote the file, not a later one')
+        self.assertIn('/impeccable document', found[0]['text'])
+        self.assertIn('design', found[0]['see'])
+        self.commit({'.impeccable/design.json': '{"v": 2}\n'})
+        self.assertEqual(self.check(), [], 'refreshed after: current')
+
+    def test_an_uncommitted_design_md_change_is_a_warning_until_the_sidecar_changes_too(self):
+        self.commit({'DESIGN.md': '# v1\n', '.impeccable/design.json': '{}\n'})
+        (self.root / 'DESIGN.md').write_text('# v2\n')
+        self.assertEqual(len(self.check()), 1)
+        self.assertIn('changes here', self.check()[0]['text'])
+        (self.root / '.impeccable/design.json').write_text('{"v": 2}\n')
+        self.assertEqual(self.check(), [])
+
+    def test_a_sidecar_written_after_design_md_is_current(self):
+        self.commit({'DESIGN.md': '# v1\n'})
+        self.commit({'.impeccable/design.json': '{}\n'})
+        self.assertEqual(self.check(), [])
+        self.commit({'DESIGN.md': '# v2\n', 'src/app.css': 'x\n'})
+        self.assertEqual(len(self.check()), 1, 'a DESIGN.md edit in a commit with other files counts too')
+
+    def test_a_new_uncommitted_sidecar_is_current(self):
+        self.commit({'DESIGN.md': '# v1\n'})
+        (self.root / '.impeccable').mkdir()
+        (self.root / '.impeccable/design.json').write_text('{}\n')
+        self.assertEqual(self.check(), [])
+
+    def test_no_sidecar_or_no_design_md_or_not_an_app_is_nothing(self):
+        self.commit({'DESIGN.md': '# v1\n'})
+        self.assertEqual(self.check(), [], 'an app without design.json gets no warning')
+        self.commit({'.impeccable/design.json': '{}\n'})
+        self.commit({'DESIGN.md': '# v2\n'})
+        with mock.patch.object(magehand, 'is_app_checkout', lambda r: False):
+            self.assertEqual(magehand.check_design_sidecar(self.root), [])
+        self.git('rm', '-q', 'DESIGN.md')
+        self.assertEqual(self.check(), [])
+
+    def test_without_git_nothing(self):
+        root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / '.impeccable').mkdir()
+        (root / 'DESIGN.md').write_text('# v1\n')
+        (root / '.impeccable/design.json').write_text('{}\n')
+        with mock.patch.object(magehand, 'is_app_checkout', lambda r: True):
+            self.assertEqual(magehand.check_design_sidecar(root), [])
+
+
 class GuideSections(unittest.TestCase):
     def test_a_heading_in_a_code_block_is_not_a_section(self):
         """The development model's Spec section shows a spec's own "## Spec" in a fence; before, the guide's Spec
