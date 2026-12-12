@@ -3115,19 +3115,146 @@ class GuideSearch(unittest.TestCase):
 
 
 class Skill(unittest.TestCase):
-    def test_install_claude_and_codex_when_present(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            claude, codex = pathlib.Path(tmp) / 'claude', pathlib.Path(tmp) / 'codex'
-            codex.mkdir()
-            old = {k: os.environ.get(k) for k in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME')}
-            os.environ.update(CLAUDE_CONFIG_DIR=str(claude), CODEX_HOME=str(codex))
-            try:
-                paths = magehand.install_skill()
-            finally:
-                for k, v in old.items():
-                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
-            self.assertEqual(paths, [claude / 'skills/homelab-app/SKILL.md', codex / 'skills/homelab-app/SKILL.md'])
-            self.assertTrue(paths[0].read_text().startswith('---\nname: homelab-app\n'))
+    """The homelab-dev plugin from homelab-apps: Claude Code installs it (auto-update on), Codex gets its skills."""
+    OLD = '---\nname: homelab-app\n---\n# Building a homelab app\n\nold text\n'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.claude, self.codex = pathlib.Path(tmp.name) / 'claude', pathlib.Path(tmp.name) / 'codex'
+        for name, value in (('CLAUDE_CONFIG_DIR', self.claude), ('CODEX_HOME', self.codex)):
+            patcher = mock.patch.dict(os.environ, {name: str(value)})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.calls = []
+        self.real_run_claude = magehand.run_claude
+
+        def run_claude(*args):  # as Claude Code does: adding the marketplace declares it in the user settings
+            self.calls.append(args)
+            if args[:2] == ('marketplace', 'add'):
+                self.claude.mkdir(exist_ok=True)
+                settings = self.claude / 'settings.json'
+                data = json.loads(settings.read_text()) if settings.is_file() else {}
+                data.setdefault('extraKnownMarketplaces', {})['homelab'] = {
+                    'source': {'source': 'github', 'repo': magehand.APPS_REPO}}
+                settings.write_text(json.dumps(data))
+            return 0, {'outcome': 'ok'}
+        patcher = mock.patch.object(magehand, 'run_claude', run_claude)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def old_skill(self, base, text=None):
+        folder = base / 'skills' / 'homelab-app'
+        folder.mkdir(parents=True)
+        (folder / 'SKILL.md').write_text(text or self.OLD)
+        return folder
+
+    def test_claude_code_gets_the_plugin_with_auto_update_and_loses_the_old_skill(self):
+        self.claude.mkdir()
+        (self.claude / 'settings.json').write_text(json.dumps({'theme': 'dark'}))
+        old = self.old_skill(self.claude)
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'uv'):
+            done = magehand.install_skill()
+        self.assertEqual(self.calls, [
+            ('marketplace', 'add', magehand.APPS_REPO, '--sparse', '.claude-plugin', 'plugins'),
+            ('marketplace', 'update', 'homelab'), ('install', 'homelab-dev@homelab'), ('update', 'homelab-dev@homelab')])
+        settings = json.loads((self.claude / 'settings.json').read_text())
+        self.assertEqual(settings['theme'], 'dark')  # the user's own settings stay
+        self.assertIs(settings['extraKnownMarketplaces']['homelab']['autoUpdate'], True)
+        self.assertFalse(old.exists())
+        self.assertEqual(done, [f'Claude Code: homelab-dev@homelab (auto-updates from {magehand.APPS_REPO})'])
+
+    def test_a_skill_magehand_did_not_write_stays(self):
+        mine = self.old_skill(self.claude, '---\nname: homelab-app\n---\n# My own notes\n')
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'uv'):
+            magehand.install_skill()
+        self.assertTrue(mine.exists())
+        self.assertFalse(magehand.old_skill(mine))
+        (mine / 'SKILL.md').write_text(self.OLD)
+        (mine / 'notes.md').write_text('mine')
+        self.assertFalse(magehand.old_skill(mine))  # another file in it: not only what magehand wrote
+
+    def test_a_managed_copy_writes_the_skills_as_files_and_installs_no_plugin(self):
+        # OpenClaw's VM: its coding workers don't install plugins; the builder loads the plugin itself.
+        files = {f'{magehand.DEV_PLUGIN_PATH}/.claude-plugin/plugin.json': '{"name": "homelab-dev", "version": "1.2.0"}',
+                 f'{magehand.DEV_PLUGIN_PATH}/skills/homelab-app/SKILL.md': '---\nname: homelab-app\n---\nnew\n'}
+        old = self.old_skill(self.claude)
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'managed'), \
+                mock.patch.object(magehand, 'github_file', lambda repo, path, **_: files[path]), \
+                mock.patch.object(magehand, 'github_dir', lambda repo, path, **_: ['homelab-app']):
+            self.assertEqual(magehand.install_skill(), [str(old)])
+        self.assertEqual(self.calls, [])
+        self.assertEqual((old / 'SKILL.md').read_text(), '---\nname: homelab-app\n---\nnew\n')
+
+    def test_a_failed_step_is_a_warning_and_stops_the_rest(self):
+        def failing(*args):
+            self.calls.append(args)
+            return 1, 'Plugin "homelab-dev" not found'
+        err = io.StringIO()
+        with mock.patch.object(magehand, 'run_claude', failing), \
+                mock.patch.object(magehand, 'install_method', lambda *a: 'uv'), contextlib.redirect_stderr(err):
+            self.assertEqual(magehand.install_skill(), [])
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn('magehand: warning: the homelab-dev plugin: `claude plugin marketplace add', err.getvalue())
+
+    def test_auto_update_needs_the_marketplace_entry(self):
+        self.claude.mkdir()
+        settings = self.claude / 'settings.json'
+        settings.write_text('{}')
+        self.assertIn('no homelab marketplace', magehand.set_auto_update(settings))
+        settings.write_text('not json')
+        self.assertIn('not read', magehand.set_auto_update(settings))
+        self.assertEqual(settings.read_text(), 'not json')  # never rewritten when it can't be read
+
+    def test_codex_gets_the_skills_as_files_from_homelab_apps(self):
+        self.codex.mkdir()
+        old = self.old_skill(self.codex)
+        foreign = self.codex / 'skills' / 'dev-backend'
+        foreign.mkdir(parents=True)
+        (foreign / 'SKILL.md').write_text('mine')
+        files = {f'{magehand.DEV_PLUGIN_PATH}/.claude-plugin/plugin.json': '{"name": "homelab-dev", "version": "1.2.0"}',
+                 f'{magehand.DEV_PLUGIN_PATH}/skills/homelab-app/SKILL.md': '---\nname: homelab-app\n---\nnew\n',
+                 f'{magehand.DEV_PLUGIN_PATH}/skills/dev-backend/SKILL.md': '---\nname: dev-backend\n---\nnew\n'}
+        err = io.StringIO()
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'uv'), \
+                mock.patch.object(magehand, 'github_file', lambda repo, path, **_: files[path]), \
+                mock.patch.object(magehand, 'github_dir', lambda repo, path, **_: ['dev-backend', 'homelab-app']), \
+                contextlib.redirect_stderr(err):
+            done = magehand.install_skill()
+        self.assertEqual((old / 'SKILL.md').read_text(), '---\nname: homelab-app\n---\nnew\n')
+        self.assertEqual((old / magehand.DESIGN_MARKER).read_text().strip(), 'homelab-dev 1.2.0')
+        self.assertIn(str(old), done)
+        self.assertEqual((foreign / 'SKILL.md').read_text(), 'mine')
+        self.assertIn(f'{foreign}: not written by magehand; left as it is', err.getvalue())
+
+    def test_an_empty_listing_is_a_warning_not_nothing_to_do(self):
+        self.codex.mkdir()
+        err = io.StringIO()
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'uv'), \
+                mock.patch.object(magehand, 'github_file', lambda repo, path, **_: '{"version": "1.2.0"}'), \
+                mock.patch.object(magehand, 'github_dir', lambda repo, path, **_: []), contextlib.redirect_stderr(err):
+            magehand.install_skill()
+        self.assertIn('Codex: no skills found in', err.getvalue())
+
+    def test_an_unreadable_old_skill_is_not_ours(self):
+        folder = self.claude / 'skills' / 'homelab-app'
+        folder.mkdir(parents=True)
+        (folder / 'SKILL.md').write_bytes(b'\xff\xfe not utf-8')
+        self.assertFalse(magehand.old_skill(folder))
+
+    def test_run_claude_reads_a_list_and_a_result_line(self):
+        outputs = iter(['[\n  {"id": "homelab-dev@homelab"}\n]\n',
+                        'Cloning...\n{"outcome": "error", "message": "no marketplace"}\n'])
+        with mock.patch.object(magehand, 'run_claude', self.real_run_claude), \
+                mock.patch.object(magehand.shutil, 'which', lambda _n: '/bin/claude'), \
+                mock.patch.object(magehand.subprocess, 'run',
+                                  lambda argv, **_: subprocess.CompletedProcess(argv, 0, next(outputs), '')):
+            self.assertTrue(magehand.dev_plugin_installed())
+            self.assertEqual(magehand.run_claude('install', 'x'), (1, 'no marketplace'))
+        with mock.patch.object(magehand, 'run_claude', self.real_run_claude), \
+                mock.patch.object(magehand.shutil, 'which', lambda _n: None):
+            self.assertEqual(magehand.run_claude('list')[0], None)
+            self.assertFalse(magehand.dev_plugin_installed())
 
 
 class New(unittest.TestCase):
@@ -4086,7 +4213,8 @@ class WorkflowRules(unittest.TestCase):
         script = magehand.SESSION_HOOK.format(generated='x', magehand=json.dumps([sys.executable, str(fake)]))
         (self.top / 'AGENTS.md').write_text('Use magehand.\n')
         run = subprocess.run([sys.executable, '-I', '-c', script], capture_output=True, text=True, timeout=30,  # noqa: PLW1510
-                             input=json.dumps({'hook_event_name': 'SessionStart', 'cwd': str(self.top)}))
+                             input=json.dumps({'hook_event_name': 'SessionStart', 'cwd': str(self.top)}),
+                             env={**os.environ, 'XDG_CACHE_HOME': str(self.top.parent / 'cache')})
         self.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout
 
@@ -4102,14 +4230,6 @@ class WorkflowRules(unittest.TestCase):
 
 
 BOT_PATH = f"/collaborators/{magehand.BOT}"
-
-
-class SkillProcess(unittest.TestCase):
-    def test_the_skill_teaches_the_review_and_agents_process(self):
-        for text in ('magehand pr ready', 'magehand update-agents', 'gh pr create --draft', 'gh pr ready N --undo',
-                     'Base every PR on `main`', 'magehand spec check N', 'magehand spec verify N',
-                     '`Closes #N`', 'magehand verify` on the final head'):
-            self.assertIn(text, magehand.SKILL)
 
 
 class RepoConformance(unittest.TestCase):
@@ -5418,6 +5538,9 @@ class Approvals(unittest.TestCase):
     def setUp(self):
         self.claude, self.codex = magehand.claude_dir(), magehand.codex_dir()  # the module's temporary ones
         self.plugin = self.claude / 'skills' / magehand.APPROVALS_PLUGIN
+        patcher = mock.patch.object(magehand, 'dev_plugin_installed', lambda: False)  # never this machine's Claude Code
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.addCleanup(lambda: shutil.rmtree(self.claude, ignore_errors=True)
                         or shutil.rmtree(self.codex, ignore_errors=True))
 
@@ -5473,9 +5596,38 @@ class Approvals(unittest.TestCase):
         (repo / 'AGENTS.md').write_text(agents)
         script = magehand.SESSION_HOOK.format(generated='x', magehand=json.dumps([sys.executable, str(fake)]))
         run = subprocess.run([sys.executable, '-I', '-c', script], capture_output=True, text=True, timeout=30,  # noqa: PLW1510
-                             input=json.dumps({'hook_event_name': 'SessionStart', 'cwd': str(repo / 'src')}))
+                             input=json.dumps({'hook_event_name': 'SessionStart', 'cwd': str(repo / 'src')}),
+                             env={**os.environ, 'XDG_CACHE_HOME': str(self.claude / 'cache')})
         self.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout
+
+    def test_a_session_refreshes_the_dev_plugin_in_the_background_at_most_every_six_hours(self):
+        # Claude Code's own plugin auto-update is off where DISABLE_AUTOUPDATER is set (the desktop app sets it).
+        self.session(json.dumps({'newer': False}))  # makes the checkout and the fake
+        stamp = self.claude / 'cache/magehand/dev-plugin-refresh'
+        self.assertTrue(stamp.is_file())
+        stamp.unlink()
+        log = self.claude / 'calls.log'
+        (self.claude / 'fake-magehand').write_text(
+            f'import sys\nopen({str(log)!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")\nprint("{{}}")\n')
+        script = magehand.SESSION_HOOK.format(generated='x', magehand=json.dumps(
+            [sys.executable, str(self.claude / 'fake-magehand')]))
+
+        def start_sessions(n, refreshes):
+            for _ in range(n):
+                run = subprocess.run([sys.executable, '-I', '-c', script], capture_output=True, text=True,  # noqa: PLW1510
+                                     timeout=30, input=json.dumps({'cwd': str(self.claude / 'repo')}),
+                                     env={**os.environ, 'XDG_CACHE_HOME': str(self.claude / 'cache')})
+                self.assertEqual(run.returncode, 0, run.stderr)
+            for _ in range(100):  # the refresh is detached: give it a moment to write its line
+                if log.read_text().count('skill --refresh') >= refreshes:
+                    break
+                time.sleep(0.05)
+            return log.read_text().count('skill --refresh')
+        self.assertEqual(start_sessions(2, 1), 1)
+        old = time.time() - 7 * 3600
+        os.utime(stamp, (old, old))
+        self.assertEqual(start_sessions(1, 2), 2)
 
     def test_a_new_session_hears_when_magehand_is_out_of_date(self):
         magehand.install_approvals()
@@ -5658,7 +5810,9 @@ class Approvals(unittest.TestCase):
         return code, out, calls
 
     def test_upgrade_to_a_version_without_refresh_installs_its_skill(self):
-        magehand.install_skill()
+        old = self.claude / 'skills' / 'homelab-app'  # the skill an older magehand wrote: setup installed the skills
+        old.mkdir(parents=True)
+        (old / 'SKILL.md').write_text(Skill.OLD)
         code, out, calls = self.upgrade_with_refresh(2)
         self.assertEqual((code, calls[-1], out.splitlines()[-1]), (0, ['skill', '--install'], 'next: nothing'))
         code, out, calls = self.upgrade_with_refresh(1)  # a refresh that failed: setup is the step

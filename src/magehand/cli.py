@@ -8315,92 +8315,21 @@ def cmd_agents(a):
 
 # --- the skill: when coding agents should ask the platform ------------------------
 
+# --- the homelab-dev plugin: what coding agents load to build an app (homelab-apps plugins/homelab-dev) -------------
+# One copy, in homelab-apps, for the owner's coding agents and the homelab builder (the owner, 2026-12-12: every app
+# the same, and a change to the standard needs no PR in each app and no magehand release): the homelab-app skill, the
+# dev-* disciplines and the app-* agents. Claude Code installs it with homelab-apps as a marketplace, auto-update on,
+# so a merged change reaches the next session; homelab-apps raises the plugin's version with each change (its CI).
+# Codex has no such plugin here: magehand copies the skills into its skills folder. The builder in OpenClaw's VM
+# loads the plugin from its own checkout (--plugin-dir), so a managed copy of magehand installs no plugin: it copies
+# the skills as files for OpenClaw's coding workers. A copied skill the plugin later drops stays where it is (magehand
+# never deletes a folder on a listing alone); remove it by hand.
 SKILL_NAME = 'homelab-app'
-SKILL = """---
-name: homelab-app
-description: Use when writing, changing, reviewing or debugging the code or deployment of a homelab app (a repo made from homelab-app-template, with ui-check.yaml and an AGENTS.md pointing to homelab-apps, or homelab-apps apps/<app>/), or when unsure how the homelab gives an app something (database, cache, AI models, web search, secrets, sign-in, env vars, local runs, deploys). Not for tasks that don't touch app code.
----
-# Building a homelab app
-
-The homelab decides how an app gets databases, AI, web search, secrets,
-sign-in and deploys. Don't rely on habits from other platforms or guess:
-ask the platform, with magehand (installed with `uv tool install magehand`).
-Its commands end with `next: ...`: do that next, or say why not. When one
-says a newer magehand is available, tell the user (`magehand upgrade`).
-
-1. Before designing or changing behavior: `magehand app` (in the app's repo).
-   It lists the app's blocks, every env var its pod gets and where each comes
-   from, and its URLs. Code reads exactly those variables. If the repo has
-   `deploy/`, that is the app's deployment: `deploy/app.yaml` requests blocks
-   and models, `deploy/base/` is its Kubernetes manifests, `deploy/dev/` and
-   `deploy/prod/` its overlays; edit them there. Merging deploys dev; the
-   owner's GitHub Release `vX.Y.Z` deploys production: `magehand release`,
-   which you run only when the user asks for a release.
-2. Any "how do I ... on the homelab" question, before answering or coding:
-   `magehand guide search <words>` (e.g. `web search`, `database`,
-   `who is the user`, `env var`, `production`). Read the sections it prints
-   and follow them; `magehand guide` lists the topics.
-3. Before every push: `magehand check`. Fix every error. Fix each warning, or
-   say in the PR why it's fine. Each finding names the guide section to read.
-   CI runs the same check. After changing a page: `magehand check --ui` runs
-   CI's browser check here (about a minute) and saves its screenshots: look
-   at them.
-4. Run it as the cluster does: `magehand dev up`, then
-   `magehand run -- <command>` (or `magehand run --container`). A new app
-   has no LLM key until it is registered and deployed (`magehand app` says
-   so): mock the LLM until then. Never use another app's key.
-5. If the guide doesn't answer, say so in the PR or issue (what you searched
-   for) instead of inventing a mechanism; the owner adds it to the guide.
-6. Every change follows the development model (`magehand guide
-   development-model`): an issue with a `## Spec`, `magehand spec check N`
-   on it before you build (build only when it says `ready`; a changed spec is
-   checked again), a PR description with `Closes #N` for each issue it
-   delivers and a `## Requirements` table mapping every requirement ID to
-   its change and test. Don't run `magehand spec verify N` before
-   `magehand pr ready`: OpenClaw verifies the approved head and the merge
-   waits for `met` (a miss is fixed in the same PR, never moved to a new
-   issue).
-7. Opening a PR: open it as a draft (`gh pr create --draft`); CI runs on
-   drafts and OpenClaw ignores them. Push until `magehand check` and CI are
-   green, run `magehand verify` on the final head (the push hook does it when
-   installed), then `magehand pr ready`: it refuses until the checks are green,
-   marks the PR ready, requests OpenClaw's review and confirms the request
-   stuck (or says why not). Each review costs a model run. A push starts no
-   review and dismisses the approval: to change a reviewed PR,
-   `gh pr ready N --undo`, push until green, then `magehand pr ready` again.
-   Then follow it yourself, don't wait for the user: `magehand pr watch N`
-   (Claude Code: as a background command, which wakes you when it exits;
-   Codex: in the foreground). It exits when the PR is done (exit 0: merged,
-   or approved and held) or when there is something to do (exit 1: findings,
-   a failed check or review, a timeout): do its `next:` step every time,
-   which ends in watching again until it is done. Base every PR on `main` (the repo's ruleset only guards the
-   default branch).
-8. After a change deploys to dev, test its API as the owner:
-   `magehand api /path --json` (dev; it wakes a sleeping app; `-d` for a
-   body). It needs the owner's `magehand login`: when it says you are not
-   signed in, ask them to run it (you can't tap the passkey). `--prod`
-   (real data) only when the user asks for that call. For your own HTTP
-   client (curl, a test suite): `magehand api token` prints the 1-hour token;
-   send it as `Authorization: Bearer`, and never write it to a file or log.
-9. When `magehand check` warns that AGENTS.md is behind the template, or
-   that CLAUDE.md doesn't import `.magehand/workflow.md`, run
-   `magehand update-agents`, review the diff and commit it. Never edit
-   AGENTS.md above its `## This app` heading: that edit is lost.
-
-Facts that override habits: no direct calls to AI or search providers (the
-llm block's base_url and search_url); an app's token use and LLM cost come
-from the platform (`magehand llm usage`, `--by prompt`; a lab agent sees its
-own key's only; tag calls with
-`x-litellm-tags: stage:<step>,prompt:<id>`), never from a ledger or price
-table of the app's own; no own login or passwords (authentik
-adds X-authentik-* headers); the root filesystem is read-only (state goes in
-a block); a block key is never `optional: true`; merging code deploys dev by
-itself, `deploy/` included (never pin images by hand); the code calls only
-models its llm block requests; scheduled work is a CronJob that
-`magehand job add` writes (never a scheduler inside the app's process); the
-app's icon is `deploy/base/app-icon.yaml`, which `magehand icon set FILE`
-writes (a square PNG or WebP, 128 px; never edit it by hand).
-"""
+DEV_MARKETPLACE = 'homelab'
+DEV_PLUGIN = 'homelab-dev'
+DEV_PLUGIN_ID = f'{DEV_PLUGIN}@{DEV_MARKETPLACE}'
+DEV_PLUGIN_PATH = f'plugins/{DEV_PLUGIN}'
+OLD_SKILL_HEADING = '# Building a homelab app'   # the skill magehand 0.82 and older wrote as a file of its own
 
 
 def claude_dir():
@@ -8419,24 +8348,140 @@ def skill_dirs():
     return dirs
 
 
+def run_claude(*args):
+    """(exit code, the last JSON line or the output) of `claude plugin ARGS --json`; (None, why) without Claude Code."""
+    if not shutil.which('claude'):
+        return None, 'Claude Code (`claude`) is not on PATH'
+    try:
+        out = subprocess.run(['claude', 'plugin', *args, '--json'], capture_output=True, text=True,  # nosec B603 B607  # noqa: PLW1510
+                             timeout=300, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 1, str(error)
+    found = {}
+    lines = [line for line in out.stdout.splitlines() if line.strip()]
+    for text in (out.stdout, lines[-1] if lines else ''):   # `list`: one JSON document; the others: the last line
+        try:
+            found = json.loads(text)
+            break
+        except ValueError:
+            continue
+    if isinstance(found, dict) and found.get('outcome', 'ok' if out.returncode == 0 else 'error') != 'ok':
+        return 1, found.get('message') or out.stderr.strip()
+    return out.returncode, found if isinstance(found, (dict, list)) and found else (out.stderr.strip() or out.stdout.strip())
+
+
+def dev_plugin_installed():
+    code, found = run_claude('list')
+    return code == 0 and isinstance(found, list) and any(isinstance(p, dict) and p.get('id') == DEV_PLUGIN_ID
+                                                         for p in found)
+
+
+def old_skill(folder):
+    """Whether `folder` is the homelab-app skill an older magehand wrote (only SKILL.md, its heading): ours to remove."""
+    skill = folder / 'SKILL.md'
+    try:
+        return (folder.is_dir() and not (folder / DESIGN_MARKER).exists() and skill.is_file()
+                and [p.name for p in folder.iterdir()] == ['SKILL.md'] and OLD_SKILL_HEADING in skill.read_text())
+    except (OSError, ValueError):   # unreadable or not UTF-8: not the file magehand wrote
+        return False
+
+
 def skill_installed():
-    """Whether setup installed the skill here (upgrade refreshes it only then)."""
-    return any((base / SKILL_NAME / 'SKILL.md').is_file() for base in skill_dirs())
+    """Whether setup installed the skills here (upgrade refreshes them only then): the plugin, Codex's copies, or the
+    skill an older magehand wrote."""
+    return (any(old_skill(base / SKILL_NAME) or (base / SKILL_NAME / DESIGN_MARKER).is_file() for base in skill_dirs())
+            or dev_plugin_installed())
+
+
+def set_auto_update(settings):
+    """Turn on auto-update for the marketplace in Claude Code's user settings (`settings`, a path); a problem or None.
+    Claude Code reads it there at startup; it has no command for it. Only that one key is written."""
+    try:
+        data = json.loads(settings.read_text()) if settings.is_file() else {}
+        entry = data.get('extraKnownMarketplaces', {}).get(DEV_MARKETPLACE)
+    except (OSError, ValueError, AttributeError) as error:
+        return f'{settings}: not read ({error}); turn on auto-update for {DEV_MARKETPLACE} in /plugin, Marketplaces'
+    if not isinstance(entry, dict):
+        return f'{settings}: no {DEV_MARKETPLACE} marketplace after adding it'
+    if entry.get('autoUpdate') is True:
+        return None
+    entry['autoUpdate'] = True
+    tmp = settings.with_name(f'.{settings.name}.magehand')
+    tmp.write_text(json.dumps(data, indent=2) + '\n')
+    tmp.replace(settings)
+    return None
+
+
+def install_claude_plugin():
+    """Add homelab-apps as Claude Code's `homelab` marketplace (only its plugin folders), turn on its auto-update, and
+    install or update the plugin. Returns (done, problem or None)."""
+    steps = (('marketplace', 'add', APPS_REPO, '--sparse', '.claude-plugin', 'plugins'),
+             ('marketplace', 'update', DEV_MARKETPLACE), ('install', DEV_PLUGIN_ID), ('update', DEV_PLUGIN_ID))
+    for step in steps:
+        if step[0] == 'install':
+            problem = set_auto_update(claude_dir() / 'settings.json')
+            if problem:
+                return None, problem
+        code, found = run_claude(*step)
+        if code != 0:
+            return None, f'`claude plugin {" ".join(step)}`: {found}'
+    old = claude_dir() / 'skills' / SKILL_NAME
+    if old_skill(old):
+        shutil.rmtree(old)   # the plugin's homelab-dev:homelab-app replaces it
+    return f'Claude Code: {DEV_PLUGIN_ID} (auto-updates from {APPS_REPO})', None
+
+
+def install_skill_copies(base, who):
+    """Copy the plugin's skills from homelab-apps into `base` (a skills folder) as plain files, for a client that
+    doesn't load the plugin (Codex; OpenClaw's coding workers). Returns (done, problems)."""
+    try:
+        version = json.loads(github_file(APPS_REPO, f'{DEV_PLUGIN_PATH}/.claude-plugin/plugin.json')).get('version')
+        names = github_dir(APPS_REPO, f'{DEV_PLUGIN_PATH}/skills')
+        if not names:   # github_dir answers [] for a 404, a timeout or an error alike: never "nothing to do"
+            return [], [f'{who}: no skills found in {APPS_REPO} {DEV_PLUGIN_PATH}/skills (GitHub unreachable, or the '
+                        'plugin moved); the copies here are left as they are']
+        skills = {name: github_file(APPS_REPO, f'{DEV_PLUGIN_PATH}/skills/{name}/SKILL.md') for name in names}
+    except (SystemExit, ValueError, AttributeError) as error:
+        return [], [f'{who}: cannot read {APPS_REPO} {DEV_PLUGIN_PATH} ({error or "no GitHub access"})']
+    done, problems = [], []
+    for name, text in skills.items():
+        target = base / name
+        if old_skill(target):
+            shutil.rmtree(target)
+        if not replace_dir(target, {pathlib.PurePosixPath('SKILL.md'): (text.encode(), 0o644)},
+                           f'{DEV_PLUGIN} {version}'):
+            problems.append(f'{target}: not written by magehand; left as it is')
+        else:
+            done.append(target)
+    return done, problems
 
 
 def install_skill():
-    """Writes the skill (refreshed on every run, so an upgrade of magehand updates it); returns the paths."""
-    paths = []
-    for base in skill_dirs():
-        path = base / SKILL_NAME / 'SKILL.md'
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(SKILL)
-        paths.append(path)
-    return paths
+    """Install or refresh the homelab-dev plugin (Claude Code) and its skills (Codex): [what is current]; a problem
+    is a warning (stderr), never a failure. A managed copy (OpenClaw's VM) writes the skills as files for Claude
+    Code too: its coding workers don't install plugins, and its builder loads the plugin itself."""
+    done, problems = [], []
+    if install_method() == 'managed':
+        written, failed = install_skill_copies(claude_dir() / 'skills', 'Claude Code')
+        done += [str(path) for path in written]
+        problems += failed
+    else:
+        current, problem = install_claude_plugin()
+        if current:
+            done.append(current)
+        if problem:
+            problems.append(problem)
+    if codex_dir().is_dir():
+        written, failed = install_skill_copies(codex_dir() / 'skills', 'Codex')
+        done += [str(path) for path in written]
+        problems += failed
+    for problem in problems:
+        print(f'magehand: warning: the {DEV_PLUGIN} plugin: {problem}', file=sys.stderr)
+    return done
 
 
 # --- design skills: Impeccable and frontend-design for UI work (homelab#832) -------------------------------------
-# Installed beside the homelab-app skill, machine-wide (the owner, 2026-11-29: one place to update, never a copy in
+# Installed beside the homelab-dev plugin, machine-wide (the owner, 2026-11-29: one place to update, never a copy in
 # each app repo), pinned by sha256: a release we didn't pin is never written. Impeccable's pinned launcher
 # downloads its engine on first use and checks it against engine-checksums.txt inside the skill; an engine already
 # on the machine (IMPECCABLE_BIN, ~/.impeccable/bin, PATH) it runs unhashed. Its project hooks (auto-running the
@@ -8591,12 +8636,15 @@ def report_design_skills():
 
 
 def cmd_skill(a):
+    if a.refresh:   # the session hook's, in the background: the plugin and Codex's copies, quietly
+        install_skill()
+        return
     if a.install:
         for path in install_skill():
             print(f'installed {path}')
         report_design_skills()
         return
-    print(SKILL)
+    print(github_file(APPS_REPO, f'{DEV_PLUGIN_PATH}/skills/{SKILL_NAME}/SKILL.md'))
 
 
 # --- pre-approved commands: one list, for Claude Code and Codex ------------------------
@@ -8627,13 +8675,20 @@ CODEX_RULES = 'magehand.rules'
 GENERATED = 'Written by `magehand setup` from its approvals list; `magehand upgrade` rewrites it. Remove: magehand setup --undo'
 
 # The Claude Code session hook: at the start of a session, tells the agent when magehand is out of date (its
-# commands' output isn't a terminal, so the update notice alone may never be seen). Stdlib only; quiet on any error.
+# commands' output isn't a terminal, so the update notice alone may never be seen), and refreshes the homelab-dev
+# plugin in the background at most every REFRESH_HOURS: Claude Code's own plugin auto-update is off wherever
+# DISABLE_AUTOUPDATER is set, as the desktop app sets it. A new version loads in the next session. Stdlib only;
+# quiet on any error.
 SESSION_HOOK = '''\
 # {generated}
 import json
+import os
 import pathlib
 import subprocess
 import sys
+import time
+
+REFRESH_HOURS = 6
 
 
 def checkout(cwd):
@@ -8648,6 +8703,23 @@ def uses_magehand(top):
     """True in a checkout whose AGENTS.md or CLAUDE.md names magehand (app repos and the platform's)."""
     return any('magehand' in (top / n).read_text(errors='replace') for n in ('AGENTS.md', 'CLAUDE.md')
                if (top / n).is_file())
+
+
+def refresh():
+    """`magehand skill --refresh` in the background, detached, unless one started in the last REFRESH_HOURS."""
+    stamp = pathlib.Path(os.environ.get('XDG_CACHE_HOME') or pathlib.Path.home() / '.cache') / 'magehand' / 'dev-plugin-refresh'
+    try:
+        if time.time() - stamp.stat().st_mtime < REFRESH_HOURS * 3600:
+            return
+    except OSError:
+        pass
+    try:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.touch()
+        subprocess.Popen({magehand} + ['skill', '--refresh'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
 
 
 def ask(args):
@@ -8666,12 +8738,13 @@ try:
         sys.exit(0)
 except (OSError, ValueError, AttributeError):
     sys.exit(0)
+refresh()
 said = []
 found = ask(['version', '--json'])
 if found.get('newer'):
     said.append('magehand ' + str(found.get('latest')) + ' is out; this machine has ' + str(found.get('version')) +
                 '. Tell the user before any platform work: `magehand upgrade` updates it, and with it the '
-                'homelab-app skill and the pre-approved commands.')
+                'design skills and the pre-approved commands.')
 # An app's checkout: the agents' rules (.magehand/workflow.md), which CLAUDE.md imports. This session has already
 # loaded whatever was there, so a refresh reaches the next session; this one is told to read the page now.
 if (top / 'ui-check.yaml').is_file() or (top / 'deploy' / 'app.yaml').is_file():
@@ -9022,8 +9095,8 @@ def cmd_setup(a):
         print('    ok (already signed in)')
     else:
         cmd_login(None)
-    print('5/6 the homelab-app skill and the design skills (Impeccable, frontend-design) for coding agents '
-          '(Claude Code, Codex)')
+    print(f'5/6 the {DEV_PLUGIN} plugin (the homelab-app skill, the dev-* skills, the app-* agents) and the design '
+          'skills (Impeccable, frontend-design) for coding agents (Claude Code, Codex)')
     for path in install_skill():
         print(f'    ok: {path}')
     report_design_skills()
@@ -9045,8 +9118,8 @@ def setup_refresh(host):
     """`setup --refresh`, which `upgrade` runs from the new version: rewrite the skill and the approvals where
     setup installed them, check what can break without asking anything, and say whether setup is needed."""
     if skill_installed():
-        install_skill()
-        print('refreshed the homelab-app skill')
+        for done in install_skill():
+            print(f'refreshed {done}')
         report_design_skills()
     rejected = None
     if approvals_installed():
@@ -12538,8 +12611,9 @@ def build_parser():
                 'an archived repo is not checked. Run it at the start of a session. Exit 1 on a failure.\n\n'
                 'examples:\n  magehand doctor\n  magehand doctor --json')
     json_option(p)
-    p = command('skill', cmd_skill, 'print or install the homelab-app skill for coding agents', 'print the homelab-app skill for coding agents, or install it')
+    p = command('skill', cmd_skill, 'print the homelab-app skill, or install the skills for coding agents', f'print the homelab-app skill (from {APPS_REPO}), or install the {DEV_PLUGIN} plugin and the design skills for coding agents')
     p.add_argument('--install', action='store_true', help='install it for Claude Code (and Codex, if installed)')
+    p.add_argument('--refresh', action='store_true', help=argparse.SUPPRESS)  # the session hook's background run
     command('upgrade', cmd_upgrade, 'upgrade magehand, its skill and approvals',
             'upgrade magehand the way it was installed, then refresh what setup installed (the skill, the '
             'pre-approved commands)')

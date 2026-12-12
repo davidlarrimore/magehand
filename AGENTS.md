@@ -14,6 +14,15 @@
   once `live`; the lab's token goes to dev only). And one more: `magehand bucket` talks to the S3 endpoint the platform
   hands the app for *its own* bucket (R2 for dev and prod, the local
   Garage for `--env local`), because that is where the app's data is.
+  `setup`, `upgrade` and `skill --install` run Claude Code's own `claude
+  plugin marketplace add|update` and `plugin install|update` for the
+  homelab-dev plugin (Claude Code clones homelab-apps' plugin folders from
+  GitHub with the machine's git credentials), set that one marketplace's
+  `autoUpdate` in Claude Code's user `settings.json` (nothing else there), and,
+  for Codex, copy the plugin's skills from homelab-apps; the Claude Code session
+  hook runs the same quietly in the background (`skill --refresh`) at most every
+  6 hours. A managed copy (the VM) installs no plugin and only copies the skills
+  as files.
   `setup`, `upgrade` and `skill --install` download the pinned design skills
   (homelab#832) from GitHub: Impeccable's release zip
   (`github.com/pbakaus/impeccable/releases`, served from GitHub's release
