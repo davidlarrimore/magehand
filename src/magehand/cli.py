@@ -8426,15 +8426,15 @@ def install_claude_plugin():
     return f'Claude Code: {DEV_PLUGIN_ID} (auto-updates from {APPS_REPO})', None
 
 
-def install_codex_skills():
-    """Copy the plugin's skills from homelab-apps into Codex's skills folder. Returns (done, problems)."""
-    base = codex_dir() / 'skills'
+def install_skill_copies(base, who):
+    """Copy the plugin's skills from homelab-apps into `base` (a skills folder) as plain files, for a client that
+    doesn't load the plugin (Codex; OpenClaw's coding workers). Returns (done, problems)."""
     try:
         version = json.loads(github_file(APPS_REPO, f'{DEV_PLUGIN_PATH}/.claude-plugin/plugin.json')).get('version')
         names = github_dir(APPS_REPO, f'{DEV_PLUGIN_PATH}/skills')
         skills = {name: github_file(APPS_REPO, f'{DEV_PLUGIN_PATH}/skills/{name}/SKILL.md') for name in names}
     except (SystemExit, ValueError, AttributeError) as error:
-        return [], [f'Codex: cannot read {APPS_REPO} {DEV_PLUGIN_PATH} ({error or "no GitHub access"})']
+        return [], [f'{who}: cannot read {APPS_REPO} {DEV_PLUGIN_PATH} ({error or "no GitHub access"})']
     done, problems = [], []
     for name, text in skills.items():
         target = base / name
@@ -8450,17 +8450,21 @@ def install_codex_skills():
 
 def install_skill():
     """Install or refresh the homelab-dev plugin (Claude Code) and its skills (Codex): [what is current]; a problem
-    is a warning (stderr), never a failure. Nothing on a managed copy: OpenClaw's builder loads the plugin itself."""
-    if install_method() == 'managed':
-        return []
+    is a warning (stderr), never a failure. A managed copy (OpenClaw's VM) writes the skills as files for Claude
+    Code too: its coding workers don't install plugins, and its builder loads the plugin itself."""
     done, problems = [], []
-    current, problem = install_claude_plugin()
-    if current:
-        done.append(current)
-    if problem:
-        problems.append(problem)
+    if install_method() == 'managed':
+        written, failed = install_skill_copies(claude_dir() / 'skills', 'Claude Code')
+        done += [str(path) for path in written]
+        problems += failed
+    else:
+        current, problem = install_claude_plugin()
+        if current:
+            done.append(current)
+        if problem:
+            problems.append(problem)
     if codex_dir().is_dir():
-        written, failed = install_codex_skills()
+        written, failed = install_skill_copies(codex_dir() / 'skills', 'Codex')
         done += [str(path) for path in written]
         problems += failed
     for problem in problems:
@@ -8624,6 +8628,9 @@ def report_design_skills():
 
 
 def cmd_skill(a):
+    if a.refresh:   # the session hook's, in the background: the plugin and Codex's copies, quietly
+        install_skill()
+        return
     if a.install:
         for path in install_skill():
             print(f'installed {path}')
@@ -8660,13 +8667,20 @@ CODEX_RULES = 'magehand.rules'
 GENERATED = 'Written by `magehand setup` from its approvals list; `magehand upgrade` rewrites it. Remove: magehand setup --undo'
 
 # The Claude Code session hook: at the start of a session, tells the agent when magehand is out of date (its
-# commands' output isn't a terminal, so the update notice alone may never be seen). Stdlib only; quiet on any error.
+# commands' output isn't a terminal, so the update notice alone may never be seen), and refreshes the homelab-dev
+# plugin in the background at most every REFRESH_HOURS: Claude Code's own plugin auto-update is off wherever
+# DISABLE_AUTOUPDATER is set, as the desktop app sets it. A new version loads in the next session. Stdlib only;
+# quiet on any error.
 SESSION_HOOK = '''\
 # {generated}
 import json
+import os
 import pathlib
 import subprocess
 import sys
+import time
+
+REFRESH_HOURS = 6
 
 
 def checkout(cwd):
@@ -8681,6 +8695,23 @@ def uses_magehand(top):
     """True in a checkout whose AGENTS.md or CLAUDE.md names magehand (app repos and the platform's)."""
     return any('magehand' in (top / n).read_text(errors='replace') for n in ('AGENTS.md', 'CLAUDE.md')
                if (top / n).is_file())
+
+
+def refresh():
+    """`magehand skill --refresh` in the background, detached, unless one started in the last REFRESH_HOURS."""
+    stamp = pathlib.Path(os.environ.get('XDG_CACHE_HOME') or pathlib.Path.home() / '.cache') / 'magehand' / 'dev-plugin-refresh'
+    try:
+        if time.time() - stamp.stat().st_mtime < REFRESH_HOURS * 3600:
+            return
+    except OSError:
+        pass
+    try:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.touch()
+        subprocess.Popen({magehand} + ['skill', '--refresh'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
 
 
 def ask(args):
@@ -8699,6 +8730,7 @@ try:
         sys.exit(0)
 except (OSError, ValueError, AttributeError):
     sys.exit(0)
+refresh()
 said = []
 found = ask(['version', '--json'])
 if found.get('newer'):
@@ -12573,6 +12605,7 @@ def build_parser():
     json_option(p)
     p = command('skill', cmd_skill, 'print the homelab-app skill, or install the skills for coding agents', f'print the homelab-app skill (from {APPS_REPO}), or install the {DEV_PLUGIN} plugin and the design skills for coding agents')
     p.add_argument('--install', action='store_true', help='install it for Claude Code (and Codex, if installed)')
+    p.add_argument('--refresh', action='store_true', help=argparse.SUPPRESS)  # the session hook's background run
     command('upgrade', cmd_upgrade, 'upgrade magehand, its skill and approvals',
             'upgrade magehand the way it was installed, then refresh what setup installed (the skill, the '
             'pre-approved commands)')

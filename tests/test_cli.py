@@ -3174,10 +3174,17 @@ class Skill(unittest.TestCase):
         (mine / 'notes.md').write_text('mine')
         self.assertFalse(magehand.old_skill(mine))  # another file in it: not only what magehand wrote
 
-    def test_a_managed_copy_installs_nothing(self):
-        with mock.patch.object(magehand, 'install_method', lambda *a: 'managed'):
-            self.assertEqual(magehand.install_skill(), [])
+    def test_a_managed_copy_writes_the_skills_as_files_and_installs_no_plugin(self):
+        # OpenClaw's VM: its coding workers don't install plugins; the builder loads the plugin itself.
+        files = {f'{magehand.DEV_PLUGIN_PATH}/.claude-plugin/plugin.json': '{"name": "homelab-dev", "version": "1.2.0"}',
+                 f'{magehand.DEV_PLUGIN_PATH}/skills/homelab-app/SKILL.md': '---\nname: homelab-app\n---\nnew\n'}
+        old = self.old_skill(self.claude)
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'managed'), \
+                mock.patch.object(magehand, 'github_file', lambda repo, path, **_: files[path]), \
+                mock.patch.object(magehand, 'github_dir', lambda repo, path, **_: ['homelab-app']):
+            self.assertEqual(magehand.install_skill(), [str(old)])
         self.assertEqual(self.calls, [])
+        self.assertEqual((old / 'SKILL.md').read_text(), '---\nname: homelab-app\n---\nnew\n')
 
     def test_a_failed_step_is_a_warning_and_stops_the_rest(self):
         def failing(*args):
@@ -4191,7 +4198,8 @@ class WorkflowRules(unittest.TestCase):
         script = magehand.SESSION_HOOK.format(generated='x', magehand=json.dumps([sys.executable, str(fake)]))
         (self.top / 'AGENTS.md').write_text('Use magehand.\n')
         run = subprocess.run([sys.executable, '-I', '-c', script], capture_output=True, text=True, timeout=30,  # noqa: PLW1510
-                             input=json.dumps({'hook_event_name': 'SessionStart', 'cwd': str(self.top)}))
+                             input=json.dumps({'hook_event_name': 'SessionStart', 'cwd': str(self.top)}),
+                             env={**os.environ, 'XDG_CACHE_HOME': str(self.top.parent / 'cache')})
         self.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout
 
@@ -5573,9 +5581,38 @@ class Approvals(unittest.TestCase):
         (repo / 'AGENTS.md').write_text(agents)
         script = magehand.SESSION_HOOK.format(generated='x', magehand=json.dumps([sys.executable, str(fake)]))
         run = subprocess.run([sys.executable, '-I', '-c', script], capture_output=True, text=True, timeout=30,  # noqa: PLW1510
-                             input=json.dumps({'hook_event_name': 'SessionStart', 'cwd': str(repo / 'src')}))
+                             input=json.dumps({'hook_event_name': 'SessionStart', 'cwd': str(repo / 'src')}),
+                             env={**os.environ, 'XDG_CACHE_HOME': str(self.claude / 'cache')})
         self.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout
+
+    def test_a_session_refreshes_the_dev_plugin_in_the_background_at_most_every_six_hours(self):
+        # Claude Code's own plugin auto-update is off where DISABLE_AUTOUPDATER is set (the desktop app sets it).
+        self.session(json.dumps({'newer': False}))  # makes the checkout and the fake
+        stamp = self.claude / 'cache/magehand/dev-plugin-refresh'
+        self.assertTrue(stamp.is_file())
+        stamp.unlink()
+        log = self.claude / 'calls.log'
+        (self.claude / 'fake-magehand').write_text(
+            f'import sys\nopen({str(log)!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")\nprint("{{}}")\n')
+        script = magehand.SESSION_HOOK.format(generated='x', magehand=json.dumps(
+            [sys.executable, str(self.claude / 'fake-magehand')]))
+
+        def start_sessions(n, refreshes):
+            for _ in range(n):
+                run = subprocess.run([sys.executable, '-I', '-c', script], capture_output=True, text=True,  # noqa: PLW1510
+                                     timeout=30, input=json.dumps({'cwd': str(self.claude / 'repo')}),
+                                     env={**os.environ, 'XDG_CACHE_HOME': str(self.claude / 'cache')})
+                self.assertEqual(run.returncode, 0, run.stderr)
+            for _ in range(100):  # the refresh is detached: give it a moment to write its line
+                if log.read_text().count('skill --refresh') >= refreshes:
+                    break
+                time.sleep(0.05)
+            return log.read_text().count('skill --refresh')
+        self.assertEqual(start_sessions(2, 1), 1)
+        old = time.time() - 7 * 3600
+        os.utime(stamp, (old, old))
+        self.assertEqual(start_sessions(1, 2), 2)
 
     def test_a_new_session_hears_when_magehand_is_out_of_date(self):
         magehand.install_approvals()

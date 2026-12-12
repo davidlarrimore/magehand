@@ -19,8 +19,10 @@
   homelab-dev plugin (Claude Code clones homelab-apps' plugin folders from
   GitHub with the machine's git credentials), set that one marketplace's
   `autoUpdate` in Claude Code's user `settings.json` (nothing else there), and,
-  for Codex, copy the plugin's skills from homelab-apps; a managed copy (the
-  VM) does none of it.
+  for Codex, copy the plugin's skills from homelab-apps; the Claude Code session
+  hook runs the same quietly in the background (`skill --refresh`) at most every
+  6 hours. A managed copy (the VM) installs no plugin and only copies the skills
+  as files.
   `setup`, `upgrade` and `skill --install` download the pinned design skills
   (homelab#832) from GitHub: Impeccable's release zip
   (`github.com/pbakaus/impeccable/releases`, served from GitHub's release
