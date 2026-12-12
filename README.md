@@ -47,7 +47,7 @@ runtime this machine has (only needed for database blocks; see `magehand
 runtime` below), makes sure the homelab's `*.lab`
 names resolve (if they don't, it asks for the homelab's DNS address, your home
 gateway, and points only `*.lab` lookups at it; `magehand setup --undo`
-reverses that; when the names resolve but macOS's Local Network privacy blocks magehand's Python (Homebrew's or uv's: Apple's own is exempt), it reinstalls magehand on Apple's `/usr/bin/python3` with uv and carries on, or, without the Xcode Command Line Tools, names the setting to change), then signs you in and installs the `homelab-app` skill for Claude Code (and Codex), with the two design skills for UI work: [Impeccable](https://github.com/pbakaus/impeccable) (critique, audit, polish, and `impeccable detect`, a deterministic anti-pattern detector) and Anthropic's `frontend-design`, each pinned by sha256 and never written over a folder magehand didn't write (homelab#832; Impeccable's auto-run hooks are not installed). Last, it
+reverses that; when the names resolve but macOS's Local Network privacy blocks magehand's Python (Homebrew's or uv's: Apple's own is exempt), it reinstalls magehand on Apple's `/usr/bin/python3` with uv and carries on, or, without the Xcode Command Line Tools, names the setting to change), then signs you in and installs the homelab's `homelab-dev` plugin for Claude Code: the `homelab-app` skill, a skill per kind of work (`dev-backend`, `dev-frontend`, ...) and the agents for a change split into slices (`app-backend`, ...). It comes from homelab-apps (`plugins/homelab-dev`), which Claude Code adds as a marketplace with auto-update on, so a change merged there reaches your next session without a magehand release; the homelab builder loads the same files. Codex gets the same skills as files. With them come the two design skills for UI work: [Impeccable](https://github.com/pbakaus/impeccable) (critique, audit, polish, and `impeccable detect`, a deterministic anti-pattern detector) and Anthropic's `frontend-design`, each pinned by sha256 and never written over a folder magehand didn't write (homelab#832; Impeccable's auto-run hooks are not installed). Last, it
 pre-approves commands for Claude Code and Codex from one list, so their routine commands need no prompt. That covers
 magehand's read-only commands, `magehand pr ready` and `pr watch`, and `gh`'s read-only `pr`, `run`, `issue` and `repo` commands.
 `gh pr merge`, `gh release create|edit|delete|upload`, `gh repo delete` and `git push --tags` are refused (an agent
@@ -59,7 +59,7 @@ It allows a chain of plain commands (`cd app && magehand check`) only when every
 with a redirect, `$(…)` or an assignment. `setup --undo` removes them. This is fewer prompts, not a boundary: the
 ruleset on `main`, where only your approval merges, is the boundary. Every other command assumes setup is done.
 Upgrade with `magehand upgrade` (any command says, at most once a day, when a new version is out): it then runs the
-new version's setup quietly, which refreshes the skill and the pre-approved commands and says if `magehand setup`
+new version's setup quietly, which refreshes the plugin, the design skills and the pre-approved commands and says if `magehand setup`
 needs you. (An upgrade from 0.38 or earlier is run by the old version, which doesn't do this: run `magehand
 setup` once after it; `magehand doctor` says when the pre-approved commands aren't installed.) In an app repo, `magehand check` says when `AGENTS.md`'s platform rules are out of date; `magehand new
 REPO` or `magehand update-agents` refreshes them.
@@ -166,7 +166,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | `magehand setup` | Set this machine up (once) |
 | `magehand doctor` | Check this machine, the sign-in and this app repo's setup (a Railway app's `production` ruleset too) |
 | `magehand hooks install / status / remove` | The pre-push hook that runs `verify` |
-| `magehand upgrade` | Upgrade magehand, its skills (homelab-app and the pinned design skills) and approvals |
+| `magehand upgrade` | Upgrade magehand, the skills (the homelab-dev plugin and the pinned design skills) and approvals |
 | `magehand rules` | Write the platform's working rules for agents (`magehand guide workflow`) into this app checkout as `.magehand/workflow.md`, which its CLAUDE.md imports; kept out of Git. `status`, `check`, `verify`, `new` and a new Claude Code session do it too; run it before a headless agent run on a fresh clone |
 | `magehand update-agents, skill, version, help` | Rarely needed: refresh AGENTS.md from the template (and CLAUDE.md's import of the rules), print the skill, the version, help |
 
