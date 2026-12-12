@@ -3227,6 +3227,21 @@ class Skill(unittest.TestCase):
         self.assertEqual((foreign / 'SKILL.md').read_text(), 'mine')
         self.assertIn(f'{foreign}: not written by magehand; left as it is', err.getvalue())
 
+    def test_an_empty_listing_is_a_warning_not_nothing_to_do(self):
+        self.codex.mkdir()
+        err = io.StringIO()
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'uv'), \
+                mock.patch.object(magehand, 'github_file', lambda repo, path, **_: '{"version": "1.2.0"}'), \
+                mock.patch.object(magehand, 'github_dir', lambda repo, path, **_: []), contextlib.redirect_stderr(err):
+            magehand.install_skill()
+        self.assertIn('Codex: no skills found in', err.getvalue())
+
+    def test_an_unreadable_old_skill_is_not_ours(self):
+        folder = self.claude / 'skills' / 'homelab-app'
+        folder.mkdir(parents=True)
+        (folder / 'SKILL.md').write_bytes(b'\xff\xfe not utf-8')
+        self.assertFalse(magehand.old_skill(folder))
+
     def test_run_claude_reads_a_list_and_a_result_line(self):
         outputs = iter(['[\n  {"id": "homelab-dev@homelab"}\n]\n',
                         'Cloning...\n{"outcome": "error", "message": "no marketplace"}\n'])

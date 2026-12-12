@@ -8321,7 +8321,9 @@ def cmd_agents(a):
 # dev-* disciplines and the app-* agents. Claude Code installs it with homelab-apps as a marketplace, auto-update on,
 # so a merged change reaches the next session; homelab-apps raises the plugin's version with each change (its CI).
 # Codex has no such plugin here: magehand copies the skills into its skills folder. The builder in OpenClaw's VM
-# loads the plugin from its own checkout (--plugin-dir), so a managed copy of magehand installs nothing.
+# loads the plugin from its own checkout (--plugin-dir), so a managed copy of magehand installs no plugin: it copies
+# the skills as files for OpenClaw's coding workers. A copied skill the plugin later drops stays where it is (magehand
+# never deletes a folder on a listing alone); remove it by hand.
 SKILL_NAME = 'homelab-app'
 DEV_MARKETPLACE = 'homelab'
 DEV_PLUGIN = 'homelab-dev'
@@ -8377,8 +8379,11 @@ def dev_plugin_installed():
 def old_skill(folder):
     """Whether `folder` is the homelab-app skill an older magehand wrote (only SKILL.md, its heading): ours to remove."""
     skill = folder / 'SKILL.md'
-    return (folder.is_dir() and not (folder / DESIGN_MARKER).exists() and skill.is_file()
-            and [p.name for p in folder.iterdir()] == ['SKILL.md'] and OLD_SKILL_HEADING in skill.read_text())
+    try:
+        return (folder.is_dir() and not (folder / DESIGN_MARKER).exists() and skill.is_file()
+                and [p.name for p in folder.iterdir()] == ['SKILL.md'] and OLD_SKILL_HEADING in skill.read_text())
+    except (OSError, ValueError):   # unreadable or not UTF-8: not the file magehand wrote
+        return False
 
 
 def skill_installed():
@@ -8432,6 +8437,9 @@ def install_skill_copies(base, who):
     try:
         version = json.loads(github_file(APPS_REPO, f'{DEV_PLUGIN_PATH}/.claude-plugin/plugin.json')).get('version')
         names = github_dir(APPS_REPO, f'{DEV_PLUGIN_PATH}/skills')
+        if not names:   # github_dir answers [] for a 404, a timeout or an error alike: never "nothing to do"
+            return [], [f'{who}: no skills found in {APPS_REPO} {DEV_PLUGIN_PATH}/skills (GitHub unreachable, or the '
+                        'plugin moved); the copies here are left as they are']
         skills = {name: github_file(APPS_REPO, f'{DEV_PLUGIN_PATH}/skills/{name}/SKILL.md') for name in names}
     except (SystemExit, ValueError, AttributeError) as error:
         return [], [f'{who}: cannot read {APPS_REPO} {DEV_PLUGIN_PATH} ({error or "no GitHub access"})']
