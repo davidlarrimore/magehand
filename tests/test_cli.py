@@ -1932,6 +1932,79 @@ GOOD_DOCKERFILE = (f"FROM python:3.13-slim@sha256:{'a' * 64} AS base\n"
                    'USER 65532\n')
 
 
+class AppMcpChecks(unittest.TestCase):
+    """The `mcp` port on rendered manifests: one Service named mcp, nothing else reaches it, no Ingress to it."""
+
+    @staticmethod
+    def deploy(ports=(('http', 8000), ('mcp', 8080))):
+        return {'kind': 'Deployment', 'metadata': {'name': 'demo'},
+                'spec': {'template': {'metadata': {'labels': {'app': 'demo'}}, 'spec': {'containers': [
+                    {'name': 'app', 'ports': [{'name': n, 'containerPort': c} for n, c in ports]}]}}}}
+
+    @staticmethod
+    def service(name, ports, selector=None):
+        return {'kind': 'Service', 'metadata': {'name': name},
+                'spec': {'selector': selector or {'app': 'demo'},
+                         'ports': [{'name': n, 'port': p, 'targetPort': t} for n, p, t in ports]}}
+
+    @staticmethod
+    def ingress(backend):
+        return {'kind': 'Ingress', 'metadata': {'name': 'demo'}, 'spec': {'rules': [{'host': 'demo-dev.lab.example.com',
+                'http': {'paths': [{'path': '/', 'pathType': 'Prefix',
+                                    'backend': {'service': {'name': backend, 'port': {'number': 80}}}}]}}]}}
+
+    def found(self, docs):
+        return [(f['level'], f['where'], f['text']) for f in magehand.check_mcp_exposure('deploy/dev', docs)]
+
+    MCP = ('mcp', 8080, 'mcp')
+
+    def test_the_mcp_service_alone_is_clean(self):
+        self.assertEqual(self.found([self.deploy(), self.service('demo', [('http', 80, 'http')]),
+                                     self.service('mcp', [self.MCP]), self.ingress('demo')]), [])
+        self.assertEqual(self.found([self.deploy(ports=(('http', 8000),)), self.service('demo', [('http', 80, 8000)])]), [])
+
+    def test_another_service_may_not_reach_the_port(self):
+        for ports in ([('http', 80, 'http'), ('tools', 8080, 8080)], [('tools', 8080, 'mcp')],
+                      [('mcp', 8080, 8080)], [('http', 80, 8080)]):
+            found = self.found([self.deploy(), self.service('demo', ports), self.service('mcp', [self.MCP])])
+            self.assertEqual([(lvl, w) for lvl, w, _ in found], [('error', 'deploy/dev: Service demo')], ports)
+            self.assertIn('reaches the mcp port', found[0][2])
+        # a Service of other pods may use that number
+        self.assertEqual(self.found([self.deploy(), self.service('other', [('http', 8080, 8080)], {'app': 'other'})]), [])
+
+    def test_the_mcp_service_carries_only_its_port(self):
+        for ports in ([self.MCP, ('http', 80, 'http')], [('mcp', 8080, 8080)], [('tools', 8080, 'mcp')]):
+            found = self.found([self.deploy(), self.service('mcp', ports)])
+            self.assertEqual([(lvl, w) for lvl, w, _ in found], [('error', 'deploy/dev: Service mcp')], ports)
+            self.assertIn('exactly one port', found[0][2])
+
+    def test_the_mcp_service_must_select_the_port(self):
+        found = self.found([self.deploy(ports=(('http', 8000),)), self.service('mcp', [self.MCP])])
+        self.assertEqual(len(found), 1)
+        self.assertIn('selects no pod', found[0][2])
+
+    def test_no_fetch_zone_serves_it(self):
+        found = magehand.check_mcp_exposure(f'deploy/{magehand.FETCH_DIR}/dev',
+                                            [self.deploy(), self.service('mcp', [self.MCP])])
+        self.assertEqual([f['level'] for f in found], ['error'])
+        self.assertIn('fetch zone', found[0]['text'])
+
+    def test_mcp_callers_in_dev_is_a_warning(self):
+        def secret(key, data=False):
+            spec = ({'data': [{'secretKey': 'owner', 'remoteRef': {'key': key, 'property': 'owner'}}]} if data
+                    else {'dataFrom': [{'extract': {'key': key}}]})
+            return {'kind': 'ExternalSecret', 'metadata': {'name': 'mcp-callers'}, 'spec': spec}
+        for doc in (secret('demo-dev/mcp-callers'), secret('demo-dev/mcp-callers', data=True)):
+            found = self.found([doc])
+            self.assertEqual([(lvl, w) for lvl, w, _ in found], [('warning', 'deploy/dev: ExternalSecret mcp-callers')])
+        self.assertEqual(magehand.check_mcp_exposure('deploy/prod', [secret('demo/mcp-callers')]), [])
+        self.assertEqual(self.found([secret('demo-dev/bucket-files')]), [])
+
+    def test_no_ingress_to_the_mcp_service(self):
+        found = self.found([self.deploy(), self.service('mcp', [self.MCP]), self.ingress('mcp')])
+        self.assertEqual([(lvl, w) for lvl, w, _ in found], [('error', 'deploy/dev: Ingress demo')])
+
+
 class AppMetricsChecks(unittest.TestCase):
     """The metrics opt-in on rendered manifests, and identity-like metric label names in code."""
 
