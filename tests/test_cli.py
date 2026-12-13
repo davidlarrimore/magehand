@@ -1910,6 +1910,11 @@ class CheckManifests(unittest.TestCase):
         self.assertIn('writers must be a list', errors(writers='openclaw'))
         self.assertIn('not available on an internal bucket', errors(access='internal', writers=['openclaw']))
         self.assertIn('a bucket name is lowercase', errors(name='My_Files'))
+        self.assertEqual(errors(cap='50GB'), '')
+        self.assertEqual(errors(access='public', cap='1TB'), '')
+        for cap in ('2TB', '50gb', '0GB', 50, '1.5GB'):
+            self.assertIn('cap is a size', errors(cap=cap), cap)
+        self.assertIn('cap is for public and private', errors(access='internal', cap='5GB'))
 
     def test_model_type_size_and_image(self):
         app = check_app([], services={'ai': {'type': 'llm', 'models': ['nope']}, 'db': {'type': 'postgres', 'size': '9Gi'},
