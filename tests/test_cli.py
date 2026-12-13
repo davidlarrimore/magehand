@@ -1983,6 +1983,23 @@ class AppMcpChecks(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn('selects no pod', found[0][2])
 
+    def test_no_fetch_zone_serves_it(self):
+        found = magehand.check_mcp_exposure(f'deploy/{magehand.FETCH_DIR}/dev',
+                                            [self.deploy(), self.service('mcp', [self.MCP])])
+        self.assertEqual([f['level'] for f in found], ['error'])
+        self.assertIn('fetch zone', found[0]['text'])
+
+    def test_mcp_callers_in_dev_is_a_warning(self):
+        def secret(key, data=False):
+            spec = ({'data': [{'secretKey': 'owner', 'remoteRef': {'key': key, 'property': 'owner'}}]} if data
+                    else {'dataFrom': [{'extract': {'key': key}}]})
+            return {'kind': 'ExternalSecret', 'metadata': {'name': 'mcp-callers'}, 'spec': spec}
+        for doc in (secret('demo-dev/mcp-callers'), secret('demo-dev/mcp-callers', data=True)):
+            found = self.found([doc])
+            self.assertEqual([(lvl, w) for lvl, w, _ in found], [('warning', 'deploy/dev: ExternalSecret mcp-callers')])
+        self.assertEqual(magehand.check_mcp_exposure('deploy/prod', [secret('demo/mcp-callers')]), [])
+        self.assertEqual(self.found([secret('demo-dev/bucket-files')]), [])
+
     def test_no_ingress_to_the_mcp_service(self):
         found = self.found([self.deploy(), self.service('mcp', [self.MCP]), self.ingress('mcp')])
         self.assertEqual([(lvl, w) for lvl, w, _ in found], [('error', 'deploy/dev: Ingress demo')])

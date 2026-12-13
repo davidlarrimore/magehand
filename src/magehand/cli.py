@@ -6078,8 +6078,10 @@ MCP_SEE = 'mcp "Opting in"'
 
 def check_mcp_exposure(where, docs):
     """The `mcp` port on a rendered overlay: only Service `mcp` reaches it, that Service carries nothing else and
-    selects pods that have the port, and no Ingress routes to it."""
+    selects pods that have the port, no Ingress routes to it, and no fetch zone serves it. In dev, a warning for an
+    `mcp-callers` ExternalSecret: dev has no MCP callers, so it has nothing to read."""
     found, serving = [], []  # serving: (pod labels, mcp container port numbers)
+    fetch, dev = f'/{FETCH_DIR}/' in f'{where}/', where.endswith('dev')
     for _doc, template in pod_templates(docs):
         ports = [port for c in (template.get('spec') or {}).get('containers') or [] for port in c.get('ports') or []]
         numbers = {port.get('containerPort') for port in ports if port.get('name') == 'mcp'}
@@ -6095,7 +6097,10 @@ def check_mcp_exposure(where, docs):
             reaching = [port for port in ports if port.get('name') == 'mcp' or
                         port.get('targetPort', port.get('port')) == 'mcp' or
                         any(port.get('targetPort', port.get('port')) in numbers for numbers in selected)]
-            if name != 'mcp' and reaching:
+            if fetch and (name == 'mcp' or reaching):
+                found.append(finding('error', f'{where}: Service {name}', 'a fetch zone can\'t serve MCP: LiteLLM '
+                                     'reaches only the app\'s own namespace; serve it from deploy/base', MCP_SEE))
+            elif name != 'mcp' and reaching:
                 found.append(finding('error', f'{where}: Service {name}',
                                      f'reaches the mcp port (port {reaching[0].get("port")} → '
                                      f'{reaching[0].get("targetPort", reaching[0].get("port"))}): the MCP port is '
@@ -6108,6 +6113,15 @@ def check_mcp_exposure(where, docs):
                 elif not selected:
                     found.append(finding('error', f'{where}: Service mcp', 'selects no pod with a container port '
                                          'named `mcp`, so LiteLLM would reach nothing', MCP_SEE))
+        elif doc.get('kind') == 'ExternalSecret' and dev:
+            spec = doc.get('spec') or {}
+            keys = [((item.get('extract') or {}).get('key') or '') for item in spec.get('dataFrom') or []] + [
+                ((item.get('remoteRef') or {}).get('key') or '') for item in spec.get('data') or []]
+            if any(str(key).rstrip('/').endswith('/mcp-callers') for key in keys):
+                found.append(finding('warning', f'{where}: ExternalSecret {meta.get("name", "?")}',
+                                     'reads mcp-callers, which dev never has (only a registered production app '
+                                     'gets one), so it leaves dev Degraded: put it in deploy/prod/ only',
+                                     'mcp "Who is calling"'))
         elif doc.get('kind') == 'Ingress':
             spec = doc.get('spec') or {}
             backends = [((spec.get('defaultBackend') or {}).get('service') or {}).get('name')] + [
