@@ -5710,6 +5710,14 @@ def check_manifests(app, catalog):
                 elif writers and svc.get('access') == 'internal':
                     found.append(finding('error', f'{where}/app.yaml', f'block {name}: writers are not available '
                                          'on an internal bucket (it is in-cluster only)', 'blocks "Object storage"'))
+            cap = svc.get('cap')
+            if cap is not None and not re.fullmatch(r'[1-9][0-9]{0,3}(?:MB|GB)|1TB', str(cap)):
+                found.append(finding('error', f'{where}/app.yaml', f'block {name}: cap is a size like 50GB (MB, GB '
+                                     'or TB, at most 1TB)', 'blocks "Object storage"'))
+            if cap and svc.get('access') == 'internal':
+                found.append(finding('error', f'{where}/app.yaml', f'block {name}: cap is for public and private '
+                                     'buckets; an internal bucket has a fixed 1 GB quota',
+                                     'blocks "Object storage"'))
     container = app['container']
     image = container.get('image') or ''
     own = r'ghcr\.io/davidlarrimore/homelab-apps/' + re.escape(app['name'])
