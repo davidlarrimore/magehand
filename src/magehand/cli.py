@@ -5864,7 +5864,7 @@ def render_overlay(local, overlay):
 # resource-quota.yaml) and each block's pod (platform/building-blocks/<type>/templates/statefulset.yaml).
 NAMESPACE_MEMORY_MI = {'dev': (1024, 2048), 'prod': (2048, 4096),
                       # a fetch zone's (platform/agent-apps-baseline-fetch/resource-quota.yaml), dev and production
-                      'fetch/dev': (384, 768), 'fetch/prod': (384, 768)}
+                      'fetch/dev': (512, 2048), 'fetch/prod': (512, 2048)}
 BLOCK_MEMORY_MI = {'postgres': (128, 512), 'redis': (64, 256)}
 
 
@@ -11663,7 +11663,7 @@ FETCH_BLOCK = ('\n# The fetch zone (magehand guide fetch): its own namespace, re
                '# and this queue; deploy/fetch/ holds the fetcher.\n'
                'fetch:\n  services:\n    queue: {type: redis}\n')
 FETCH_MEMORY = '256Mi'
-FETCH_MAX_MEMORY_MI = 512   # the zone's LimitRange (homelab platform/agent-apps-baseline-fetch/limit-range.yaml)
+FETCH_MAX_MEMORY_MI = 1536  # the zone's LimitRange (a CAD runner, homelab B31) (homelab platform/agent-apps-baseline-fetch/limit-range.yaml)
 FETCH_QUEUE_FILE = 'fetch-queue.yaml'
 FETCH_HEADER = '# Written by `magehand fetch init`. Edit it freely; `magehand check` checks it.\n'
 
@@ -11702,7 +11702,7 @@ def fetcher_manifest(app, command, memory):
                 'runAsNonRoot': True, 'seccompProfile': {'type': 'RuntimeDefault'}})),
             'containers': [fetcher], 'volumes': [{'name': 'tmp', 'emptyDir': {'sizeLimit': '128Mi'}}]}
     return {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'metadata': {'name': 'fetcher', 'labels': dict(labels)},
-            # Recreate: the zone's quota (768Mi of limits, 256Mi of them the queue's) can't hold a second fetcher
+            # Recreate: the zone's quota (2048Mi of limits, 256Mi of them the queue's) can't hold a second fetcher
             # beside the old one at most sizes, so a rolling update would never start the new pod.
             'spec': {'replicas': 1, 'strategy': {'type': 'Recreate'},
                      'selector': {'matchLabels': {'app.kubernetes.io/name': 'fetcher'}},
