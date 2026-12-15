@@ -7433,6 +7433,24 @@ def called(node):
     return func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
 
 
+def mcp_server_classes(trees):
+    """MCP_SERVERS and the app's own classes that subclass one of them, directly or through another such class
+    (`class DesignerServer(MCPServer)`): building one of those builds an MCPServer."""
+    bases = {}
+    for tree in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                bases.setdefault(node.name, set()).update(
+                    b.id if isinstance(b, ast.Name) else b.attr for b in node.bases
+                    if isinstance(b, (ast.Name, ast.Attribute)))
+    servers, grew = set(MCP_SERVERS), True
+    while grew:
+        more = {name for name, of in bases.items() if of & servers} - servers
+        servers |= more
+        grew = bool(more)
+    return servers
+
+
 def check_mcp_server(root, app):
     """An app with an mcp block serves /mcp without forward auth in front: its server is the only check. So it
     must carry the guide's verifier unchanged and build its MCPServer from lab_mcp_auth() with that verifier; and
@@ -7440,21 +7458,22 @@ def check_mcp_server(root, app):
     blocks = sorted(n for n, svc in app['services'].items() if isinstance(svc, dict) and svc.get('type') == 'mcp')
     if not blocks:
         return []
-    found, verifier, built = [], None, False
+    found, verifier, built, parsed = [], None, False, []
     for rel, path in code_files(root):
         if rel.suffix != '.py' or rel.name == 'conftest.py':
             continue
         try:
-            text = path.read_text(errors='replace')
-            tree = ast.parse(text)
+            parsed.append((rel, ast.parse(path.read_text(errors='replace'))))
         except (OSError, SyntaxError, ValueError):
             continue
+    server_classes = mcp_server_classes(tree for _, tree in parsed)
+    for rel, tree in parsed:
         defined = {n.name for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef))}
         if {'LabTokenVerifier', 'lab_mcp_auth', 'LocalSigner'} <= defined:
             verifier = verifier or (rel, tree)
             continue
         calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
-        servers = [n for n in calls if called(n) in MCP_SERVERS]
+        servers = [n for n in calls if called(n) in server_classes]
         if any(called(n) == 'lab_mcp_auth' for n in calls) and any(
                 k.arg == 'token_verifier' for n in servers for k in n.keywords):
             built = True

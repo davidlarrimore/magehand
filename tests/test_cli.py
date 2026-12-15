@@ -12411,6 +12411,34 @@ class McpServerCheck(unittest.TestCase):
             self.assertEqual([(lvl, w) for lvl, w, _ in found], [('error', 'deploy/app.yaml')], server)
             self.assertIn('no MCPServer built from lab_mcp_auth()', found[0][2])
 
+    def test_a_subclass_of_the_server_built_from_it(self):
+        """designer-service: `class DesignerServer(MCPServer)`, called with token_verifier=, counts as the server,
+        whether the class is in the same file, another file, or subclasses a subclass."""
+        sub = ('from mcp.server.mcpserver import MCPServer\n\n\nclass DesignerServer(MCPServer):\n    pass\n')
+        call = ('from .lab_mcp_auth import lab_mcp_auth\n\nauth, verifier = lab_mcp_auth()\n'
+                'server = DesignerServer(catalog, auth=auth, token_verifier=verifier)\n')
+        for files in ({'app/mcp.py': sub + call},
+                      {'app/server.py': sub, 'app/mcp.py': 'from .server import DesignerServer\n' + call},
+                      {'app/server.py': sub.replace('MCPServer):', 'mcpserver.MCPServer):') +
+                       'class Deeper(DesignerServer):\n    pass\n',
+                       'app/mcp.py': call.replace('DesignerServer(', 'Deeper(')},
+                      {'app/mcp.py': sub.replace('MCPServer):', 'FastMCP):') + call}):
+            with self.subTest(files=sorted(files)):
+                self.assertEqual(self.found({'app/lab_mcp_auth.py': MCP_GUIDE, **files}), [])
+
+    def test_a_subclass_still_needs_the_verifier_and_the_right_base(self):
+        call = ('from .lab_mcp_auth import lab_mcp_auth\n\nauth, verifier = lab_mcp_auth()\n'
+                'server = DesignerServer(catalog, auth=auth, token_verifier=verifier)\n')
+        for server in ('class DesignerServer(MCPServer):\n    pass\n\n' + call.replace(', token_verifier=verifier', ''),
+                       'class DesignerServer(Starlette):\n    pass\n\n' + call,
+                       'class DesignerServer:\n    pass\n\n' + call,
+                       'class DesignerServer(MCPServer):\n    pass\n\n' + call.replace('auth, verifier = lab_mcp_auth()\n',
+                                                                                     '')):
+            with self.subTest(server=server):
+                found = self.found({'app/lab_mcp_auth.py': MCP_GUIDE, 'app/mcp.py': server})
+                self.assertEqual([(lvl, w) for lvl, w, _ in found], [('error', 'deploy/app.yaml')])
+                self.assertIn('no MCPServer built from lab_mcp_auth()', found[0][2])
+
     def test_the_test_signer_outside_tests(self):
         for line in ('signer = LocalSigner()\n', 'auth, verifier = lab_mcp_auth(keys=signer)\n',
                      'auth, verifier = lab_mcp_auth(os.environ, signer)\n'):
