@@ -136,6 +136,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | `magehand check [APP] [--ui]` | Check the app against the platform's rules, `build.yaml` exactly the template's included (before every push; `--ui` runs CI's browser check). A Railway app gets Railway's rules: `deploy/app.yaml` `env:` declares every variable, no Kubernetes files, nothing lab-only |
 | `magehand verify` | Run the platform's static checks on what you'll push, as CI does |
 | `magehand api PATH [--prod]` | Call the app's API on dev or production, as you (a write carries the app's own `Origin`, as a browser's does). A Railway app: its register names, a sleeping dev's 502 retried, `--prod` once it is live and without the lab's token |
+| `magehand mcp tools` / `call TOOL [ARGS]` | A lab agent: list or call a dev app's MCP tools on the official SDK's client, its token exchanged at the server's sign-in (`mcp-APP-dev`); a sleeping dev is waited for. The owner uses Claude Code's `/mcp` |
 | `magehand llm usage [--env dev\|prod] [--by kind\|model\|stage\|prompt] [--since D] [--until D]` | The app's LLM tokens and cost from the platform: each llm block, dev and prod apart, the budget and its reset date; a lab agent sees its own key's; not yet for a Railway app |
 
 **Ship an app**

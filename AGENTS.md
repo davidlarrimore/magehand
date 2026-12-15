@@ -8,7 +8,8 @@
 - It reads and runs locally; it never deploys or changes the homelab's
   configuration. Keep every network call to GitHub and `*.lab`, with two
   scoped exceptions: `magehand login` and `api` talk to authentik's sign-in
-  host (`MAGEHAND_AUTHENTIK`) for the app-API tokens, and `magehand api`
+  host (`MAGEHAND_AUTHENTIK`) for the app-API tokens, `mcp` to the same host to
+  exchange a lab agent's token for its dev MCP server's (RFC 8693), and `magehand api`
   calls the app's own public production host when it is `exposure:
   external`, and for a Railway app its register names (`dev`, and `domain`
   once `live`; the lab's token goes to dev only). And one more: `magehand bucket` talks to the S3 endpoint the platform
@@ -78,6 +79,9 @@
   `magehand bucket cp` / `sync`, which put objects into that app's own
   bucket only (the app of the checkout you are in; `--app` may only name it), on an explicit command, with the keys of the environment
   asked for (`--env prod` writes production data), and never delete.
+  `magehand mcp` installs the MCP SDK into a venv of its own in the cache, from
+  the hash-locked `src/magehand/mcp-client-requirements.txt` (PyPI, first use of
+  a pin), and calls only the app's dev `/mcp`, as the lab agent.
   `magehand api` sends the one request it is given to the app's dev URL, or
   with `--prod` its production URL, as the owner (a non-GET changes the
   app's data; it says so for production). Under a lab agent's token
