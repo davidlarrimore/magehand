@@ -2137,6 +2137,11 @@ class CheckCode(unittest.TestCase):
             with mock.patch.object(magehand, 'check_build_workflow', lambda root: []):
                 return magehand.check_code(root, check_app(list(env)))
 
+    def test_the_kubernetes_service_address_is_set_in_every_pod(self):
+        # homelab#1358: a fetch zone's start-up gate reads it; the cluster sets it in every pod.
+        code = {'app.py': "import os\nH = os.environ['KUBERNETES_SERVICE_HOST']\nP = os.getenv('KUBERNETES_SERVICE_PORT')\n"}
+        self.assertFalse([f for f in self.run_check(code) if 'KUBERNETES_SERVICE' in f['text']])
+
     def test_dockerfile_rules_of_the_build(self):
         good = GOOD_DOCKERFILE
         with tempfile.TemporaryDirectory() as tmp:
@@ -8895,6 +8900,7 @@ class FetchScaffold(unittest.TestCase):
         code, out, err = self.run_main('fetch', 'init', '--json', '--', '/app/fetcher')
         self.assertEqual(code, 0, err)
         self.assertIsNone(json.loads(out)['gate'])
+        self.assertIn('Start-up gate', json.loads(out)['next'])
         self.assertIn('no start-up gate', err)
         fetcher = yaml_load((self.root / 'deploy/fetch/base/fetcher.yaml').read_text())
         self.assertNotIn('initContainers', fetcher['spec']['template']['spec'])
@@ -8916,6 +8922,32 @@ class FetchScaffold(unittest.TestCase):
         path.write_text(written.replace('- name: QUEUE_URL', '- name: Q2\n          valueFrom:\n            secretKeyRef: '
                                         '{name: queue-connection, key: password}\n        - name: QUEUE_URL'))
         self.assertEqual(magehand.check_fetch_zone(self.root / 'deploy', 'demo'), [])
+
+    def test_check_warns_a_python_or_node_fetcher_without_its_gate(self):
+        # Review of #182: nothing kept the gate once fetcher.yaml was edited, or for a CronJob fetcher.
+        self.assertEqual(self.init()[0], 0)
+        local = self.root / 'deploy'
+        path = local / 'fetch/base/fetcher.yaml'
+        written = path.read_text()
+        self.assertIn('- |', written)  # the gate's script is a literal block, readable in the file
+        gate_warnings = lambda: [f for f in magehand.check_fetch_zone(local, 'demo')  # noqa: E731
+                                 if 'start-up gate' in f['text']]
+        self.assertEqual(gate_warnings(), [])
+        doc = yaml_load(written)
+        del doc['spec']['template']['spec']['initContainers']
+        path.write_text(magehand.yaml.safe_dump(doc))
+        (found,) = gate_warnings()
+        self.assertEqual((found['level'], found['see']), ('warning', 'fetch "Start-up gate"'))
+        self.assertIn('Deployment fetcher: runs python', found['text'])
+        cron = {'apiVersion': 'batch/v1', 'kind': 'CronJob', 'metadata': {'name': 'crawl'},
+                'spec': {'jobTemplate': {'spec': {'template': {'spec': {'containers': [
+                    {'name': 'c', 'command': ['node', 'crawl.js']}]}}}}}}
+        (local / 'fetch/base/crawl.yaml').write_text(magehand.yaml.safe_dump(cron))
+        self.assertEqual(sorted(f['text'].split(':')[0] for f in gate_warnings()), ['CronJob crawl', 'Deployment fetcher'])
+        # A gate in the fetcher's own code (the Designer's) counts; so does a binary, which check can't judge.
+        (self.root / 'app').mkdir(exist_ok=True)
+        (self.root / 'app/fetcher.py').write_text("import os\nHOST = os.environ.get('KUBERNETES_SERVICE_HOST')\n")
+        self.assertEqual(gate_warnings(), [])
 
     def test_init_refuses_bad_input_and_a_second_zone(self):
         code, _, err = self.run_main('fetch', 'init')
