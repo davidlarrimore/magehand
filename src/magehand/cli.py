@@ -11253,10 +11253,16 @@ def cmd_pr(a):
         die(f'PR #{number} is {pr["state"].lower()}: only an open PR can be readied')
     rollup = pr.get('statusCheckRollup')
     failing, running = not_green_checks(rollup), pending_checks(rollup)
+    # Only cancelled runs: nothing failed, and re-running them needs no push (as `pr watch` says, #161). Marking the
+    # PR ready again would not repair them: it reruns only the workflows that start on ready (homelab#1390).
+    cancelled = failing and all(f.endswith(' (cancelled)') for f in failing)
     if failing or running or not rollup:
-        finish(False, f'not readied: its checks are not green: {", ".join(failing)}' if failing else
+        finish(False, f'not readied: its checks were cancelled: {", ".join(failing)}' if cancelled else
+               f'not readied: its checks are not green: {", ".join(failing)}' if failing else
                f'not readied: its checks are still running: {", ".join(running)}' if running else
                'not readied: no checks have reported yet',
+               f're-run them (`gh pr checks {number}` links each run; `gh run rerun RUN_ID --failed`), no push '
+               f'needed, then `magehand pr ready {number}` again' if cancelled else
                f'fix them and push, then `magehand pr ready {number}` again' if failing else
                f'`gh pr checks {number} --watch`, then `magehand pr ready {number}` again')
     # The platform's checks ran on this commit here first (homelab#611): a review or a CI run is not spent on a head
