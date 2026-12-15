@@ -1673,8 +1673,10 @@ def main():
                 inner = getattr(e, 'exceptions', None)
                 pending += list(inner or ())
                 leaves += [] if inner else [e]
-            print(json.dumps({'error': 'asleep' if waking else 'refused' if seen.get('status') in (401, 403)
-                              else 'failed', 'status': seen.get('status'), 'content_type': seen.get('type'),
+            html = seen.get('type') == 'text/html'
+            print(json.dumps({'error': 'asleep' if html else 'unavailable' if waking
+                              else 'refused' if seen.get('status') in (401, 403) else 'failed',
+                              'status': seen.get('status'), 'content_type': seen.get('type'),
                               'detail': '; '.join(f'{type(e).__name__}: {e}' for e in leaves)[:500]}))
             return 1
 
@@ -1799,9 +1801,12 @@ def cmd_mcp(a):
         kind, detail = out['error'], out.get('detail') or ''
         why = {'asleep': f'{name}\'s dev answered with its waiting page for {a.wait}s: it didn\'t wake up '
                          '(`magehand status` shows its deploy); try again with a longer --wait',
-               'refused': f'{url} refused the exchanged token (HTTP {out.get("status")}): the server\'s token check '
-                          f'disagrees with its sign-in {client_id} (is it built from the guide\'s verifier? '
-                          f'{MCP_SEE_TESTING})'}.get(kind) or (
+               'unavailable': f'{url} answered HTTP {out.get("status")} for {a.wait}s: nothing listens on the mcp '
+                              'port on all addresses (uvicorn --host 0.0.0.0), or the pod isn\'t up (`magehand '
+                              'status`)',
+               'refused': f'{url} refused the exchanged token (HTTP {out.get("status")}): the server can\'t read its '
+                          'sign-in keys (its log says "MCP sign-in keys unreachable"), or its token check disagrees '
+                          f'with {client_id} (is it built from the guide\'s verifier? {MCP_SEE_TESTING})'}.get(kind) or (
             f'{url}: HTTP {out.get("status")} {out.get("content_type") or ""}: {detail}' if out.get('status')
             and out.get('status') >= 400 else f'{url}: {detail}')
         mcp_failed(a, name, url, kind, why)

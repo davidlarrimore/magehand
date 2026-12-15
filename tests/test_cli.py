@@ -12278,6 +12278,8 @@ class AppMcp(unittest.TestCase):
         self.assertEqual(self.runs, [])
         for answer, text in (({'error': 'asleep', 'status': 200}, 'waiting page'),
                              ({'error': 'refused', 'status': 401}, "the guide's verifier"),
+                             ({'error': 'refused', 'status': 401}, 'keys unreachable'),
+                             ({'error': 'unavailable', 'status': 502}, '--host 0.0.0.0'),
                              ({'error': 'failed', 'status': 500, 'detail': 'boom'}, 'HTTP 500')):
             self.answer = answer
             code, _, err = self.run_main('mcp', 'tools')
