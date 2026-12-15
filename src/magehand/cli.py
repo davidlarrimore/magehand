@@ -1618,7 +1618,9 @@ def main():
         resolve, lab = socket.getaddrinfo, req['lab']
 
         def lab_getaddrinfo(host, *args, **kwargs):
-            if isinstance(host, str) and (host == lab or host.endswith('.' + lab)):
+            # anyio hands the name over IDNA-encoded (bytes); TLS still checks the original str name
+            name = host.decode('ascii', 'ignore') if isinstance(host, (bytes, bytearray)) else host
+            if isinstance(name, str) and (name == lab or name.endswith('.' + lab)):
                 host = req['lab_address']
             return resolve(host, *args, **kwargs)
         socket.getaddrinfo = lab_getaddrinfo
@@ -1641,6 +1643,7 @@ def main():
                                       timeout=httpx2.Timeout(30, read=req['timeout']),
                                       event_hooks={'response': [note]}) as http:
             async with Client(streamable_http_client(req['url'], http_client=http)) as client:
+                seen['ready'] = True  # past the handshake: the server is awake, so a failing call isn't repeated
                 if req['op'] == 'tools':
                     tools, cursor = [], None
                     while True:
@@ -1659,7 +1662,9 @@ def main():
             return 0
         except Exception as error:  # every failure goes back to magehand as JSON
             # Sablier's waiting page (200 text/html; MCP answers JSON or an event stream) or a pod still starting.
-            waking = seen.get('type') == 'text/html' or seen.get('status') in (502, 503, 504)
+            # Only `tools` (read-only) retries once the server has answered the handshake.
+            waking = ((seen.get('type') == 'text/html' or seen.get('status') in (502, 503, 504))
+                      and (req['op'] == 'tools' or not seen.get('ready')))
             if waking and time.monotonic() < deadline:
                 if not told:
                     print(f"magehand: the app is waking up; trying again for up to {req['wait']}s", file=sys.stderr,
@@ -1789,8 +1794,9 @@ def cmd_mcp(a):
     request = {'url': url, 'token': token, 'op': a.action, 'tool': a.tool, 'args': arguments, 'wait': a.wait,
                'timeout': 120, 'lab': LAB, 'lab_address': LAB_ADDRESS}
     try:
-        done = subprocess.run([str(python), '-I', '-c', MCP_CLIENT], input=json.dumps(request), text=True,  # nosec B603  # noqa: PLW1510
-                              stdout=subprocess.PIPE, timeout=a.wait + 300)
+        # the cache venv's own python (hash-locked) running this module's constant script; no shell
+        done = subprocess.run([str(python), '-I', '-c', MCP_CLIENT], input=json.dumps(request), text=True,  # nosec B603
+                              stdout=subprocess.PIPE, timeout=a.wait + 300, check=False)
     except subprocess.TimeoutExpired:
         mcp_failed(a, name, url, 'timeout', f'{url} did not answer within {a.wait + 300}s')
     try:
@@ -7465,6 +7471,10 @@ def check_mcp_server(root, app):
                                 'forward auth in front, so the server checks every token: copy the guide\'s verifier '
                                 'unchanged and build the MCPServer from lab_mcp_auth()', MCP_VERIFIER_SEE)]
     guide = mcp_guide_verifier()
+    if guide is None and CHECK_STRICT:
+        found.append(finding('error', at, "couldn't read the guide's verifier (homelab-apps docs/platform/mcp.md, its "
+                             f'`# {MCP_VERIFIER}` block) to compare the copy with (--strict: every rule must run)',
+                             MCP_VERIFIER_SEE))
     try:
         same = guide is None or ast.dump(ast.parse(guide)) == ast.dump(verifier[1])
     except SyntaxError:

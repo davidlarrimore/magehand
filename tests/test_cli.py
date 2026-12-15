@@ -12361,6 +12361,21 @@ class McpServerCheck(unittest.TestCase):
                                      'tests/test_mcp.py': 'from app.lab_mcp_auth import LocalSigner\nLocalSigner()\n'}), [])
         self.assertEqual(self.found({'app/main.py': 'x = 1\n'}, services={}), [])  # no block: nothing to check
 
+    def test_an_unreadable_guide_fails_only_strict(self):
+        files = {'app/lab_mcp_auth.py': MCP_GUIDE, 'app/mcp.py': MCP_SERVER}
+        for strict in (False, True):
+            with self.subTest(strict=strict), mock.patch.object(magehand, 'CHECK_STRICT', strict), \
+                    tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                for name, text in files.items():
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_text(text)
+                with mock.patch.object(magehand, 'mcp_guide_verifier', lambda: None):
+                    found = magehand.check_mcp_server(root, check_app([], {'tools': {'type': 'mcp'}}))
+                self.assertEqual([f['level'] for f in found], ['error'] if strict else [])
+                if strict:
+                    self.assertIn("couldn't read the guide's verifier", found[0]['text'])
+
     def test_no_verifier(self):
         found = self.found({'app/mcp.py': MCP_SERVER})
         self.assertEqual([(lvl, w) for lvl, w, _ in found], [('error', 'deploy/app.yaml')])
