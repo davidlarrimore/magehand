@@ -4694,6 +4694,23 @@ class PrReady(unittest.TestCase):
             self.assertIn(why, out)
             self.assertTrue(out.splitlines()[-1].startswith('next: '), why)
 
+    def test_cancelled_checks_are_re_run_not_fixed(self):
+        # As `pr watch` says (#161): a cancelled run failed nothing; `gh run rerun` repairs it with no push, and
+        # marking ready again would not (homelab#1390: only the on-ready workflows run then).
+        cancelled = [{'name': 'tests', 'status': 'COMPLETED', 'conclusion': 'CANCELLED'}]
+        code, out, writes = self.run_pr(checks=cancelled)
+        self.assertEqual((code, writes), (1, []))
+        self.assertIn('not readied: its checks were cancelled: tests (cancelled)', out)
+        self.assertIn('`gh run rerun RUN_ID --failed`), no push needed, then `magehand pr ready 12` again',
+                      out.splitlines()[-1])
+        self.assertNotIn('fix them and push', out)
+        # A real failure beside a cancelled run is a failure.
+        mixed = cancelled + [{'name': 'lint', 'status': 'COMPLETED', 'conclusion': 'FAILURE'}]
+        code, out, _ = self.run_pr(checks=mixed)
+        self.assertEqual(code, 1)
+        self.assertIn('not green: tests (cancelled), lint (failure)', out)
+        self.assertIn('fix them and push', out.splitlines()[-1])
+
     def test_neutral_and_skipped_checks_are_green(self):
         checks = self.GREEN + [{'name': 'docs', 'status': 'COMPLETED', 'conclusion': 'SKIPPED'},
                                {'name': 'lint', 'status': 'COMPLETED', 'conclusion': 'NEUTRAL'},
