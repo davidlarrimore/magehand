@@ -5570,6 +5570,8 @@ ENV_READ = re.compile(r'''(?:os\.environ\.get|os\.getenv|environ\.get|os\.Getenv
 # Set by the runtime or the image, not the pod spec.
 RUNTIME_ENV = {'HOME', 'PATH', 'HOSTNAME', 'USER', 'PWD', 'SHELL', 'LANG', 'LC_ALL', 'TZ', 'TERM', 'TMPDIR',
                'NODE_ENV', 'PYTHONPATH', 'PYTHONUNBUFFERED', 'CI', 'DEBUG'}
+# Set in every pod of the lab's cluster (not on Railway); a fetch zone's start-up gate reads them (homelab#1358).
+KUBE_ENV = {'KUBERNETES_SERVICE_HOST', 'KUBERNETES_SERVICE_PORT'}
 PROVIDER_HOSTS = ('api.openai.com', 'api.anthropic.com', 'generativelanguage.googleapis.com', 'api.mistral.ai',
                   'api.groq.com', 'openrouter.ai', 'api.cohere.com', 'api.cohere.ai', 'api.together.xyz',
                   'api.perplexity.ai', 'api.deepseek.com', 'api.x.ai', 'api.exa.ai', 'api.tavily.com', 'serpapi.com',
@@ -6670,7 +6672,45 @@ def check_fetch_zone(local, name):
         found.append(finding('error', f'{DEPLOY}/{FETCH_DIR}/dev/kustomization.yaml',
                              f'missing: the fetch zone\'s dev overlay (namespace: {name or "<app>"}-fetch-dev, '
                              'resources: [../base])', guide))
+    # A fetcher reads only its queue's Secret (homelab#1357): the cluster doesn't check pods' references, and in the
+    # zone another name can only stop the pod starting, so say it here (CronJobs: check_jobs). And a python or node
+    # fetcher keeps its start-up gate (homelab#1358), unless the app's code gates itself (it reads the API's address).
+    gated_in_code = None
+    for where, doc in deploy_documents(local, FETCH_DIR):
+        kind = doc.get('kind')
+        if kind not in POD_KINDS and kind not in ('Pod', 'CronJob'):
+            continue
+        spec = doc.get('spec') or {}
+        pod = spec if kind == 'Pod' else cronjob_parts(doc)[2] if kind == 'CronJob' else \
+            ((spec.get('template') or {}).get('spec') or {})
+        label = f"{kind} {(doc.get('metadata') or {}).get('name') or ''}".strip()
+        other = sorted(fetch_secret_refs(pod) - {FETCH_SECRET})
+        if other and kind != 'CronJob':
+            found.append(finding('error', where, f'{label}: a fetcher may read only its queue\'s Secret '
+                                 f'{FETCH_SECRET} (it reads {", ".join(other)})', guide))
+        runtimes = {fetch_gate_runtime((c or {}).get('command') or []) for c in pod.get('containers') or []} - {None}
+        if not runtimes or any((c or {}).get('name') == 'wait-isolated' for c in pod.get('initContainers') or []):
+            continue
+        if gated_in_code is None:
+            gated_in_code = fetch_gated_in_code(local.parent)
+        if not gated_in_code:
+            found.append(finding('warning', where, f'{label}: runs {"/".join(sorted(runtimes))} with no start-up gate: '
+                                 'give its pod the init container wait-isolated (copy it from the fetcher.yaml '
+                                 '`magehand fetch init` writes), or wait in the code until the Kubernetes API is '
+                                 'unreachable', 'fetch "Start-up gate"'))
     return found
+
+
+def fetch_gated_in_code(root):
+    """Whether the app's code reads the Kubernetes API's address, as a start-up gate in the fetcher's own code does
+    (the Designer's CAD runner)."""
+    for _, path in code_files(root):
+        try:
+            if 'KUBERNETES_SERVICE_HOST' in path.read_text(errors='ignore'):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def block_models(svc, catalog):
@@ -6994,7 +7034,8 @@ def check_code(root, app, catalog=None, host=None):
                 found.append(finding('warning', where, f'reads {var}, which {DEPLOY}/app.yaml env: doesn\'t declare, '
                                      'so Railway never sets it and the code\'s default applies. Declare it there '
                                      '(from: a block\'s key, secret: true or setting: true), or drop it', RAILWAY_SEE))
-            elif app and not railway and var not in pod_env and var not in RUNTIME_ENV and var not in reported:
+            elif app and not railway and var not in pod_env and var not in RUNTIME_ENV | KUBE_ENV \
+                    and var not in reported:
                 reported.add(var)
                 found.append(finding('warning', where, f'reads {var}, which the pod doesn\'t set, so the code\'s '
                                      f'default applies in the cluster. Set it in {app.get("deployment_file") or "homelab-apps apps/" + app["name"] + "/base/deployment.yaml"} '
@@ -11666,6 +11707,77 @@ FETCH_MEMORY = '256Mi'
 FETCH_MAX_MEMORY_MI = 1536  # the zone's LimitRange (a CAD runner, homelab B31) (homelab platform/agent-apps-baseline-fetch/limit-range.yaml)
 FETCH_QUEUE_FILE = 'fetch-queue.yaml'
 FETCH_HEADER = '# Written by `magehand fetch init`. Edit it freely; `magehand check` checks it.\n'
+# The start-up gate (homelab#1358): right after a VM reboot a new pod can reach the Kubernetes API, the node and the
+# kubelet for under a second, before kube-router writes the zone's rules. An init container in the fetcher's own image
+# waits until the API has been unreachable three times in a row (60 s at most, then it fails and the pod retries), so
+# the fetcher never starts in that window. One script per runtime the app's image can run; another runtime gets none
+# and a warning naming the guide's section.
+FETCH_GATE_SECONDS = 60
+FETCH_GATES = {
+    'python': ("import os, socket, sys, time\n"
+               "host, port = os.environ['KUBERNETES_SERVICE_HOST'], int(os.environ['KUBERNETES_SERVICE_PORT'])\n"
+               f"closed, deadline = 0, time.monotonic() + {FETCH_GATE_SECONDS}\n"
+               "while closed < 3:\n"
+               "    try:\n"
+               "        socket.create_connection((host, port), timeout=0.5).close()\n"
+               "        closed = 0\n"
+               "    except OSError:\n"
+               "        closed += 1\n"
+               "        if closed == 3:\n"
+               "            break\n"
+               "    if time.monotonic() > deadline:\n"
+               "        sys.exit('the Kubernetes API is still reachable: the fetch zone has no network rules yet')\n"
+               "    time.sleep(0.5)\n"),
+    'node': ("const net = require('net');\n"
+             "const host = process.env.KUBERNETES_SERVICE_HOST, port = Number(process.env.KUBERNETES_SERVICE_PORT);\n"
+             "if (!host || !port) { console.error('no KUBERNETES_SERVICE_HOST/PORT'); process.exit(1); }\n"
+             f"let closed = 0; const deadline = Date.now() + {FETCH_GATE_SECONDS * 1000};\n"
+             "function probe() {\n"
+             "  let settled = false;\n"
+             "  const socket = net.connect({host, port});\n"
+             "  const done = (open) => {\n"
+             "    if (settled) return;\n"
+             "    settled = true;\n"
+             "    socket.destroy();\n"
+             "    closed = open ? 0 : closed + 1;\n"
+             "    if (closed === 3) process.exit(0);\n"
+             "    if (Date.now() > deadline) {\n"
+             "      console.error('the Kubernetes API is still reachable: the fetch zone has no network rules yet');\n"
+             "      process.exit(1);\n"
+             "    }\n"
+             "    setTimeout(probe, 500);\n"
+             "  };\n"
+             "  socket.setTimeout(500, () => done(false));\n"
+             "  socket.once('connect', () => done(true));\n"
+             "  socket.once('error', () => done(false));\n"
+             "}\n"
+             "probe();\n"),
+}
+
+
+FETCH_NO_GATE = ('warning: the fetcher isn\'t started by python or node, so it has no start-up gate: make it wait '
+                 'until the Kubernetes API is unreachable before it fetches anything (magehand guide fetch '
+                 '"Start-up gate")')
+
+
+def fetch_gate_runtime(command):
+    """'python' or 'node' when the fetcher's command starts with that interpreter (python, python3, python3.12, a
+    path to one), else None."""
+    name = pathlib.PurePosixPath(str(command[0])).name if command else ''
+    if re.fullmatch(r'python(3(\.\d+)?)?', name):
+        return 'python'
+    return 'node' if name in ('node', 'nodejs') else None
+
+
+def fetch_gate_container(command, image, security):
+    """The init container `wait-isolated`, or None for a runtime without a gate script."""
+    runtime = fetch_gate_runtime(command)
+    if not runtime:
+        return None
+    flags = ['-I', '-c'] if runtime == 'python' else ['-e']
+    return {'name': 'wait-isolated', 'image': image, 'command': [str(command[0]), *flags, FETCH_GATES[runtime]],
+            'resources': {'requests': {'cpu': '10m', 'memory': '32Mi'}, 'limits': {'memory': '64Mi'}},
+            'securityContext': json.loads(json.dumps(security))}
 
 
 def fetch_zone_summary(app, deployed):
@@ -11684,7 +11796,8 @@ def fetch_zone_name(app, overlay):
 def fetcher_manifest(app, command, memory):
     """The fetcher: a Deployment running the app's image with `command`, the app pod's security settings, and only
     the queue's connection (QUEUE_URL from the zone's Secret queue-connection): none of the app's env, which may
-    name its other Secrets."""
+    name its other Secrets. Started by python or node, it waits behind the start-up gate
+    (`wait-isolated`, FETCH_GATES) until the zone's network rules are in place."""
     container, pod = app['container'], app['pod']
     labels = {'app.kubernetes.io/name': 'fetcher', 'app.kubernetes.io/part-of': app['name'],
               'app.kubernetes.io/component': 'fetcher'}
@@ -11699,8 +11812,11 @@ def fetcher_manifest(app, command, memory):
                'volumeMounts': [{'name': 'tmp', 'mountPath': '/tmp'}]}  # nosec B108  # an emptyDir
     spec = {'automountServiceAccountToken': False,
             'securityContext': json.loads(json.dumps(pod.get('securityContext') or {
-                'runAsNonRoot': True, 'seccompProfile': {'type': 'RuntimeDefault'}})),
-            'containers': [fetcher], 'volumes': [{'name': 'tmp', 'emptyDir': {'sizeLimit': '128Mi'}}]}
+                'runAsNonRoot': True, 'seccompProfile': {'type': 'RuntimeDefault'}}))}
+    gate = fetch_gate_container(command, fetcher['image'], fetcher['securityContext'])
+    if gate:
+        spec['initContainers'] = [gate]
+    spec.update({'containers': [fetcher], 'volumes': [{'name': 'tmp', 'emptyDir': {'sizeLimit': '128Mi'}}]})
     return {'apiVersion': 'apps/v1', 'kind': 'Deployment', 'metadata': {'name': 'fetcher', 'labels': dict(labels)},
             # Recreate: the zone's quota (2048Mi of limits, 256Mi of them the queue's) can't hold a second fetcher
             # beside the old one at most sizes, so a rolling update would never start the new pod.
@@ -11731,6 +11847,14 @@ def cmd_fetch(a):
         fetch_rm(a, app, local)
 
 
+class BlockDumper(yaml.SafeDumper):
+    """safe_dump, with multi-line strings as literal blocks (the start-up gate's script stays readable)."""
+
+
+BlockDumper.add_representer(str, lambda dumper, value: dumper.represent_scalar(
+    'tag:yaml.org,2002:str', value, style='|' if '\n' in value else None))
+
+
 def fetch_init(a, app, local):
     command = list(getattr(a, 'cmd', None) or [])
     if not command:
@@ -11756,7 +11880,7 @@ def fetch_init(a, app, local):
             die(f'could not add {FETCH_QUEUE_FILE} to {DEPLOY}/{overlay}/kustomization.yaml without changing its '
                 'other resources: nothing written. Write resources as a block list and try again')
         edits[overlay] = new
-    dump = lambda doc: yaml.safe_dump(doc, sort_keys=False, default_flow_style=False)  # noqa: E731
+    dump = lambda doc: yaml.dump(doc, Dumper=BlockDumper, sort_keys=False, default_flow_style=False)  # noqa: E731
     written = []
 
     def write(rel, content):
@@ -11777,12 +11901,22 @@ def fetch_init(a, app, local):
     written.append(f'{DEPLOY}/app.yaml')
     step = ('map the queue into the app: an env var from Secret fetch-queue key uri in deploy/base/deployment.yaml; '
             'then `magehand check`, commit and merge')
+    if not fetch_gate_runtime(command):
+        step = ('make the fetcher wait until the Kubernetes API is unreachable before it fetches anything (magehand '
+                'guide fetch "Start-up gate"); ' + step)
     if a.json:
-        print(json.dumps({'action': 'init', 'files': written, 'command': command, 'memory': a.memory, 'next': step},
-                         indent=1))
+        print(json.dumps({'action': 'init', 'files': written, 'command': command, 'memory': a.memory,
+                          'gate': fetch_gate_runtime(command), 'next': step}, indent=1))
+        if not fetch_gate_runtime(command):
+            print(FETCH_NO_GATE, file=sys.stderr)
         return
     print(f'wrote {len(written)} files: ' + ', '.join(written))
     print(f'the fetcher runs {shlex.join(command)} (memory {a.memory}) with QUEUE_URL; pop URLs from it, push results')
+    if fetch_gate_runtime(command):
+        print('it starts behind the init container wait-isolated, which waits until the zone\'s network rules are in '
+              'place (magehand guide fetch "Start-up gate")')
+    else:
+        print(FETCH_NO_GATE, file=sys.stderr)
     print(next_line(step))
 
 
@@ -12415,7 +12549,9 @@ def build_parser():
                 '(magehand guide fetch).',
                 'init writes deploy/app.yaml\'s `fetch:` block (one redis queue named queue), the fetcher in\n'
                 'deploy/fetch/base (a Deployment: the app\'s image with COMMAND, its pod\'s security settings,\n'
-                'QUEUE_URL from the zone\'s Secret queue-connection and nothing else), the overlays\n'
+                'QUEUE_URL from the zone\'s Secret queue-connection and nothing else; started by python or\n'
+                'node, behind the init container wait-isolated, which waits until the zone\'s network rules\n'
+                'are in place: magehand guide fetch "Start-up gate"), the overlays\n'
                 'deploy/fetch/dev (and prod, when deploy/prod exists), and the app\'s copy of the queue\'s\n'
                 'connection: Secret fetch-queue (an ExternalSecret in each of the app\'s overlays, listed in its\n'
                 'kustomization). The app pushes URLs, the fetcher pops them and pushes results back; treat\n'
