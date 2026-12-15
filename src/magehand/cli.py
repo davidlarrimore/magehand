@@ -6670,6 +6670,19 @@ def check_fetch_zone(local, name):
         found.append(finding('error', f'{DEPLOY}/{FETCH_DIR}/dev/kustomization.yaml',
                              f'missing: the fetch zone\'s dev overlay (namespace: {name or "<app>"}-fetch-dev, '
                              'resources: [../base])', guide))
+    # A fetcher reads only its queue's Secret (homelab#1357): the cluster doesn't check pods' references, and in the
+    # zone another name can only stop the pod starting, so say it here. CronJobs: check_jobs.
+    for where, doc in deploy_documents(local, FETCH_DIR):
+        kind = doc.get('kind')
+        if kind not in POD_KINDS and kind != 'Pod':
+            continue
+        spec = doc.get('spec') or {}
+        pod = spec if kind == 'Pod' else ((spec.get('template') or {}).get('spec') or {})
+        other = sorted(fetch_secret_refs(pod) - {FETCH_SECRET})
+        if other:
+            label = f"{kind} {(doc.get('metadata') or {}).get('name') or ''}".strip()
+            found.append(finding('error', where, f'{label}: a fetcher may read only its queue\'s Secret '
+                                 f'{FETCH_SECRET} (it reads {", ".join(other)})', guide))
     return found
 
 

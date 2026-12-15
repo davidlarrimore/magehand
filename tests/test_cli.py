@@ -8900,6 +8900,23 @@ class FetchScaffold(unittest.TestCase):
         self.assertNotIn('initContainers', fetcher['spec']['template']['spec'])
         self.assertEqual(magehand.check_deploy_files(self.root, 'demo'), [])
 
+    def test_check_refuses_a_fetcher_reading_another_secret(self):
+        # homelab#1357: the cluster doesn't check which Secret a zone pod names; check says it before CI.
+        self.assertEqual(self.init()[0], 0)
+        path = self.root / 'deploy/fetch/base/fetcher.yaml'
+        written = path.read_text()
+        for edit in (('name: queue-connection', 'name: db-connection'),
+                     ('volumes:\n', 'volumes:\n      - name: k\n        secret:\n          secretName: llm-key\n'),
+                     ('kind: Deployment', 'kind: StatefulSet')):
+            with self.subTest(edit):
+                path.write_text(written.replace(*edit))
+                found = [f for f in magehand.check_fetch_zone(self.root / 'deploy', 'demo')
+                         if 'may read only its queue' in str(f)]
+                self.assertEqual(len(found), 0 if edit[1] == 'kind: StatefulSet' else 1, found)
+        path.write_text(written.replace('- name: QUEUE_URL', '- name: Q2\n          valueFrom:\n            secretKeyRef: '
+                                        '{name: queue-connection, key: password}\n        - name: QUEUE_URL'))
+        self.assertEqual(magehand.check_fetch_zone(self.root / 'deploy', 'demo'), [])
+
     def test_init_refuses_bad_input_and_a_second_zone(self):
         code, _, err = self.run_main('fetch', 'init')
         self.assertEqual(code, 2)
