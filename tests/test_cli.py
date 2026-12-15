@@ -8860,6 +8860,12 @@ class FetchScaffold(unittest.TestCase):
         self.assertEqual(container['env'], [{'name': 'QUEUE_URL', 'valueFrom': {'secretKeyRef': {
             'name': 'queue-connection', 'key': 'uri'}}}])  # none of the app's env or Secrets
         self.assertFalse(fetcher['spec']['template']['spec']['automountServiceAccountToken'])
+        (gate,) = fetcher['spec']['template']['spec']['initContainers']  # homelab#1358: the start-up gate
+        self.assertEqual((gate['name'], gate['image'], gate['command'][:3]),
+                         ('wait-isolated', container['image'], ['python', '-I', '-c']))
+        self.assertEqual(gate['securityContext'], container['securityContext'])
+        self.assertNotIn('env', gate)  # no Secret: the queue's password stays with the fetcher
+        self.assertIn('Start-up gate', out)
         for overlay, zone in (('dev', 'demo-fetch-dev'), ('prod', 'demo-fetch')):
             self.assertEqual(yaml_load((local / f'fetch/{overlay}/kustomization.yaml').read_text()),
                              {'namespace': zone, 'resources': ['../base']})
@@ -8872,6 +8878,27 @@ class FetchScaffold(unittest.TestCase):
         self.assertEqual(magehand.check_deploy_files(self.root, 'demo'), [])
         self.assertEqual(magehand.check_jobs(magehand.try_load_app('demo', self.root), CATALOG_MODELS), [])
         self.assertIn('fetch-queue', magehand.provided_secrets('demo', self.root))
+
+    def test_the_start_up_gate_follows_the_fetchers_runtime(self):
+        # homelab#1358: after a VM reboot a new zone pod reaches the API for under a second, before its rules.
+        app = magehand.try_load_app('demo', self.root)
+        for command, runtime in ((['python3.12', '-m', 'x'], 'python'), (['/usr/local/bin/python', 'f.py'], 'python'),
+                                 (['node', 'fetcher.js'], 'node'), (['/app/fetcher'], None), (['pythonic'], None),
+                                 (['sh', '-c', 'python f.py'], None)):
+            with self.subTest(command):
+                spec = magehand.fetcher_manifest(app, command, '256Mi')['spec']['template']['spec']
+                gates = spec.get('initContainers') or []
+                self.assertEqual(len(gates), 1 if runtime else 0)
+                if runtime:
+                    self.assertEqual(gates[0]['command'][0], command[0])
+                    self.assertEqual(gates[0]['command'][-1], magehand.FETCH_GATES[runtime])
+        code, out, err = self.run_main('fetch', 'init', '--json', '--', '/app/fetcher')
+        self.assertEqual(code, 0, err)
+        self.assertIsNone(json.loads(out)['gate'])
+        self.assertIn('no start-up gate', err)
+        fetcher = yaml_load((self.root / 'deploy/fetch/base/fetcher.yaml').read_text())
+        self.assertNotIn('initContainers', fetcher['spec']['template']['spec'])
+        self.assertEqual(magehand.check_deploy_files(self.root, 'demo'), [])
 
     def test_init_refuses_bad_input_and_a_second_zone(self):
         code, _, err = self.run_main('fetch', 'init')
