@@ -12209,3 +12209,248 @@ class HostMove(unittest.TestCase):
         self.assertEqual(names['DATABASE_URL']['valueFrom']['secretKeyRef'], {'name': 'db-connection', 'key': 'uri'})
         self.assertEqual(names['APP_URL']['value'], 'https://shop.example.com')
         self.assertTrue(any(n.startswith('SESSION_SECRET: kept in OpenBao') for n in notes))
+
+
+class AppMcp(unittest.TestCase):
+    """magehand mcp: a lab agent's token exchanged at mcp-APP-dev, then the SDK's client in its own venv, the token
+    on stdin; failures named, a tool's error an exit 1."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = pathlib.Path(self.dir.name, 'builder.json')
+        self.path.write_text(json.dumps({'access_token': 'agent-tok', 'expires_at': int(time.time()) + 600}))
+        self.exchanges, self.runs, self.answer = [], [], {'tools': []}
+        for name, value in (('AGENT_TOKEN', str(self.path)), ('app_checkout', lambda root=None: None),
+                            ('current_app', lambda root=None: 'demo'), ('host_entry', lambda name: {'host': 'lab'}),
+                            ('mcp_exchange', self.exchange), ('locked_venv', lambda req, root, what: pathlib.Path('/venv')),
+                            ('setup_lock', contextlib.nullcontext)):
+            patch = mock.patch.object(magehand, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        run = mock.patch.object(magehand.subprocess, 'run', self.fake_run)
+        run.start()
+        self.addCleanup(run.stop)
+
+    def exchange(self, client_id, subject):
+        self.exchanges.append((client_id, subject))
+        return 'mcp-tok', None
+
+    def fake_run(self, argv, input=None, **kwargs):  # noqa: A002  # subprocess.run's own name
+        self.runs.append((argv, json.loads(input)))
+        return subprocess.CompletedProcess(argv, 0 if 'error' not in self.answer else 1, json.dumps(self.answer), '')
+
+    def run_main(self, *argv):
+        return AppApi.run_main(self, *argv)
+
+    def test_tools_exchanges_the_agents_token_and_passes_it_on_stdin(self):
+        self.answer = {'tools': [{'name': 'find', 'description': 'Assets matching a query.\nMore.'},
+                                 {'name': 'projects'}]}
+        code, out, err = self.run_main('mcp', 'tools')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.exchanges, [('mcp-demo-dev', 'agent-tok')])
+        argv, request = self.runs[0]
+        self.assertEqual(argv[:3], ['/venv/bin/python', '-I', '-c'])
+        self.assertNotIn('mcp-tok', ' '.join(argv))  # the token never in argv
+        self.assertEqual((request['url'], request['token'], request['op']),
+                         ('https://demo-dev.lab.davidlarrimore.com/mcp', 'mcp-tok', 'tools'))
+        self.assertEqual(out.splitlines(), ['find      Assets matching a query.', 'projects'])
+        code, out, _ = self.run_main('mcp', '-a', 'demo', 'tools', '--json')
+        self.assertEqual(json.loads(out)['tools'][0]['name'], 'find')
+
+    def test_call_prints_the_text_and_a_tool_error_exits_1(self):
+        self.answer = {'result': {'content': [{'type': 'text', 'text': 'homelab-builder'}], 'isError': False}}
+        code, out, _ = self.run_main('mcp', 'call', 'whoami')
+        self.assertEqual((code, out), (0, 'homelab-builder\n'))
+        self.assertEqual((self.runs[0][1]['tool'], self.runs[0][1]['args']), ('whoami', {}))
+        self.run_main('mcp', 'call', 'find', '{"query": "lamp"}')
+        self.assertEqual(self.runs[1][1]['args'], {'query': 'lamp'})
+        self.answer = {'result': {'content': [{'type': 'text', 'text': 'no such asset'}], 'isError': True}}
+        code, out, err = self.run_main('mcp', 'call', 'find', '{}', '--json')
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)['ok'], False)
+
+    def test_usage_errors(self):
+        for argv, text in ((['tools', 'x'], 'takes no TOOL'), (['call'], 'needs the tool'),
+                           (['call', 'find', '[1]'], 'JSON object'), (['call', 'find', '{'], 'JSON object')):
+            code, _, err = self.run_main('mcp', *argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn(text, err)
+        self.assertEqual(self.runs, [])
+
+    def test_only_a_lab_agent_and_only_the_lab(self):
+        with mock.patch.object(magehand, 'AGENT_TOKEN', None):
+            code, _, err = self.run_main('mcp', 'tools')
+        self.assertEqual(code, 1)
+        self.assertIn("Claude Code's /mcp", err)
+        with mock.patch.object(magehand, 'host_entry', lambda name: {'host': 'railway'}):
+            code, _, err = self.run_main('mcp', 'tools')
+        self.assertIn('Railway', err)
+        self.assertEqual((self.exchanges, self.runs), ([], []))
+
+    def test_failures_are_named(self):
+        with mock.patch.object(magehand, 'mcp_exchange', lambda c, s: (None, 'authentik has no MCP sign-in x')):
+            code, out, _ = self.run_main('mcp', 'tools', '--json')
+        self.assertEqual((code, json.loads(out)['error']), (1, 'exchange'))
+        self.assertEqual(self.runs, [])
+        for answer, text in (({'error': 'asleep', 'status': 200}, 'waiting page'),
+                             ({'error': 'refused', 'status': 401}, "the guide's verifier"),
+                             ({'error': 'refused', 'status': 401}, 'keys unreachable'),
+                             ({'error': 'unavailable', 'status': 502}, '--host 0.0.0.0'),
+                             ({'error': 'failed', 'status': 500, 'detail': 'boom'}, 'HTTP 500')):
+            self.answer = answer
+            code, _, err = self.run_main('mcp', 'tools')
+            self.assertEqual(code, 1)
+            self.assertIn(text, err)
+
+    def test_the_client_script_and_its_locked_requirements(self):
+        compile(magehand.MCP_CLIENT, 'mcp-client', 'exec')
+        lines = magehand.MCP_REQUIREMENTS.read_text().splitlines()
+        pins = [line for line in lines if line and not line.startswith((' ', '#'))]
+        self.assertTrue(any(line.startswith('mcp==2.') for line in pins))
+        self.assertTrue(all('==' in line and line.rstrip().endswith('\\') for line in pins), pins)
+
+
+class McpExchange(unittest.TestCase):
+    """RFC 8693 at authentik: the form, and each refusal said in words."""
+
+    def answer(self, status, body):
+        def urlopen(req, timeout=None):
+            self.sent = urllib.parse.parse_qs(req.data.decode())
+            if status == 200:
+                return contextlib.closing(io.BytesIO(json.dumps(body).encode()))
+            raise urllib.error.HTTPError(req.full_url, status, 'x', {}, io.BytesIO(json.dumps(body).encode()))
+        return mock.patch.object(magehand.urllib.request, 'urlopen', urlopen)
+
+    def test_the_form_and_the_token(self):
+        with self.answer(200, {'access_token': 'new', 'token_type': 'Bearer'}):
+            self.assertEqual(magehand.mcp_exchange('mcp-demo-dev', 'old'), ('new', None))
+        self.assertEqual(self.sent, {'grant_type': [magehand.TOKEN_EXCHANGE], 'client_id': ['mcp-demo-dev'],
+                                     'subject_token': ['old'], 'subject_token_type': [magehand.ACCESS_TOKEN_TYPE]})
+
+    def test_refusals(self):
+        for code, text in (('invalid_client', "doesn't serve MCP"), ('invalid_grant', 'may not sign in there'),
+                           ('invalid_request', 'invalid_request')):
+            with self.answer(400, {'error': code}):
+                token, why = magehand.mcp_exchange('mcp-demo-dev', 'old')
+            self.assertIsNone(token)
+            self.assertIn(text, why)
+        with mock.patch.object(magehand.urllib.request, 'urlopen', mock.Mock(side_effect=OSError('down'))):
+            self.assertIn('could not be reached', magehand.mcp_exchange('mcp-demo-dev', 'old')[1])
+
+
+MCP_GUIDE = '''import os
+
+
+class LabTokenVerifier:
+    async def verify_token(self, token):
+        return None
+
+
+def lab_mcp_auth(env=os.environ, keys=None):
+    return None, LabTokenVerifier()
+
+
+class LocalSigner:
+    pass
+'''
+MCP_SERVER = ('from mcp.server.mcpserver import MCPServer\nfrom .lab_mcp_auth import lab_mcp_auth\n\n'
+              "auth, verifier = lab_mcp_auth()\nmcp = MCPServer('demo', auth=auth, token_verifier=verifier)\n")
+
+
+class McpServerCheck(unittest.TestCase):
+    """check: an app with an mcp block carries the guide's verifier unchanged and builds its server from it."""
+
+    def found(self, files, services=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            with mock.patch.object(magehand, 'mcp_guide_verifier', lambda: MCP_GUIDE):
+                app = check_app([], services if services is not None else {'tools': {'type': 'mcp'}})
+                return [(f['level'], f['where'], f['text']) for f in magehand.check_mcp_server(root, app)]
+
+    def test_the_guides_verifier_and_a_server_built_from_it_is_clean(self):
+        reformatted = MCP_GUIDE.replace('return None, LabTokenVerifier()', 'return (None,  # a comment\n'
+                                        '            LabTokenVerifier())')
+        self.assertEqual(self.found({'app/lab_mcp_auth.py': reformatted, 'app/mcp.py': MCP_SERVER,
+                                     'tests/test_mcp.py': 'from app.lab_mcp_auth import LocalSigner\nLocalSigner()\n'}), [])
+        self.assertEqual(self.found({'app/main.py': 'x = 1\n'}, services={}), [])  # no block: nothing to check
+
+    def test_an_unreadable_guide_fails_only_strict(self):
+        files = {'app/lab_mcp_auth.py': MCP_GUIDE, 'app/mcp.py': MCP_SERVER}
+        for strict in (False, True):
+            with self.subTest(strict=strict), mock.patch.object(magehand, 'CHECK_STRICT', strict), \
+                    tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                for name, text in files.items():
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_text(text)
+                with mock.patch.object(magehand, 'mcp_guide_verifier', lambda: None):
+                    found = magehand.check_mcp_server(root, check_app([], {'tools': {'type': 'mcp'}}))
+                self.assertEqual([f['level'] for f in found], ['error'] if strict else [])
+                if strict:
+                    self.assertIn("couldn't read the guide's verifier", found[0]['text'])
+
+    def test_no_verifier(self):
+        found = self.found({'app/mcp.py': MCP_SERVER})
+        self.assertEqual([(lvl, w) for lvl, w, _ in found], [('error', 'deploy/app.yaml')])
+        self.assertIn('no lab_mcp_auth.py', found[0][2])
+
+    def test_a_changed_verifier(self):
+        changed = MCP_GUIDE.replace('return None\n', 'return object()\n')
+        found = self.found({'app/lab_mcp_auth.py': changed, 'app/mcp.py': MCP_SERVER})
+        self.assertEqual([(lvl, w) for lvl, w, _ in found], [('error', 'app/lab_mcp_auth.py')])
+        self.assertIn('differs from the guide', found[0][2])
+
+    def test_a_server_not_built_from_it(self):
+        for server in ("from mcp.server.mcpserver import MCPServer\nmcp = MCPServer('demo')\n",
+                       "from .lab_mcp_auth import lab_mcp_auth\nauth, v = lab_mcp_auth()\nmcp = MCPServer('d', auth=auth)\n"):
+            found = self.found({'app/lab_mcp_auth.py': MCP_GUIDE, 'app/mcp.py': server})
+            self.assertEqual([(lvl, w) for lvl, w, _ in found], [('error', 'deploy/app.yaml')], server)
+            self.assertIn('no MCPServer built from lab_mcp_auth()', found[0][2])
+
+    def test_the_test_signer_outside_tests(self):
+        for line in ('signer = LocalSigner()\n', 'auth, verifier = lab_mcp_auth(keys=signer)\n',
+                     'auth, verifier = lab_mcp_auth(os.environ, signer)\n'):
+            found = self.found({'app/lab_mcp_auth.py': MCP_GUIDE, 'app/mcp.py': MCP_SERVER + line})
+            self.assertEqual([(lvl, w) for lvl, w, _ in found], [('error', 'app/mcp.py:6')], line)
+            self.assertIn('the test signer outside tests', found[0][2])
+
+
+class McpBlockManifests(unittest.TestCase):
+    """The mcp block in the pod spec and the rendered overlays: a ConfigMap's keys, and Service mcp."""
+
+    def test_config_map_keys(self):
+        app = check_app([], {'tools': {'type': 'mcp'}})
+
+        def cm(var, key, name='tools', **extra):
+            return {'name': var, 'valueFrom': {'configMapKeyRef': dict({'name': name, 'key': key}, **extra)}}
+        container = {'env': [cm('MCP_ISSUER', 'issuer'), cm('MCP_JWKS_URL', 'jwks_url'),
+                             cm('X', 'flavour'), cm('Y', 'client_id', optional=True), ref('Z', 'tools', 'issuer'),
+                             cm('OWN', 'k', name='own-config')]}
+        found = magehand.env_findings(app, container, 'deploy/base/deployment.yaml', CATALOG)
+        self.assertEqual(len(found), 3, found)
+        self.assertIn("has no key 'flavour'", found[0]['text'])
+        self.assertIn('optional: true', found[1]['text'])
+        self.assertIn('configMapKeyRef', found[2]['text'])
+        app['container'] = {'env': container['env'][:2], 'ports': [{'name': 'mcp', 'containerPort': 9000}]}
+        self.assertEqual(magehand.env_plan(app), [('MCP_ISSUER', 'tools', 'mcp', 'issuer'),
+                                                  ('MCP_JWKS_URL', 'tools', 'mcp', 'jwks_url')])
+        with mock.patch.object(magehand, 'local_state', lambda name: {}):
+            env = magehand.resolve_env(app, container=True)
+        self.assertEqual(env, {'MCP_ISSUER': 'https://auth.davidlarrimore.com/application/o/mcp-demo-dev/',
+                               'MCP_JWKS_URL': 'https://auth.davidlarrimore.com/application/o/mcp-demo-dev/jwks/'})
+        self.assertEqual(magehand.mcp_local_values(app)['resource_url'], 'http://localhost:9000/mcp')
+
+    def test_the_block_needs_service_mcp_and_the_service_wants_the_block(self):
+        deploy, service = AppMcpChecks.deploy(), AppMcpChecks.service('mcp', [AppMcpChecks.MCP])
+        block = {'tools': {'type': 'mcp'}}
+        self.assertEqual(magehand.check_mcp_exposure('deploy/dev', [deploy, service], block), [])
+        found = magehand.check_mcp_exposure('deploy/dev', [deploy], block)
+        self.assertEqual([(f['level'], f['where']) for f in found], [('error', 'deploy/dev')])
+        found = magehand.check_mcp_exposure('deploy/prod', [deploy, service], {})
+        self.assertEqual([(f['level'], f['where']) for f in found], [('warning', 'deploy/prod: Service mcp')])
+        self.assertIn('gateway is being removed', found[0]['text'])
+        self.assertEqual(magehand.check_mcp_exposure('deploy/dev', [deploy, service]), [])  # blocks unknown

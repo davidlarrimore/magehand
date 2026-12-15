@@ -16,6 +16,7 @@ only read the LiteLLM keys of agent apps (homelab
 platform/openbao/policies/dev-read.hcl).
 """
 import argparse
+import ast
 import base64
 import colorsys
 import contextlib
@@ -90,6 +91,8 @@ APPLE_PREFIXES = ('/usr/bin/', '/System/', '/Library/Developer/CommandLineTools/
 RESOLVER = pathlib.Path('/etc/resolver') / LAB
 SECRET_NAME = {'postgres': '{}-connection', 'redis': '{}-connection', 'llm': '{}-connection', 'secret': '{}',
                'bucket': '{}-connection', 'outbound-mail': '{}-connection'}
+# Block types whose values come in a ConfigMap named after the block (nothing secret in them): configMapKeyRef.
+CONFIGMAP_BLOCKS = {'mcp'}
 # Local object storage for `bucket` blocks: the same Garage the platform runs for `internal`
 # buckets (one node, in a container, one bucket and key per block), so code written against it
 # works in the cluster. Pinned by digest; Garage's admin API sets it up (the image has no shell).
@@ -714,12 +717,25 @@ def block_of(app, secret_name):
     return None, None
 
 
+def configmap_block(app, item):
+    """(block, type, key) when env `item` maps a key of a block delivered as a ConfigMap (the mcp block's, named
+    after the block), else None."""
+    ref = ((item.get('valueFrom') or {}).get('configMapKeyRef')) or {}
+    svc = app['services'].get(ref.get('name')) if ref else None
+    kind = svc.get('type') if isinstance(svc, dict) else None
+    return (ref['name'], kind, ref.get('key')) if kind in CONFIGMAP_BLOCKS else None
+
+
 def env_plan(app):
     """[(VAR, 'value', text) | (VAR, block, type, key)] from the pod spec."""
     plan = []
     for item in app['container'].get('env') or []:
         if 'value' in item:
             plan.append((item['name'], 'value', str(item['value'])))
+            continue
+        mapped = configmap_block(app, item)
+        if mapped:
+            plan.append((item['name'],) + mapped)
             continue
         ref = ((item.get('valueFrom') or {}).get('secretKeyRef')) or {}
         block, kind = block_of(app, ref.get('name'))
@@ -1376,7 +1392,7 @@ def railway_wake(base, headers):
     return why
 
 
-def api_body(data):
+def api_body(data, command='api'):
     if data is None:
         return None
     if data == '@-':
@@ -1385,7 +1401,7 @@ def api_body(data):
         try:
             return pathlib.Path(data[1:]).read_bytes()
         except OSError as error:
-            usage('api', f'cannot read {data[1:]}: {error.strerror}')
+            usage(command, f'cannot read {data[1:]}: {error.strerror}')
     return data.encode()
 
 
@@ -1573,6 +1589,256 @@ def cmd_api(a):
                 sys.stdout.buffer.write(b'\n')
             sys.stdout.flush()
     sys.exit(0 if ok else 1)
+
+
+# --- mcp: call a dev app's MCP server as a lab agent ------------------------------------
+# An app's MCP server (homelab-apps docs/platform/mcp.md) accepts only authentik's tokens for its own provider,
+# mcp-<namespace>. A lab agent gets one by token exchange (RFC 8693): its own dev token, posted to authentik's token
+# endpoint for that public client, comes back with the provider's issuer and audience, if the provider admits the
+# agent (homelab docs/plans/mcp-block.md). The call itself runs on the official SDK's client, in a venv of its own
+# (the SDK needs Python 3.10+, magehand runs on 3.9): the token goes to it on stdin, never in argv.
+TOKEN_EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange'
+MCP_PREFIX = 'mcp-'  # an MCP server's authentik provider and client id: mcp-<namespace>
+ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token'
+MCP_REQUIREMENTS = pathlib.Path(__file__).with_name('mcp-client-requirements.txt')
+MCP_WAIT = 60  # a sleeping dev woke in about 19 s (docs/plans/mcp-block.md, "Proved in step 1")
+MCP_SEE_TESTING = 'magehand guide mcp "Testing"'
+MCP_CLIENT = r'''
+import json
+import logging
+import socket
+import sys
+import time
+
+
+def main():
+    req = json.loads(sys.stdin.read())
+    logging.getLogger().addHandler(logging.NullHandler())  # the SDK's own log lines: magehand reports instead
+    if req.get('lab_address'):  # an agent's VM: *.lab names connect to the lab's address; TLS checks the real name
+        resolve, lab = socket.getaddrinfo, req['lab']
+
+        def lab_getaddrinfo(host, *args, **kwargs):
+            # anyio hands the name over IDNA-encoded (bytes); TLS still checks the original str name
+            name = host.decode('ascii', 'ignore') if isinstance(host, (bytes, bytearray)) else host
+            if isinstance(name, str) and (name == lab or name.endswith('.' + lab)):
+                host = req['lab_address']
+            return resolve(host, *args, **kwargs)
+        socket.getaddrinfo = lab_getaddrinfo
+    import anyio
+    import httpx2
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+
+    seen = {}
+
+    async def note(response):
+        seen['status'] = response.status_code
+        seen['type'] = response.headers.get('content-type', '').split(';')[0].strip().lower()
+
+    def dump(model):
+        return model.model_dump(mode='json', by_alias=True, exclude_none=True)
+
+    async def attempt():
+        async with httpx2.AsyncClient(headers={'Authorization': 'Bearer ' + req['token'], 'User-Agent': 'magehand'},
+                                      timeout=httpx2.Timeout(30, read=req['timeout']),
+                                      event_hooks={'response': [note]}) as http:
+            async with Client(streamable_http_client(req['url'], http_client=http)) as client:
+                seen['ready'] = True  # past the handshake: the server is awake, so a failing call isn't repeated
+                if req['op'] == 'tools':
+                    tools, cursor = [], None
+                    while True:
+                        page = await client.list_tools(cursor=cursor)
+                        tools += [dump(tool) for tool in page.tools]
+                        cursor = page.next_cursor
+                        if not cursor:
+                            return {'tools': tools}
+                return {'result': dump(await client.call_tool(req['tool'], req['args']))}
+
+    deadline, told = time.monotonic() + req['wait'], False
+    while True:
+        seen.clear()
+        try:
+            print(json.dumps(anyio.run(attempt)))
+            return 0
+        except Exception as error:  # every failure goes back to magehand as JSON
+            # Sablier's waiting page (200 text/html; MCP answers JSON or an event stream) or a pod still starting.
+            # Only `tools` (read-only) retries once the server has answered the handshake.
+            waking = ((seen.get('type') == 'text/html' or seen.get('status') in (502, 503, 504))
+                      and (req['op'] == 'tools' or not seen.get('ready')))
+            if waking and time.monotonic() < deadline:
+                if not told:
+                    print(f"magehand: the app is waking up; trying again for up to {req['wait']}s", file=sys.stderr,
+                          flush=True)
+                    told = True
+                time.sleep(3)
+                continue
+            pending, leaves = [error], []
+            while pending:
+                e = pending.pop()
+                inner = getattr(e, 'exceptions', None)
+                pending += list(inner or ())
+                leaves += [] if inner else [e]
+            html = seen.get('type') == 'text/html'
+            print(json.dumps({'error': 'asleep' if html else 'unavailable' if waking
+                              else 'refused' if seen.get('status') in (401, 403) else 'failed',
+                              'status': seen.get('status'), 'content_type': seen.get('type'),
+                              'detail': '; '.join(f'{type(e).__name__}: {e}' for e in leaves)[:500]}))
+            return 1
+
+
+sys.exit(main())
+'''
+
+
+def locked_venv(req, root, what):
+    """A venv in the cache holding `req`'s hash-locked requirements (one per requirements file), made with uv or a
+    Python 3.10+ on PATH; exits saying how to get one when there is neither."""
+    venv = CACHE / root / hashlib.sha256(req.read_bytes()).hexdigest()[:16]
+    if (venv / '.complete').is_file():
+        return venv
+    maker = python_for_pre_commit()
+    if maker is None:
+        die(f'{what} needs Python 3.10 or newer: `brew install uv` (magehand makes its venv with it)')
+    print(f'magehand: installing {what} (hash-locked, once)', file=sys.stderr)
+    shutil.rmtree(venv, ignore_errors=True)
+    steps = ([['uv', 'venv', '-q', '--python', '3.12', str(venv)],
+              ['uv', 'pip', 'install', '-q', '--python', str(venv / 'bin' / 'python'), '--require-hashes', '--no-deps',
+               '-r', str(req)]] if maker == 'uv' else
+             [[maker, '-m', 'venv', str(venv)],
+              [str(venv / 'bin' / 'pip'), 'install', '-q', '--require-hashes', '--no-deps', '-r', str(req)]])
+    for step in steps:
+        if run_to(step, sys.stderr) != 0:
+            shutil.rmtree(venv, ignore_errors=True)
+            die(f'could not install {what} ({" ".join(step[:3])} failed)')
+    (venv / '.complete').write_text('')
+    return venv
+
+
+def mcp_exchange(client_id, subject):
+    """(access token, None) for the MCP provider `client_id`, exchanged from `subject` (RFC 8693), or (None, why)."""
+    form = {'grant_type': TOKEN_EXCHANGE, 'client_id': client_id, 'subject_token': subject,
+            'subject_token_type': ACCESS_TOKEN_TYPE}
+    req = urllib.request.Request(f'{AUTHENTIK}/application/o/token/', method='POST',
+                                 data=urllib.parse.urlencode(form).encode(),
+                                 headers={'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'magehand'})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:  # nosec B310  # the homelab's authentik (https)
+            body = json.loads(resp.read() or b'{}')
+    except urllib.error.HTTPError as error:
+        try:
+            refusal = json.loads(error.read() or b'{}')
+        except ValueError:
+            refusal = {}
+        code = refusal.get('error') if isinstance(refusal, dict) else None
+        if code == 'invalid_client':
+            return None, (f'authentik has no MCP sign-in {client_id}: the app\'s dev doesn\'t serve MCP (no `mcp` '
+                          'block deployed yet; the platform adds the sign-in within minutes of the deploy)')
+        if code == 'invalid_grant':
+            return None, (f'authentik refused to exchange the agent\'s token at {client_id} (invalid_grant): the '
+                          'agent may not sign in there, or its token just expired; if it persists, tell the owner')
+        return None, f'authentik refused the token exchange at {client_id} (HTTP {error.code}' + (
+            f', {code})' if code else ')')
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        return None, f'authentik ({AUTHENTIK}) could not be reached: {getattr(error, "reason", error)}'
+    token = body.get('access_token') if isinstance(body, dict) else None
+    return (token, None) if isinstance(token, str) and token else (None, 'authentik answered without an access token')
+
+
+def mcp_arguments(text):
+    """The tool's arguments: a JSON object (text, @FILE or @- for stdin), {} when none."""
+    if text is None:
+        return {}
+    raw = api_body(text, 'mcp')
+    try:
+        value = json.loads(raw or b'{}')
+    except ValueError as error:
+        usage('mcp', f'ARGS is a JSON object, e.g. \'{{"query": "lamp"}}\' ({error})')
+    if not isinstance(value, dict):
+        usage('mcp', 'ARGS is a JSON object of the tool\'s arguments, e.g. \'{"query": "lamp"}\'')
+    return value
+
+
+def mcp_failed(a, name, url, kind, why):
+    """Report a call that didn't happen (--json: a JSON object on stdout) and exit 1."""
+    if a.json:
+        print(json.dumps({'app': name, 'url': url, 'ok': False, 'error': kind, 'detail': why}))
+        sys.exit(1)
+    die(why)
+
+
+def cmd_mcp(a):
+    if a.action == 'tools' and (a.tool or a.arguments):
+        usage('mcp', 'tools takes no TOOL or ARGS: magehand mcp tools')
+    if a.action == 'call' and not a.tool:
+        usage('mcp', 'call needs the tool: magehand mcp call TOOL [ARGS]')
+    if a.wait < 0:
+        usage('mcp', '--wait is seconds, 0 or more')
+    arguments = mcp_arguments(a.arguments) if a.action == 'call' else {}
+    if not AGENT_TOKEN:
+        die('magehand mcp calls a dev MCP server as a lab agent (MAGEHAND_AGENT_TOKEN); you call one through '
+            "Claude Code's /mcp with the server in .mcp.json (`magehand guide mcp Connecting`)")
+    name = scoped_app('mcp', a.app_flag, why='it would call that app\'s MCP server')
+    if not APP_NAME.fullmatch(name or ''):  # the name becomes the host: nothing else may get the token
+        usage('mcp', f'{name!r} is not an app name (lowercase letters, digits and -)')
+    if host_entry(name).get('host') == 'railway':
+        die(f'{name} runs on Railway, which serves no MCP: an MCP server is home-network only (the lab)')
+    url, client_id = f'https://{name}-dev.{LAB}/mcp', f'{MCP_PREFIX}{name}-dev'
+    subject, _ = agent_token()
+    if not subject:
+        die(agent_token_problem())
+    token, why = mcp_exchange(client_id, subject)
+    if not token:
+        mcp_failed(a, name, url, 'exchange', why)
+    with setup_lock():  # one install at a time
+        python = locked_venv(MCP_REQUIREMENTS, 'mcp-client', 'the MCP SDK') / 'bin' / 'python'
+    request = {'url': url, 'token': token, 'op': a.action, 'tool': a.tool, 'args': arguments, 'wait': a.wait,
+               'timeout': 120, 'lab': LAB, 'lab_address': LAB_ADDRESS}
+    try:
+        # the cache venv's own python (hash-locked) running this module's constant script; no shell
+        done = subprocess.run([str(python), '-I', '-c', MCP_CLIENT], input=json.dumps(request), text=True,  # nosec B603
+                              stdout=subprocess.PIPE, timeout=a.wait + 300, check=False)
+    except subprocess.TimeoutExpired:
+        mcp_failed(a, name, url, 'timeout', f'{url} did not answer within {a.wait + 300}s')
+    try:
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        out = {'error': 'failed', 'detail': f'the SDK client exited {done.returncode} without a result'}
+    if 'error' in out:
+        kind, detail = out['error'], out.get('detail') or ''
+        why = {'asleep': f'{name}\'s dev answered with its waiting page for {a.wait}s: it didn\'t wake up '
+                         '(`magehand status` shows its deploy); try again with a longer --wait',
+               'unavailable': f'{url} answered HTTP {out.get("status")} for {a.wait}s: nothing listens on the mcp '
+                              'port on all addresses (uvicorn --host 0.0.0.0), or the pod isn\'t up (`magehand '
+                              'status`)',
+               'refused': f'{url} refused the exchanged token (HTTP {out.get("status")}): the server can\'t read its '
+                          'sign-in keys (its log says "MCP sign-in keys unreachable"), or its token check disagrees '
+                          f'with {client_id} (is it built from the guide\'s verifier? {MCP_SEE_TESTING})'}.get(kind) or (
+            f'{url}: HTTP {out.get("status")} {out.get("content_type") or ""}: {detail}' if out.get('status')
+            and out.get('status') >= 400 else f'{url}: {detail}')
+        mcp_failed(a, name, url, kind, why)
+    if a.action == 'tools':
+        if a.json:
+            print(json.dumps({'app': name, 'url': url, 'ok': True, 'tools': out['tools']}))
+            return
+        if not out['tools']:
+            print(f'magehand: {name}\'s dev MCP server lists no tools', file=sys.stderr)
+        width = max([len(t.get('name', '')) for t in out['tools']] + [0])
+        for tool in out['tools']:
+            summary = (tool.get('description') or '').strip().splitlines()
+            print(f'{tool.get("name", "?"):{width}}  {summary[0] if summary else ""}'.rstrip())
+        return
+    result = out['result']
+    failed = bool(result.get('isError'))
+    if a.json:
+        print(json.dumps({'app': name, 'url': url, 'ok': not failed, 'tool': a.tool, 'result': result}))
+        sys.exit(1 if failed else 0)
+    for item in result.get('content') or []:
+        print(item.get('text') if item.get('type') == 'text' else json.dumps(item))
+    if not result.get('content') and 'structuredContent' in result:
+        print(json.dumps(result['structuredContent'], indent=1))
+    if failed:
+        print(f'magehand: {a.tool} returned an error (isError): its text is above', file=sys.stderr)
+    sys.exit(1 if failed else 0)
 
 
 # --- guide and app --------------------------------------------------------------
@@ -5151,6 +5417,8 @@ def resolve_env(app, container=False):
             # The relay is in the cluster only: locally the app runs without mail, unless .magehand.env or the
             # shell supplies the values (an app must start without them, as it does with no bucket).
             continue
+        if kind == 'mcp':
+            fetched.setdefault(block, mcp_local_values(app))
         if kind == 'bucket' and block not in local:
             # No local object store running: keep a value supplied in .magehand.env or the shell,
             # and say how to get one when there is none (it is optional: a bucket is not needed to start).
@@ -5158,7 +5426,7 @@ def resolve_env(app, container=False):
                 print(f'magehand: {var}: bucket block {block} has no local object store; run `magehand dev up` '
                       '(or set the value in .magehand.env or your shell)', file=sys.stderr)
             continue
-        if block not in fetched:
+        if block not in fetched:  # (an mcp block's are set above)
             if kind == 'llm' and AGENT_TOKEN:
                 fetched[block] = agent_llm_connection(app, block)
             elif kind == 'llm':
@@ -5177,6 +5445,15 @@ def resolve_env(app, container=False):
             die(f'{var}: block {block} has no key {key!r} (keys: {", ".join(sorted(fetched[block]))})')
         env[var] = str(fetched[block][key])
     return env
+
+
+def mcp_local_values(app):
+    """An mcp block's values for a local run: dev's sign-in (its issuer and client id, its keys from authentik's
+    own host) and the server on this machine's mcp port as the resource, so a dev token is checked as in dev."""
+    port = next((p.get('containerPort') for p in app['container'].get('ports') or [] if p.get('name') == 'mcp'), 8080)
+    issuer = f'{AUTHENTIK}/application/o/{MCP_PREFIX}{app["name"]}-dev/'
+    return {'issuer': issuer, 'client_id': f'{MCP_PREFIX}{app["name"]}-dev',
+            'resource_url': f'http://localhost:{port}/mcp', 'jwks_url': f'{issuer}jwks/'}
 
 
 def railway_local_secrets(app, names, container):
@@ -5558,6 +5835,7 @@ BLOCK_KEYS = {
                         'path_style', 'url'],
                'key_options': {'url': 'access'}},   # url exists only for access: public (ENUM_OPTION_VALUES)
     'outbound-mail': {'keys': ['host', 'port', 'username', 'password', 'from', 'to']},
+    'mcp': {'keys': ['issuer', 'client_id', 'resource_url', 'jwks_url']},
 }
 # key_options naming an enumerated option: the value that makes the key exist (a boolean option needs true).
 ENUM_OPTION_VALUES = {'access': 'public'}
@@ -5784,10 +6062,28 @@ def env_findings(app, container, deployment_file, catalog):
     app's own, a block key exists with the block's options, and nothing is optional or bulk-mapped."""
     found = []
     for item in container.get('env') or []:
+        mapped = configmap_block(app, item)
+        if mapped:
+            block, kind, key = mapped
+            cm = item['valueFrom']['configMapKeyRef']
+            spec = block_spec(catalog, kind)
+            if cm.get('optional'):
+                found.append(finding('error', deployment_file, f'env {item.get("name")}: optional: true on a block key. '
+                                     'The pod would start without the value and keep that for its whole life; use a '
+                                     'plain configMapKeyRef (the pod waits until the block is ready)', 'blocks'))
+            if spec['keys'] and key not in spec['keys']:
+                found.append(finding('error', deployment_file, f'env {item.get("name")}: block {block} ({kind}) has no '
+                                     f'key {key!r}; keys: {", ".join(spec["keys"])}', 'mcp "Opting in"'))
+            continue
         ref = ((item.get('valueFrom') or {}).get('secretKeyRef')) or {}
         if not ref:
             continue
         var, secret, key = item.get('name'), ref.get('name'), ref.get('key')
+        svc = app['services'].get(secret)
+        if isinstance(svc, dict) and svc.get('type') in CONFIGMAP_BLOCKS:
+            found.append(finding('error', deployment_file, f'env {var}: block {secret} ({svc["type"]}) is a ConfigMap '
+                                 f'named {secret}, not a Secret: map it with configMapKeyRef', 'mcp "Opting in"'))
+            continue
         block, kind = block_of(app, secret)
         if not block and secret in app.get('provided', ()):
             continue  # the app's own ExternalSecret (guide: rules "Secrets")
@@ -5980,7 +6276,7 @@ def check_rendered(root, name):
         found += check_rollout_room(where, overlay, docs,
                                     {'queue': {'type': 'redis'}} if fetch else app_services(local))
         found += check_metrics_exposure(where, docs)
-        found += check_mcp_exposure(where, docs)
+        found += check_mcp_exposure(where, docs, None if fetch else app_services(local))
         lab, public = f'{namespace}.{LAB}', f'{namespace}.{domain}'
         for doc in docs:
             meta = doc.get('metadata') or {}
@@ -6081,16 +6377,29 @@ def check_metrics_exposure(where, docs):
 
 
 # An app's MCP port (homelab-apps docs/platform/mcp.md): a container port named `mcp`, carried by one Service named
-# `mcp` with only that port, which no Ingress routes to. Only LiteLLM's MCP gateway reaches it (the baseline
-# NetworkPolicy); the cluster's Kyverno sees names only, so numbers are compared here.
+# `mcp` with only that port. The mcp block's route (/mcp on the app's .lab host) is the only Ingress to it, made by
+# the platform, never by the app; the cluster's Kyverno sees names only, so numbers are compared here.
 MCP_SEE = 'mcp "Opting in"'
 
 
-def check_mcp_exposure(where, docs):
+def check_mcp_exposure(where, docs, blocks=None):
     """The `mcp` port on a rendered overlay: only Service `mcp` reaches it, that Service carries nothing else and
-    selects pods that have the port, no Ingress routes to it, and no fetch zone serves it. In dev, a warning for an
-    `mcp-callers` ExternalSecret: dev has no MCP callers, so it has nothing to read."""
+    selects pods that have the port, no Ingress of the app's routes to it, and no fetch zone serves it. With the
+    app's blocks (`services:`), an mcp block needs Service `mcp`, and a Service `mcp` without the block is served
+    only through LiteLLM's gateway, which is going (a warning). In dev, a warning for an `mcp-callers`
+    ExternalSecret: dev has no MCP callers, so it has nothing to read."""
     found, serving = [], []  # serving: (pod labels, mcp container port numbers)
+    requested = sorted(name for name, svc in (blocks or {}).items() if isinstance(svc, dict) and svc.get('type') == 'mcp')
+    has_service = any(doc.get('kind') == 'Service' and (doc.get('metadata') or {}).get('name') == 'mcp' for doc in docs)
+    if requested and not has_service:
+        found.append(finding('error', where, f'block {requested[0]} (mcp) is requested but there is no Service `mcp`: '
+                             "the block's /mcp route would reach nothing. Add the Service and the container port "
+                             'named `mcp`', MCP_SEE))
+    elif blocks is not None and has_service and not requested:
+        found.append(finding('warning', f'{where}: Service mcp', 'serves MCP without the mcp block, so only LiteLLM\'s '
+                             'gateway reaches it, and the gateway is being removed (homelab docs/plans/mcp-block.md): '
+                             'request `type: mcp` in deploy/app.yaml and check tokens with the guide\'s verifier',
+                             MCP_SEE))
     fetch, dev = f'/{FETCH_DIR}/' in f'{where}/', where.endswith('dev')
     for _doc, template in pod_templates(docs):
         ports = [port for c in (template.get('spec') or {}).get('containers') or [] for port in c.get('ports') or []]
@@ -6108,21 +6417,22 @@ def check_mcp_exposure(where, docs):
                         port.get('targetPort', port.get('port')) == 'mcp' or
                         any(port.get('targetPort', port.get('port')) in numbers for numbers in selected)]
             if fetch and (name == 'mcp' or reaching):
-                found.append(finding('error', f'{where}: Service {name}', 'a fetch zone can\'t serve MCP: LiteLLM '
-                                     'reaches only the app\'s own namespace; serve it from deploy/base', MCP_SEE))
+                found.append(finding('error', f'{where}: Service {name}', 'a fetch zone can\'t serve MCP: the mcp '
+                                     'block\'s route reaches only the app\'s own namespace; serve it from deploy/base',
+                                     MCP_SEE))
             elif name != 'mcp' and reaching:
                 found.append(finding('error', f'{where}: Service {name}',
                                      f'reaches the mcp port (port {reaching[0].get("port")} → '
                                      f'{reaching[0].get("targetPort", reaching[0].get("port"))}): the MCP port is '
-                                     'served only by its own Service named `mcp`, so it never gets a hostname. '
-                                     'Remove that port from this Service', MCP_SEE))
+                                     'served only by its own Service named `mcp`, which only the mcp block\'s '
+                                     '/mcp route reaches. Remove that port from this Service', MCP_SEE))
             elif name == 'mcp':
                 if len(ports) != 1 or ports[0].get('name') != 'mcp' or ports[0].get('targetPort') != 'mcp':
                     found.append(finding('error', f'{where}: Service mcp', 'carries exactly one port, named `mcp`, '
                                          'with targetPort `mcp` (the container port), and nothing else', MCP_SEE))
                 elif not selected:
                     found.append(finding('error', f'{where}: Service mcp', 'selects no pod with a container port '
-                                         'named `mcp`, so LiteLLM would reach nothing', MCP_SEE))
+                                         'named `mcp`, so /mcp would reach nothing', MCP_SEE))
         elif doc.get('kind') == 'ExternalSecret' and dev:
             spec = doc.get('spec') or {}
             keys = [((item.get('extract') or {}).get('key') or '') for item in spec.get('dataFrom') or []] + [
@@ -6139,8 +6449,9 @@ def check_mcp_exposure(where, docs):
                 for rule in spec.get('rules') or [] for path in (rule.get('http') or {}).get('paths') or []]
             if 'mcp' in backends:
                 found.append(finding('error', f'{where}: Ingress {meta.get("name", "?")}',
-                                     'routes to Service `mcp`: the MCP port is reached only through LiteLLM\'s '
-                                     'MCP gateway on the home network, never on a hostname', MCP_SEE))
+                                     'routes to Service `mcp`: the mcp block makes the only route to it (/mcp on the '
+                                     'app\'s .lab host, the token checked by the server); request the block instead',
+                                     MCP_SEE))
     return found
 
 
@@ -7090,6 +7401,8 @@ def check_code(root, app, catalog=None, host=None):
                                  f'{lib}: a scheduler in the '
                                  "app's process runs once per replica and stops when the pod restarts; run scheduled "
                                  'work as a CronJob (`magehand job add`)', RAILWAY_SEE if railway else JOB_SEE))
+    if app and not railway:
+        found += check_mcp_server(root, app)
     if railway and not reads_port and not re.search(r'\$\{?PORT\b', dockerfile_text(root)):
         found.append(finding('warning', 'Dockerfile', 'nothing reads PORT: Railway tells the server which port to '
                              'listen on in $PORT (read it, with a default for local runs)', RAILWAY_SEE))
@@ -7097,6 +7410,83 @@ def check_code(root, app, catalog=None, host=None):
         found.append(finding('warning', 'code', f'no {RAILWAY_HEALTH} in the code: Railway\'s health check '
                              f'asks for it before a deploy takes traffic (and the post-deploy probe reads it); serve '
                              f'200 there', RAILWAY_SEE))
+    return found
+
+
+# The verifier an app's MCP server is built from (homelab-apps docs/platform/mcp.md, "The verifier"): the guide's copy,
+# which the platform tests against the SDK, kept unchanged in the app as lab_mcp_auth.py.
+MCP_VERIFIER = 'lab_mcp_auth.py'
+MCP_VERIFIER_SEE = 'mcp "The verifier"'
+MCP_GUIDE_COPY = re.compile(r'```python\n# lab_mcp_auth\.py\n(.*?)```', re.DOTALL)
+MCP_SERVERS = ('MCPServer', 'FastMCP')
+
+
+def mcp_guide_verifier():
+    """The guide's lab_mcp_auth.py (homelab-apps docs/platform/mcp.md, read as catalog.yaml is), or None."""
+    match = MCP_GUIDE_COPY.search(github_file(APPS_REPO, 'docs/platform/mcp.md', required=False) or '')
+    return match.group(1) if match else None
+
+
+def called(node):
+    """The name a call calls (`f(...)`, `m.f(...)`), or None."""
+    func = node.func if isinstance(node, ast.Call) else None
+    return func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+
+
+def check_mcp_server(root, app):
+    """An app with an mcp block serves /mcp without forward auth in front: its server is the only check. So it
+    must carry the guide's verifier unchanged and build its MCPServer from lab_mcp_auth() with that verifier; and
+    the test signer (LocalSigner, or lab_mcp_auth's keys=) never runs outside tests."""
+    blocks = sorted(n for n, svc in app['services'].items() if isinstance(svc, dict) and svc.get('type') == 'mcp')
+    if not blocks:
+        return []
+    found, verifier, built = [], None, False
+    for rel, path in code_files(root):
+        if rel.suffix != '.py' or rel.name == 'conftest.py':
+            continue
+        try:
+            text = path.read_text(errors='replace')
+            tree = ast.parse(text)
+        except (OSError, SyntaxError, ValueError):
+            continue
+        defined = {n.name for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef))}
+        if {'LabTokenVerifier', 'lab_mcp_auth', 'LocalSigner'} <= defined:
+            verifier = verifier or (rel, tree)
+            continue
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
+        servers = [n for n in calls if called(n) in MCP_SERVERS]
+        if any(called(n) == 'lab_mcp_auth' for n in calls) and any(
+                k.arg == 'token_verifier' for n in servers for k in n.keywords):
+            built = True
+        for node in calls:
+            if called(node) == 'LocalSigner' or (called(node) == 'lab_mcp_auth' and (len(node.args) > 1 or any(
+                    k.arg == 'keys' or k.arg is None for k in node.keywords))):
+                found.append(finding('error', f'{rel}:{node.lineno}', 'the test signer outside tests: a server '
+                                     'checking tokens with LocalSigner (or lab_mcp_auth\'s keys=) accepts tokens '
+                                     'anyone can sign. Only tests pass keys; the server calls lab_mcp_auth()',
+                                     MCP_VERIFIER_SEE))
+    at = f'{DEPLOY}/app.yaml'
+    if verifier is None:
+        return found + [finding('error', at, f'block {blocks[0]} (mcp): no {MCP_VERIFIER} in the code. /mcp has no '
+                                'forward auth in front, so the server checks every token: copy the guide\'s verifier '
+                                'unchanged and build the MCPServer from lab_mcp_auth()', MCP_VERIFIER_SEE)]
+    guide = mcp_guide_verifier()
+    if guide is None and CHECK_STRICT:
+        found.append(finding('error', at, "couldn't read the guide's verifier (homelab-apps docs/platform/mcp.md, its "
+                             f'`# {MCP_VERIFIER}` block) to compare the copy with (--strict: every rule must run)',
+                             MCP_VERIFIER_SEE))
+    try:
+        same = guide is None or ast.dump(ast.parse(guide)) == ast.dump(verifier[1])
+    except SyntaxError:
+        same = True  # the guide's own copy is broken: the platform's tests catch that, not this app's check
+    if not same:
+        found.append(finding('error', str(verifier[0]), 'differs from the guide\'s verifier (the copy the platform '
+                             'tests against the SDK): copy it again, unchanged (formatting and comments may differ)',
+                             MCP_VERIFIER_SEE))
+    if not built:
+        found.append(finding('error', at, f'block {blocks[0]} (mcp): no MCPServer built from lab_mcp_auth(): pass its '
+                             'AuthSettings and verifier, MCPServer(..., auth=auth, token_verifier=verifier), so the '
+                             'SDK refuses every call without a valid token', MCP_VERIFIER_SEE))
     return found
 
 
@@ -8022,27 +8412,7 @@ def python_for_pre_commit():
 def pre_commit_bin(quality):
     """pre-commit, installed from the config's hash-locked requirements into a venv of its own in the cache (one
     per requirements file)."""
-    req = quality / 'pre-commit-requirements.txt'
-    venv = CACHE / 'pre-commit' / hashlib.sha256(req.read_bytes()).hexdigest()[:16]
-    exe = venv / 'bin' / 'pre-commit'
-    if exe.is_file():
-        return exe
-    maker = python_for_pre_commit()
-    if maker is None:
-        die("the platform's checks run pre-commit, which needs Python 3.10 or newer: `brew install uv` "
-            '(magehand makes its venv with it)')
-    print('magehand: installing pre-commit (hash-locked, once)', file=sys.stderr)
-    shutil.rmtree(venv, ignore_errors=True)
-    steps = ([['uv', 'venv', '-q', '--python', '3.12', str(venv)],
-              ['uv', 'pip', 'install', '-q', '--python', str(venv / 'bin' / 'python'), '--require-hashes', '--no-deps',
-               '-r', str(req)]] if maker == 'uv' else
-             [[maker, '-m', 'venv', str(venv)],
-              [str(venv / 'bin' / 'pip'), 'install', '-q', '--require-hashes', '--no-deps', '-r', str(req)]])
-    for step in steps:
-        if run_to(step, sys.stderr) != 0:
-            shutil.rmtree(venv, ignore_errors=True)
-            die(f'could not install pre-commit ({" ".join(step[:3])} failed)')
-    return exe
+    return locked_venv(quality / 'pre-commit-requirements.txt', 'pre-commit', 'pre-commit') / 'bin' / 'pre-commit'
 
 
 def ensure_eslint(quality, top):
@@ -12251,7 +12621,7 @@ def cmd_host(a):
 # The root help groups commands by task, most used first (each line from the
 # command's short help).
 GROUPS = (('start an app', ('new', 'icon', 'host')),
-          ('learn the platform and check an app', ('guide', 'app', 'status', 'check', 'verify', 'api', 'llm')),
+          ('learn the platform and check an app', ('guide', 'app', 'status', 'check', 'verify', 'api', 'mcp', 'llm')),
           ('ship an app', ('spec', 'pr', 'release', 'job', 'fetch')),
           ('run an app locally', ('run', 'dev', 'bucket', 'runtime', 'login')),
           ('this machine', ('setup', 'doctor', 'hooks', 'upgrade')))
@@ -12260,7 +12630,7 @@ GROUPS = (('start an app', ('new', 'icon', 'host')),
 PLUMBING = ('update-agents', 'rules', 'skill', 'version', 'help')
 # Commands whose output is the result itself (data, or your own command's output): no `next:` line. Every
 # other command ends its human output with next_line() and puts "next" in its --json.
-NO_NEXT = ('guide', 'run', 'bucket', 'runtime', 'login', 'api', 'skill', 'version', 'help')
+NO_NEXT = ('guide', 'run', 'bucket', 'runtime', 'login', 'api', 'mcp', 'skill', 'version', 'help')
 SHORT = {}
 
 
@@ -12699,6 +13069,28 @@ def build_parser():
     p.add_argument('-d', '--data', metavar='DATA', help='request body: text, @FILE or @- for stdin')
     p.add_argument('-H', '--header', action='append', metavar='"NAME: VALUE"', help='an extra header (repeatable)')
     p.add_argument('--wait', type=int, default=120, metavar='SECONDS',
+                   help='how long to wait for a sleeping dev app (default: %(default)s)')
+    json_option(p)
+    p = command('mcp', cmd_mcp, "list or call a dev app's MCP tools, as a lab agent",
+                "list or call the tools of the app's dev MCP server (`magehand guide mcp`) on the official MCP\n"
+                "SDK's client, as a lab agent",
+                'The agent\'s own dev token (MAGEHAND_AGENT_TOKEN) is exchanged at authentik for one for the\n'
+                'server\'s sign-in, mcp-APP-dev (RFC 8693); the server sees the agent as the caller. A sleeping dev\n'
+                'answers with its waiting page until it is up: the call is retried for --wait seconds.\n'
+                'Results go to stdout (a call: its text content; --json: the whole result); exit 1 when the call\n'
+                'fails or the tool returns an error (isError). Dev only, home network (or the VM). The owner calls\n'
+                "a dev server through Claude Code's /mcp, with it in .mcp.json (`magehand guide mcp Connecting`).\n\n"
+                'examples:\n  magehand mcp tools\n  magehand mcp -a designer tools --json\n'
+                "  magehand mcp call find '{\"query\": \"lamp\"}'\n"
+                '  magehand mcp -a designer call projects --json\n'
+                '  magehand mcp call save @args.json')
+    p.add_argument('action', choices=('tools', 'call'), metavar='tools|call',
+                   help='tools: list the tools; call: call one')
+    p.add_argument('tool', nargs='?', metavar='TOOL', help='with call: the tool')
+    p.add_argument('arguments', nargs='?', metavar='ARGS',
+                   help="with call: the tool's arguments, a JSON object: text, @FILE or @- for stdin (default: {})")
+    app_option(p, positional=False)
+    p.add_argument('--wait', type=int, default=MCP_WAIT, metavar='SECONDS',
                    help='how long to wait for a sleeping dev app (default: %(default)s)')
     json_option(p)
     p = command('dev', cmd_dev, 'local postgres/redis/bucket blocks: up, down, status', "start, stop or show local containers for the app's postgres/redis/bucket blocks",
