@@ -6277,6 +6277,7 @@ def check_rendered(root, name):
                                     {'queue': {'type': 'redis'}} if fetch else app_services(local))
         found += check_metrics_exposure(where, docs)
         found += check_mcp_exposure(where, docs, None if fetch else app_services(local))
+        found += check_optional_secret_env(where, docs)
         lab, public = f'{namespace}.{LAB}', f'{namespace}.{domain}'
         for doc in docs:
             meta = doc.get('metadata') or {}
@@ -6452,6 +6453,39 @@ def check_mcp_exposure(where, docs, blocks=None):
                                      'routes to Service `mcp`: the mcp block makes the only route to it (/mcp on the '
                                      'app\'s .lab host, the token checked by the server); request the block instead',
                                      MCP_SEE))
+    return found
+
+
+def check_optional_secret_env(where, docs):
+    """An env var from a Secret that the rendered overlay's own ExternalSecret makes, marked optional (env's
+    secretKeyRef, or envFrom's secretRef): env is fixed when the container starts, and Argo CD applies the
+    ExternalSecret and the Deployment in one sync, so the pod can start before the Secret exists (designer-service#45
+    and #87: the pod started at :52, the Secret at :53). The pod then runs without the value until something restarts it. A warning:
+    the sync usually wins the race. The fix, a volume of that Secret with optional: true, is updated in the running
+    pod once the Secret exists, and is never reported."""
+    made = {}  # Secret name: the ExternalSecret that makes it
+    for doc in docs:
+        if doc.get('kind') == 'ExternalSecret':
+            meta = doc.get('metadata') or {}
+            target = ((doc.get('spec') or {}).get('target') or {}).get('name') or meta.get('name')
+            made[target] = meta.get('name', '?')
+    found = []
+    for doc, template in pod_templates(docs) if made else ():
+        spec = template.get('spec') or {}
+        label = f'{where}: {doc.get("kind")} {(doc.get("metadata") or {}).get("name", "?")}'
+        for container in (spec.get('initContainers') or []) + (spec.get('containers') or []):
+            refs = [(f'env {item.get("name")}', ((item.get('valueFrom') or {}).get('secretKeyRef')) or {})
+                    for item in container.get('env') or [] if isinstance(item, dict)]
+            refs += [('envFrom', source.get('secretRef') or {})
+                     for source in container.get('envFrom') or [] if isinstance(source, dict)]
+            for what, ref in refs:
+                if ref.get('optional') is True and ref.get('name') in made:
+                    found.append(finding('warning', label, f'container {container.get("name")}: {what} reads Secret '
+                                         f'{ref["name"]} (made by ExternalSecret {made[ref["name"]]}) with optional: '
+                                         'true. Env is fixed when the container starts, so a pod that starts before '
+                                         'the ExternalSecret syncs runs without the value until it restarts: mount '
+                                         'the Secret as a volume with optional: true and read the file when the '
+                                         'value is needed', 'rules "Secrets"'))
     return found
 
 

@@ -2010,6 +2010,173 @@ class AppMcpChecks(unittest.TestCase):
         self.assertEqual([(lvl, w) for lvl, w, _ in found], [('error', 'deploy/dev: Ingress demo')])
 
 
+class OptionalSecretEnv(unittest.TestCase):
+    """An env var from the app's own ExternalSecret marked optional: fixed when the container starts, so a pod that
+    starts before the Secret syncs never sees it (designer-service#45, #87). Shaped as `kubectl kustomize` renders
+    designer-service's dev overlay, whose inline patch adds MESHY_API_KEY and whose ExternalSecret makes `meshy`."""
+
+    # deploy/dev rendered: base's Deployment with the overlay's patch merged in, and the overlay's ExternalSecret.
+    DEV = """\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: designer
+  namespace: designer-dev
+spec:
+  template:
+    spec:
+      containers:
+      - env:
+        - name: APPROVER_GROUPS
+          value: homelab-admins|homelab-agents
+        - name: MESHY_API_KEY
+          valueFrom:
+            secretKeyRef:
+              key: MESHY_API_KEY
+              name: meshy
+              optional: true
+        - name: CAD_QUEUE_FILE
+          value: /var/run/fetch-queue/uri
+        image: ghcr.io/davidlarrimore/homelab-apps/designer
+        name: app
+        volumeMounts:
+        - mountPath: /var/run/fetch-queue
+          name: fetch-queue
+          readOnly: true
+      volumes:
+      - name: fetch-queue
+        secret:
+          items:
+          - key: uri
+            path: uri
+          optional: true
+          secretName: fetch-queue
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: meshy
+  namespace: designer-dev
+spec:
+  data:
+  - remoteRef:
+      key: designer-dev/meshy
+      property: MESHY_API_KEY
+    secretKey: MESHY_API_KEY
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: openbao
+  target:
+    name: meshy
+"""
+
+    @staticmethod
+    def docs(text):
+        return [d for d in magehand.yaml.safe_load_all(text) if isinstance(d, dict)]
+
+    def found(self, docs, where='deploy/dev'):
+        return [(f['level'], f['where'], f['text']) for f in magehand.check_optional_secret_env(where, docs)]
+
+    def test_an_overlay_patch_with_an_optional_key_of_its_own_external_secret_warns(self):
+        [(level, where, text)] = self.found(self.docs(self.DEV))
+        self.assertEqual((level, where), ('warning', 'deploy/dev: Deployment designer'))
+        self.assertIn('container app: env MESHY_API_KEY reads Secret meshy (made by ExternalSecret meshy)', text)
+        self.assertIn('mount the Secret as a volume with optional: true', text)
+
+    def test_the_fix_a_mounted_optional_volume_is_clean(self):
+        fixed = self.DEV.replace("""\
+        - name: MESHY_API_KEY
+          valueFrom:
+            secretKeyRef:
+              key: MESHY_API_KEY
+              name: meshy
+              optional: true
+""", """\
+        - name: MESHY_API_KEY_FILE
+          value: /var/run/meshy/MESHY_API_KEY
+""").replace("""\
+      volumes:
+""", """\
+      volumes:
+      - name: meshy
+        secret:
+          optional: true
+          secretName: meshy
+""")
+        self.assertNotIn('secretKeyRef', fixed)
+        self.assertEqual(self.found(self.docs(fixed)), [])
+
+    def test_a_base_deployment_and_its_external_secret_in_base(self):
+        # A CronJob in base, an envFrom and an init container: each is fixed at start the same way.
+        base = self.docs("""\
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly
+spec:
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          initContainers:
+          - name: wait
+            envFrom:
+            - secretRef:
+                name: provider-key
+                optional: true
+          containers:
+          - name: job
+            env:
+            - name: PROVIDER_KEY
+              valueFrom:
+                secretKeyRef: {name: provider-key, key: token, optional: true}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: provider
+spec:
+  target: {name: provider-key}
+""")
+        found = self.found(base, 'deploy/prod')
+        self.assertEqual([(lvl, w) for lvl, w, _ in found], [('warning', 'deploy/prod: CronJob nightly')] * 2)
+        self.assertIn('container wait: envFrom reads Secret provider-key (made by ExternalSecret provider)', found[0][2])
+        self.assertIn('container job: env PROVIDER_KEY', found[1][2])
+
+    def test_only_optional_keys_of_the_overlays_own_external_secrets(self):
+        deployment, secret = self.docs(self.DEV)
+        # not optional: the pod waits for the Secret (env_findings covers a Secret nothing makes)
+        required = self.DEV.replace('              optional: true\n', '')
+        self.assertEqual(self.found(self.docs(required)), [])
+        # no ExternalSecret makes it here (a block's Secret: env_findings' own rule)
+        self.assertEqual(self.found([deployment]), [])
+        # a plain Secret in the manifests is applied before the Deployment: no race
+        self.assertEqual(self.found([deployment, {'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': 'meshy'}}]),
+                         [])
+        # the ExternalSecret's target name is what the pod reads, not its own name
+        renamed = dict(secret, metadata={'name': 'meshy-key'})
+        self.assertEqual(self.found([deployment, renamed])[0][2].count('made by ExternalSecret meshy-key'), 1)
+        other = dict(secret, spec={'target': {'name': 'other'}})
+        self.assertEqual(self.found([deployment, other]), [])
+
+    def test_check_rendered_runs_it_on_each_overlay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = deploy_repo(tmp)
+            (root / 'deploy/prod').mkdir()
+            (root / 'deploy/prod/kustomization.yaml').write_text('namespace: demo\nresources: [../base]\n')
+            dev = [dict(d, metadata=dict(d['metadata'], namespace='demo-dev')) for d in self.docs(self.DEV)]
+            prod = [dict(d, metadata=dict(d['metadata'], namespace='demo')) for d in self.docs(self.DEV)]
+            answers = {'dev': dev, 'prod': prod}
+            with mock.patch.object(magehand, 'render_overlay', lambda local, overlay: (answers[overlay], None)), \
+                    mock.patch.object(magehand, 'check_admission', lambda name, rendered: ([], [])), \
+                    mock.patch.object(magehand, 'check_schemas', lambda rendered: ([], [])):
+                found, _ = magehand.check_rendered(root, 'demo')
+        self.assertEqual([(f['level'], f['where'], f['see']) for f in found if 'MESHY_API_KEY' in f['text']],
+                         [('warning', 'deploy/dev: Deployment designer', 'rules "Secrets"'),
+                          ('warning', 'deploy/prod: Deployment designer', 'rules "Secrets"')])
+
+
 class AppMetricsChecks(unittest.TestCase):
     """The metrics opt-in on rendered manifests, and identity-like metric label names in code."""
 
