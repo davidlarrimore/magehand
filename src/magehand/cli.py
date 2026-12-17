@@ -8454,6 +8454,8 @@ def cmd_rules(a):
     if not top or not is_app_checkout(top):
         die(not_an_app(top or a.code))
     state, problem = sync_workflow(top, write=not a.check)
+    if not a.check and not a.json:   # by hand (the session hook's --json run syncs separately, in the background)
+        refresh_agents(top)   # the rest of the coding agents' setup: a fresh clone's Codex needs its skills too
     path = top / WORKFLOW_FILE
     behind = state in ('missing', 'stale')
     step = '`magehand rules`' if behind else None  # a problem's message names its own fix
@@ -9510,7 +9512,9 @@ def exclude_skills(top, names):
         first = lines.index(start)
         last = first + lines[first:].index(end)
         lines = lines[:first] + lines[last + 1:]
-    block = [start, *(f'/{AGENTS_SKILLS}/{name}/' for name in sorted(names)), end] if names else []
+    # A copy in progress (replace_dir's .NAME.* folders) is covered too, so an interrupted run leaves nothing to commit.
+    block = ([start, f'/{AGENTS_SKILLS}/.*/', *(f'/{AGENTS_SKILLS}/{name}/' for name in sorted(names)), end]
+             if names else [])
     if not path.is_file() and not block:
         return
     text = '\n'.join(lines + block) + ('\n' if lines or block else '')
@@ -9525,6 +9529,9 @@ def sync_skill_folders(top, skills, write):
     for a skill no longer in the kind is removed. With write=False nothing changes: 'stale' lists what would."""
     base = pathlib.Path(top) / AGENTS_SKILLS
     found = {key: [] for key in ('written', 'current', 'removed', 'stale', 'foreign')}
+    if write:   # first, so a folder being written never shows as untracked
+        exclude_skills(top, [name for name in skills
+                             if (base / name / DESIGN_MARKER).is_file() or not (base / name).exists()])
     for name, (files, pin) in sorted(skills.items()):
         target = base / name
         marker = target / DESIGN_MARKER
@@ -9608,8 +9615,21 @@ def sync_claude_plugin(top, plugin, quiet):
 def sync_agents(top, write=True, quiet=False, workflow=True):
     """The checkout's coding-agent setup brought to its kind. A dict: kind, skills (sync_skill_folders's lists),
     workflow (its state; not with workflow=False, when the caller refreshed it), claude (what happened), problems;
-    kind None outside a managed checkout."""
-    top = pathlib.Path(top)
+    kind None outside a managed checkout. One run at a time on a machine (the cache and a checkout's folders are
+    shared): a quiet run skips while another holds the lock, one by hand waits for it."""
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with open(CACHE / 'agents.lock', 'w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if quiet else 0))
+        except BlockingIOError:
+            return {'kind': project_kind(top)[0], 'skills': {}, 'workflow': None, 'claude': None, 'problems': []}
+        try:
+            return sync_agents_locked(pathlib.Path(top), write, quiet, workflow)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def sync_agents_locked(top, write, quiet, workflow):
     kind, why = project_kind(top)
     result = {'kind': kind, 'skills': {}, 'workflow': None, 'claude': None, 'problems': []}
     if kind is None:
@@ -9636,8 +9656,12 @@ def sync_agents(top, write=True, quiet=False, workflow=True):
             problems.append(problem)
     enabled, failed = project_settings_problems(top, profile)
     problems += failed
-    if enabled and write:
+    if enabled and write and not failed:   # a wrong settings file is fixed in a PR first: an install could edit it
+        settings = top / '.claude' / 'settings.json'
+        before = settings.read_bytes()
         result['claude'], problem = sync_claude_plugin(top, profile['plugin'], quiet)
+        if settings.read_bytes() != before:   # Claude Code rewrote the committed file: put it back
+            settings.write_bytes(before)
         if problem:
             problems.append(problem)
     elif not enabled and not profile['off']:

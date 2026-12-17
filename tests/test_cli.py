@@ -11524,6 +11524,41 @@ class AgentsSync(unittest.TestCase):
                 REFRESH_AGENTS(top)
             self.assertEqual(len(err.getvalue().splitlines()), expect, err.getvalue())
 
+    def test_a_committed_settings_file_is_never_left_changed(self):
+        top = self.designer()
+        before = (top / '.claude/settings.json').read_bytes()
+
+        def rewriting(*args, cwd=None):   # as Claude Code might: re-serialise the project's settings on install
+            if args[0] == 'install':
+                (top / '.claude/settings.json').write_text(json.dumps(self.DESIGNER_SETTINGS, indent=4))
+            return 0, ([] if args == ('list',) else {'outcome': 'ok'})
+        with mock.patch.object(magehand, 'run_claude', rewriting):
+            magehand.sync_agents(top)
+        self.assertEqual((top / '.claude/settings.json').read_bytes(), before)
+        self.assertEqual(self.status(top), '')
+
+    def test_a_wrong_settings_file_gets_no_install(self):
+        settings = json.loads(json.dumps(self.DESIGNER_SETTINGS))
+        del settings['extraKnownMarketplaces']
+        magehand.sync_agents(self.designer(settings))
+        self.assertEqual(self.claude, [])
+
+    def test_an_interrupted_copy_is_out_of_git_too(self):
+        top = self.designer()
+        magehand.sync_agents(top)
+        (top / '.agents/skills/.designer-assets.abc123').mkdir()
+        (top / '.agents/skills/.designer-assets.abc123/SKILL.md').write_text('half')
+        self.assertEqual(self.status(top), '')
+
+    def test_a_quiet_run_skips_while_another_holds_the_lock(self):
+        top = self.designer()
+        magehand.CACHE.mkdir(parents=True)
+        with open(magehand.CACHE / 'agents.lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = magehand.sync_agents(top, quiet=True)
+        self.assertEqual((result['kind'], result['skills']), ('designer', {}))
+        self.assertFalse((top / '.agents').exists())
+
     def test_the_vm_sets_up_its_own_agents(self):
         top = self.designer()
         with mock.patch.object(magehand, 'install_method', lambda *a: 'managed'):

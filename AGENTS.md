@@ -24,8 +24,9 @@
   Claude Code session hook runs the same quietly in the background (`skill
   --refresh`) at most every 6 hours. A managed copy (the VM) installs no plugin
   and only copies the skills as files, for Claude Code and Codex.
-  `agents sync` (and, quietly, `status`, `check`, `verify`, `new` and the
-  session hook, asking GitHub at most every 6 hours) sets up one checkout by
+  `agents sync` (and, quietly, `status`, `check`, `verify`, `new` and `rules`
+  in an app, and the session hook in an app or a Designer project, asking
+  GitHub at most every 6 hours) sets up one checkout by
   its kind (homelab#1422): it reads the kind's plugin from homelab-apps into
   `~/.cache/magehand/agents`, copies its skills (and an app's pinned design
   skills) into the checkout's `.agents/skills/` with a block in the clone's
@@ -34,7 +35,8 @@
   --scope project` or `update` for it in that checkout. It never writes a
   committed file. How each tool reads a project: `docs/coding-agent-files.md`;
   read it before changing what magehand writes for coding agents.
-  `setup`, `upgrade` and `skill --install` download the pinned design skills
+  `setup`, `upgrade`, `skill --install` and `agents sync` (an app's, into
+  its own cache) download the pinned design skills
   (homelab#832) from GitHub: Impeccable's release zip
   (`github.com/pbakaus/impeccable/releases`, served from GitHub's release
   storage) and frontend-design's files at a pinned commit of

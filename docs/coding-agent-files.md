@@ -141,7 +141,10 @@ The one folder three of them share is **`.agents/skills/`** (Codex, agy, opencod
 
 - **Codex, Antigravity, opencode:** the kind's skills, copied into `.agents/skills/` (the one folder all three read),
   generated and kept out of Git by a block in the clone's `.git/info/exclude`. Codex takes them from there only: magehand
-  no longer copies skills into `~/.codex/skills` on a laptop, so they load in this repo and once.
+  no longer copies skills into `~/.codex/skills` on a laptop, so they load in this repo and once. opencode also reads
+  `~/.claude/skills`, so in an app it sees Impeccable and frontend-design twice until the machine-wide Claude copies go
+  (homelab#1422 step 5). Impeccable's `.agents/skills` copy is the one its release writes for Codex (`$impeccable`, its
+  Codex agent files); Antigravity and opencode use it as a plain skill. Its hooks are not installed (homelab#832).
 - **Claude Code:** the kind's plugin, installed (`--scope project`) and updated where the repo's committed
   `.claude/settings.json` enables it. An app whose settings don't yet keeps the machine's `homelab-dev`.
 - **Instructions:** every tool reads `AGENTS.md`, which tells agents to read `.magehand/workflow.md` (an app's; Claude
