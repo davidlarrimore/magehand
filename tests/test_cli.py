@@ -4409,17 +4409,20 @@ class ProjectKind(unittest.TestCase):
             self.assertIn("pass an app's name", str(caught.exception.code))
 
     def test_new_never_makes_a_designer_project_an_app(self):
-        gh = mock.Mock(return_value=(0, 'true false', ''))
+        calls = []
+
+        def gh(*args, **kw):
+            calls.append(args[:2])
+            return (0, 'kind: designer\n', '') if args[1].endswith('/contents/magehand.yaml') else (0, 'true false', '')
         with mock.patch.object(magehand, 'gh_cli', gh), \
                 mock.patch.object(magehand, 'host_entry', lambda app: {'listed': False, 'host': 'lab', 'moving_to': None}), \
-                mock.patch.object(magehand, 'github_file', lambda repo, path, required=True, ref='main':
-                                  'kind: designer\n' if path == 'magehand.yaml' else None), \
                 mock.patch.object(magehand, 'wait_for_template', side_effect=AssertionError('went on')):
             with self.assertRaises(SystemExit) as caught:
                 magehand.main(['new', 'designer-demo', '--no-clone'])
         self.assertIn('is a Designer project', str(caught.exception.code))
         self.assertIn('nothing was changed', str(caught.exception.code))
-        self.assertEqual([c.args[:2] for c in gh.call_args_list], [('api', 'repos/davidlarrimore/designer-demo')])
+        self.assertEqual(calls, [('api', 'repos/davidlarrimore/designer-demo'),  # read only: nothing created
+                                 ('api', 'repos/davidlarrimore/designer-demo/contents/magehand.yaml')])
 
     def test_the_session_hook_leaves_a_designer_project_alone(self):
         self.write('magehand.yaml', 'kind: designer\n')

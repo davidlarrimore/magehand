@@ -4727,8 +4727,9 @@ def cmd_new(a):
         if archived:  # how an app is retired: magehand leaves it alone
             die(f'{repo} is archived (a retired app), so magehand changes nothing on it. To work on it again, '
                 f'unarchive it (`gh repo unarchive {repo}`) and run `magehand new` again')
-        declared = github_file(repo, PROJECT_FILE, required=False)
-        if declared and project_text_kind(declared) == 'designer':
+        code, declared, _ = gh_cli('api', f'repos/{repo}/contents/{PROJECT_FILE}', '-H',
+                                   'Accept: application/vnd.github.raw')  # like every other read here: gh's login
+        if code == 0 and declared.strip() and project_text_kind(declared) == 'designer':
             die(f'{repo} is a Designer project ({PROJECT_FILE} says `kind: designer`), not an app: `magehand new` '
                 'sets up apps, so nothing was changed')
         print(f'{repo}: exists' + ('' if private else
