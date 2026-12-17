@@ -4193,6 +4193,24 @@ PROJECT_FILE = 'magehand.yaml'
 PROJECT_KINDS = ('app', 'designer')
 DESIGNER_FILE = 'designer.yaml'
 PROJECT_SEE = 'recipes "Say what kind of project this is"'
+# An app's committed .claude/settings.json (homelab-app-template's): homelab-dev for Claude Code in this repo only
+# (homelab#1422 step 5). As `claude plugin install --scope project` formats it, so an install leaves it unchanged.
+APP_SETTINGS_TEXT = """{
+  "extraKnownMarketplaces": {
+    "homelab": {
+      "source": {
+        "source": "github",
+        "repo": "davidlarrimore/homelab-apps",
+        "sparsePaths": [".claude-plugin", "plugins"]
+      },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": {
+    "homelab-dev@homelab": true
+  }
+}
+"""
 PROJECT_TEXT = {
     'app': ('# What kind of project this repo is, for magehand and the coding agents it sets up (`magehand guide\n'
             '# recipes "Say what kind of project this is"`). Keep it.\nkind: app\n'),
@@ -4203,6 +4221,7 @@ PROJECT_TEXT = {
 
 SCAFFOLD_FILES = {
     'magehand.yaml': PROJECT_TEXT['app'],
+    '.claude/settings.json': APP_SETTINGS_TEXT.replace('{', '{{').replace('}', '}}'),   # a format template
     'Dockerfile': """\
 FROM {python} AS base
 WORKDIR /app
@@ -4471,8 +4490,8 @@ SCAFFOLD_BASE = tuple(f for f in SCAFFOLD_FILES if f.startswith('deploy/base/'))
 # headers (nothing sets them on Railway) and listens on $PORT, deploy/app.yaml with env:, the post-deploy probe, and
 # no Kubernetes files. Nothing in it keeps a sleeping dev awake: no database pool, nothing on a timer.
 RAILWAY_SCAFFOLD_FILES = dict(
-    {rel: SCAFFOLD_FILES[rel] for rel in ('magehand.yaml', 'Dockerfile', '.dockerignore', 'requirements-test.txt',
-                                          '.coveragerc')},
+    {rel: SCAFFOLD_FILES[rel] for rel in ('magehand.yaml', '.claude/settings.json', 'Dockerfile', '.dockerignore',
+                                          'requirements-test.txt', '.coveragerc')},
     **{
         'app.py': '''\
 """{app}: a starting point written by `magehand new --host railway`. Replace it freely; keep /healthz (Railway's
@@ -7723,13 +7742,23 @@ def not_an_app(root):
 
 
 def check_project_file(root):
-    """check's finding on magehand.yaml: an error when it can't be read or names no kind this magehand knows.
-    A missing one is no finding yet: the app repos get theirs in one migration (homelab#1422 step 5), not in
-    whatever feature PR an agent is on. (check refuses a Designer project.)"""
+    """check's findings on the files that say what a checkout is for its coding agents: magehand.yaml (an error
+    when it can't be read or names no kind this magehand knows; a warning when missing) and an app's committed
+    .claude/settings.json (a warning when it doesn't turn homelab-dev on, or declares the marketplace unlike
+    magehand: nothing machine-wide gives Claude Code the skills since homelab#1422 step 5). (check refuses a
+    Designer project.)"""
     kind, how = project_kind(root)
     if kind is None and how:
         return [finding('error', PROJECT_FILE, how, PROJECT_SEE)]
-    return []
+    found = []
+    if how == 'inferred':
+        found.append(finding('warning', PROJECT_FILE, 'missing: add homelab-app-template\'s (`kind: app`), so magehand '
+                             'and the coding agents know what this repo is', PROJECT_SEE))
+    if kind == 'app':
+        _, problems = project_settings_problems(root, PROFILES['app'])
+        found += [finding('warning', '.claude/settings.json', problem.split(': ', 1)[1], PROJECT_SEE)
+                  for problem in problems]
+    return found
 
 
 def note_project_file(root=None):
@@ -9050,26 +9079,31 @@ def codex_dir():
 
 
 def skill_dirs():
-    """Where magehand writes skills machine-wide: Claude Code's skills folder, and on a managed copy (OpenClaw's VM)
-    Codex's too, if it is installed. On a laptop Codex gets its skills per checkout, from `agents sync`
-    (homelab#1422): ~/.codex/skills would load them in every repo, and twice beside a checkout's own."""
-    dirs = [claude_dir() / 'skills']
-    if install_method() == 'managed' and codex_dir().is_dir():
-        dirs.append(codex_dir() / 'skills')
-    return dirs
-
-
-def remove_codex_copies():
-    """On a laptop, remove the skill folders an older magehand copied into Codex's skills folder (each carries
-    magehand's marker; a folder without it is someone else's and stays): `agents sync` now writes them per
-    checkout. Returns the paths removed."""
-    base = codex_dir() / 'skills'
-    if install_method() == 'managed' or not base.is_dir():
+    """Where magehand writes skills machine-wide: only on a managed copy (OpenClaw's VM), Claude Code's skills folder
+    and Codex's, if it is installed. A laptop gets every skill per checkout, from `agents sync` (homelab#1422): a
+    machine-wide copy loads in every repo, the platform's and Designer projects' too."""
+    if install_method() != 'managed':
         return []
+    return [claude_dir() / 'skills', *((codex_dir() / 'skills',) if codex_dir().is_dir() else ())]
+
+
+def machine_copies():
+    """The folders an older magehand wrote machine-wide on a laptop (each carries its marker; a folder without it is
+    someone else's and stays): the skills in Claude Code's and Codex's skills folders, Impeccable's sub-agents."""
+    if install_method() == 'managed':
+        return []
+    found = []
+    for base in (claude_dir() / 'skills', codex_dir() / 'skills', claude_dir() / 'agents'):
+        found += [marker.parent for marker in sorted(base.glob(f'*/{DESIGN_MARKER}'))] if base.is_dir() else []
+    return found
+
+
+def remove_machine_copies():
+    """Remove machine_copies(): `agents sync` writes them per checkout now. Returns the paths removed."""
     removed = []
-    for marker in sorted(base.glob(f'*/{DESIGN_MARKER}')):
-        shutil.rmtree(marker.parent, ignore_errors=True)
-        removed.append(marker.parent)
+    for path in machine_copies():
+        shutil.rmtree(path, ignore_errors=True)
+        removed.append(path)
     return removed
 
 
@@ -9120,48 +9154,33 @@ def old_skill(folder):
 
 
 def skill_installed():
-    """Whether setup installed the skills here (upgrade refreshes them only then): the plugin, Codex's copies, or the
-    skill an older magehand wrote."""
+    """Whether setup installed the skills here (upgrade refreshes them only then): the plugin, the copies (a managed
+    copy's; on a laptop, an older magehand's, which the refresh removes), or the skill an older magehand wrote."""
     return (any(old_skill(base / SKILL_NAME) or (base / SKILL_NAME / DESIGN_MARKER).is_file() for base in skill_dirs())
-            or dev_plugin_installed())
+            or old_skill(claude_dir() / 'skills' / SKILL_NAME) or bool(machine_copies()) or dev_plugin_installed())
 
 
-def set_auto_update(settings):
-    """Turn on auto-update for the marketplace in Claude Code's user settings (`settings`, a path); a problem or None.
-    Claude Code reads it there at startup; it has no command for it. Only that one key is written."""
-    try:
-        data = json.loads(settings.read_text()) if settings.is_file() else {}
-        entry = data.get('extraKnownMarketplaces', {}).get(DEV_MARKETPLACE)
-    except (OSError, ValueError, AttributeError) as error:
-        return f'{settings}: not read ({error}); turn on auto-update for {DEV_MARKETPLACE} in /plugin, Marketplaces'
-    if not isinstance(entry, dict):
-        return f'{settings}: no {DEV_MARKETPLACE} marketplace after adding it'
-    if entry.get('autoUpdate') is True:
-        return None
-    entry['autoUpdate'] = True
-    tmp = settings.with_name(f'.{settings.name}.magehand')
-    tmp.write_text(json.dumps(data, indent=2) + '\n')
-    tmp.replace(settings)
-    return None
-
-
-def install_claude_plugin():
-    """Add homelab-apps as Claude Code's `homelab` marketplace (only its plugin folders), turn on its auto-update, and
-    install or update the plugin. Returns (done, problem or None)."""
-    steps = (('marketplace', 'add', APPS_REPO, '--sparse', '.claude-plugin', 'plugins'),
-             ('marketplace', 'update', DEV_MARKETPLACE), ('install', DEV_PLUGIN_ID), ('update', DEV_PLUGIN_ID))
-    for step in steps:
-        if step[0] == 'install':
-            problem = set_auto_update(claude_dir() / 'settings.json')
-            if problem:
-                return None, problem
-        code, found = run_claude(*step)
+def plugin_per_project():
+    """On a laptop, homelab-dev loads only where a repo's .claude/settings.json turns it on (homelab#1422 step 5):
+    a user-scope install an older setup made is turned off at user scope, never uninstalled, so its copy stays for
+    the repos that enable it (a project's `true` beats the user's `false`; an uninstall would take the copy from
+    them too). Returns (done, problem or None)."""
+    code, listed = run_claude('list')
+    if code is None:
+        return None, None   # no Claude Code: nothing machine-wide
+    if code != 0 or not isinstance(listed, list):
+        return None, f'`claude plugin list`: {listed}'
+    if any(isinstance(p, dict) and p.get('id') == DEV_PLUGIN_ID and p.get('scope') == 'user' and p.get('enabled')
+           for p in listed):
+        code, found = run_claude('disable', DEV_PLUGIN_ID, '--scope', 'user')
         if code != 0:
-            return None, f'`claude plugin {" ".join(step)}`: {found}'
+            return None, f'`claude plugin disable {DEV_PLUGIN_ID} --scope user`: {found}'
+        print(f'turned {DEV_PLUGIN_ID} off machine-wide: it loads in the repos whose .claude/settings.json turns it '
+              'on (`magehand agents sync`)', file=sys.stderr)
     old = claude_dir() / 'skills' / SKILL_NAME
     if old_skill(old):
         shutil.rmtree(old)   # the plugin's homelab-dev:homelab-app replaces it
-    return f'Claude Code: {DEV_PLUGIN_ID} (auto-updates from {APPS_REPO})', None
+    return f'Claude Code: {DEV_PLUGIN_ID} per repo, where its .claude/settings.json turns it on', None
 
 
 def install_skill_copies(base, who):
@@ -9202,21 +9221,22 @@ def install_skill():
             done += [str(path) for path in written]
             problems += failed
     else:
-        current, problem = install_claude_plugin()
+        current, problem = plugin_per_project()
         if current:
             done.append(current)
         if problem:
             problems.append(problem)
-        for path in remove_codex_copies():
-            print(f'removed {path} (Codex now reads the skills per checkout: `magehand agents sync`)', file=sys.stderr)
+        for path in remove_machine_copies():
+            print(f'removed {path} (each repo gets its own now: `magehand agents sync`)', file=sys.stderr)
     for problem in problems:
         print(f'magehand: warning: the {DEV_PLUGIN} plugin: {problem}', file=sys.stderr)
     return done
 
 
 # --- design skills: Impeccable and frontend-design for UI work (homelab#832) -------------------------------------
-# Installed beside the homelab-dev plugin, machine-wide (the owner, 2026-11-29: one place to update, never a copy in
-# each app repo), pinned by sha256: a release we didn't pin is never written. Impeccable's pinned launcher
+# Pinned here by sha256, one place to update (the owner, 2026-11-29): a release we didn't pin is never written, and
+# no app repo commits a copy. A laptop gets them per app checkout, generated and kept out of Git (`agents sync`,
+# homelab#1422 step 5); a managed copy (OpenClaw's VM) machine-wide, as before. Impeccable's pinned launcher
 # downloads its engine on first use and checks it against engine-checksums.txt inside the skill; an engine already
 # on the machine (IMPECCABLE_BIN, ~/.impeccable/bin, PATH) it runs unhashed. Its project hooks (auto-running the
 # detector after every edit) are not installed.
@@ -9375,7 +9395,7 @@ def cmd_skill(a):
         return
     if a.install:
         for path in install_skill():
-            print(f'installed {path}')
+            print(f'ok: {path}')
         report_design_skills()
         return
     print(github_file(APPS_REPO, f'{DEV_PLUGIN_PATH}/skills/{SKILL_NAME}/SKILL.md'))
@@ -9387,8 +9407,9 @@ def cmd_skill(a):
 # - Codex, Antigravity and opencode read skills from the checkout's .agents/skills/: `agents sync` copies the kind's
 #   skills there, kept out of Git through .git/info/exclude (this clone only: nothing to commit).
 # - Claude Code loads the kind's plugin where the repo's committed .claude/settings.json enables it; sync installs
-#   and updates it (Claude Code's own plugin auto-update is off in the desktop app). An app whose settings don't
-#   enable it yet keeps this machine's homelab-dev install (setup's), until its repo moves (#1422 step 5).
+#   and updates it (Claude Code's own plugin auto-update is off in the desktop app). On a laptop nothing loads
+#   machine-wide (#1422 step 5): an app's design skills are copied into .claude/skills/ (and Impeccable's agents
+#   into .claude/agents/), out of Git as above. A skill the repo pins itself (skills-lock.json) is left to it.
 # - An app's checkout also gets the workflow page (`magehand rules`).
 # Committed files are never written: what is wrong in them is reported, with the fix. The file-by-file facts for
 # each tool: docs/coding-agent-files.md.
@@ -9399,6 +9420,10 @@ PROFILES = {
 }
 KIND_NAMES = {'app': 'an app', 'designer': 'a Designer project'}
 AGENTS_SKILLS = '.agents/skills'
+CLAUDE_SKILLS = '.claude/skills'   # an app's design skills for Claude Code (its homelab-dev comes from the plugin)
+CLAUDE_AGENTS = '.claude/agents'   # Impeccable's sub-agents, in a folder of their own (Claude Code reads it recursively)
+PLACE_NAMES = {AGENTS_SKILLS: 'Codex, Antigravity, opencode', CLAUDE_SKILLS: 'Claude Code', CLAUDE_AGENTS: 'Claude Code'}
+LOCK_FILE = 'skills-lock.json'   # the `skills` CLI's (npx skills): a skill a repo pins itself is never ours to write
 AGENTS_EXCLUDE = ('# magehand agents sync: the generated skills (homelab#1422)', '# end of magehand agents sync')
 SYNC_HOURS = 6
 MARKETPLACE_SOURCE = {'source': 'github', 'repo': APPS_REPO, 'sparsePaths': ['.claude-plugin', 'plugins']}
@@ -9491,27 +9516,41 @@ def plugin_skills(plugin, quiet):
     return skills, None
 
 
-def design_skill_files():
-    """({skill: (files, pin)}, problems) of the pinned design skills (Impeccable, frontend-design), in the form the
-    other agents read: Impeccable's release has an .agents/skills copy. Downloaded once per pin, then cached."""
+def design_skill_files(place=AGENTS_SKILLS):
+    """({folder: (files, pin)}, problems) of the pinned design skills (Impeccable, frontend-design) in the form the
+    tools reading `place` take: Impeccable's release has a copy per tool (.agents/skills for Codex and the others,
+    .claude/skills and .claude/agents for Claude Code). Downloaded once per pin, then cached."""
     pins, skills, problems = design_pins(), {}, []
     repo, ref, folder, hashes = FRONTEND_DESIGN
+    data = {}
+
+    def release():   # one download for every flavour a run needs
+        if 'zip' not in data:
+            data['zip'] = fetch_pinned(*IMPECCABLE_ZIP)
+        return data['zip']
+    frontend = (lambda: {name: (fetch_pinned(f'https://raw.githubusercontent.com/{repo}/{ref}/{folder}/{name}', sha),
+                                0o644) for name, sha in hashes.items()})
     sources = {
-        'impeccable': lambda: impeccable_files(fetch_pinned(*IMPECCABLE_ZIP), '.agents/skills/impeccable/'),
-        'frontend-design': lambda: {name: (fetch_pinned(f'https://raw.githubusercontent.com/{repo}/{ref}/{folder}/{name}',
-                                                        sha), 0o644) for name, sha in hashes.items()},
-    }
-    for name, files_of in sources.items():
+        AGENTS_SKILLS: {'impeccable': ('design/impeccable', lambda: impeccable_files(release(), '.agents/skills/impeccable/')),
+                        'frontend-design': ('design/frontend-design', frontend)},
+        CLAUDE_SKILLS: {'impeccable': ('design-claude/impeccable',
+                                       lambda: impeccable_files(release(), '.claude/skills/impeccable/')),
+                        'frontend-design': ('design/frontend-design', frontend)},
+        CLAUDE_AGENTS: {'impeccable': ('design-claude/impeccable-agents',
+                                       lambda: impeccable_files(release(), '.claude/agents/'))},
+    }[place]
+    for name, (key, files_of) in sources.items():
+        pin = pins[name]
         try:
-            skills[name] = (cached_tree(f'design/{name}', pins[name], files_of), pins[name])
+            skills[name] = (cached_tree(key, pin, files_of), pin)
         except (OSError, ValueError, zipfile.BadZipFile, urllib.error.URLError) as error:
             problems.append(f'{name}: {error}')
     return skills, problems
 
 
-def exclude_skills(top, names):
-    """Keep each generated skill folder out of Git: one block in the clone's info/exclude, rewritten to list
-    exactly `names` (a repo's own .agents/skills files stay tracked)."""
+def exclude_skills(top, places):
+    """Keep each generated folder out of Git: one block in the clone's info/exclude, rewritten to list exactly the
+    folders in `places` ({place: [names]}; a repo's own files there stay tracked)."""
     found = git_out(['rev-parse', '--git-path', 'info/exclude'], top)
     if not found:
         raise OSError('not a git checkout')
@@ -9523,8 +9562,9 @@ def exclude_skills(top, names):
         last = first + lines[first:].index(end)
         lines = lines[:first] + lines[last + 1:]
     # A copy in progress (replace_dir's .NAME.* folders) is covered too, so an interrupted run leaves nothing to commit.
-    block = ([start, f'/{AGENTS_SKILLS}/.*/', *(f'/{AGENTS_SKILLS}/{name}/' for name in sorted(names)), end]
-             if names else [])
+    block = [f'/{place}/{name}/' for place, names in sorted(places.items()) if names
+             for name in ['.*', *sorted(names)]]
+    block = [start, *block, end] if block else []
     if not path.is_file() and not block:
         return
     text = '\n'.join(lines + block) + ('\n' if lines or block else '')
@@ -9533,18 +9573,21 @@ def exclude_skills(top, names):
         path.write_text(text)
 
 
-def sync_skill_folders(top, skills, write, remove=True):
-    """Bring the checkout's .agents/skills/ to `skills` ({name: (files, pin)}): {'written', 'current', 'removed',
+def outside(base):
+    """Whether a place's folder (or its parent) is a link: it points outside the checkout, never written through."""
+    return base.parent.is_symlink() or base.is_symlink()
+
+
+def sync_skill_folders(top, skills, write, remove=True, place=AGENTS_SKILLS):
+    """Bring the checkout's `place` folder to `skills` ({name: (files, pin)}): {'written', 'current', 'removed',
     'stale', 'foreign'} lists of names. A folder magehand didn't write is never touched ('foreign'); one it wrote
-    for a skill no longer in the kind is removed. With write=False nothing changes: 'stale' lists what would."""
-    base = pathlib.Path(top) / AGENTS_SKILLS
+    for a skill no longer in the kind is removed. With write=False nothing changes: 'stale' lists what would.
+    The caller keeps them out of Git (sync_places)."""
+    base = pathlib.Path(top) / place
     found = {key: [] for key in ('written', 'current', 'removed', 'stale', 'foreign')}
-    if base.parent.is_symlink() or base.is_symlink():   # it points outside the checkout: never written through
+    if outside(base):
         found['foreign'] = sorted(skills)
         return found
-    if write:   # first, so a folder being written never shows as untracked
-        exclude_skills(top, [name for name in skills
-                             if (base / name / DESIGN_MARKER).is_file() or not (base / name).exists()])
     for name, (files, pin) in sorted(skills.items()):
         target = base / name
         marker = target / DESIGN_MARKER
@@ -9564,12 +9607,36 @@ def sync_skill_folders(top, skills, write, remove=True):
                 found['removed'].append(marker.parent.name)
             else:
                 found['stale'].append(marker.parent.name)
+    if write and base.is_dir() and not any(base.iterdir()):
+        base.rmdir()
+        with contextlib.suppress(OSError):
+            base.parent.rmdir()   # .agents/ (or .claude/) only if nothing else is in it
+    return found
+
+
+def locked_skills(top):
+    """The skills the repo pins itself in skills-lock.json (the `skills` CLI's): magehand writes none of them."""
+    try:
+        data = json.loads((pathlib.Path(top) / LOCK_FILE).read_text())
+        return set(data.get('skills') or {}) if isinstance(data, dict) else set()
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
+
+
+def sync_places(top, places, write, remove):
+    """sync_skill_folders for each place ({place: skills}), with one info/exclude block for them all, written
+    before any copy (so a folder being written never shows as untracked) and again after. {place: found}."""
+    top = pathlib.Path(top)
+
+    def ours(place, skills, foreign=()):
+        base = top / place
+        return [] if outside(base) else [name for name in skills if name not in foreign and (
+            (base / name / DESIGN_MARKER).is_file() or not (base / name).exists())]
     if write:
-        exclude_skills(top, [name for name in skills if name not in found['foreign']])
-        if base.is_dir() and not any(base.iterdir()):
-            base.rmdir()
-            with contextlib.suppress(OSError):
-                base.parent.rmdir()   # .agents/ only if nothing else is in it
+        exclude_skills(top, {place: ours(place, skills) for place, skills in places.items()})
+    found = {place: sync_skill_folders(top, skills, write, remove, place) for place, skills in places.items()}
+    if write:
+        exclude_skills(top, {place: ours(place, skills, found[place]['foreign']) for place, skills in places.items()})
     return found
 
 
@@ -9595,8 +9662,10 @@ def project_settings_problems(top, profile):
         if profile['off'] and plugins.get(plugin_id(profile['off'])) is not False:
             problems.append(f'{rel}: doesn\'t turn {plugin_id(profile["off"])} off (enabledPlugins: false), so this '
                             "machine's install loads it here too")
-    elif profile['off']:   # a Designer project: nothing else gives it its plugin
-        problems.append(f'{rel}: doesn\'t enable {mine}; copy designer-project-template\'s')
+    else:   # nothing machine-wide gives a checkout its kind's plugin (homelab#1422 step 5)
+        template = 'designer-project-template' if profile['off'] else 'homelab-app-template'
+        problems.append(f'{rel}: doesn\'t enable {mine}, so Claude Code loads none of its skills here; add '
+                        f'{template}\'s .claude/settings.json in a PR')
     return enabled, problems
 
 
@@ -9641,8 +9710,8 @@ def sync_agents(top, write=True, quiet=False, workflow=True):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if quiet else 0))
         except BlockingIOError:
-            return {'kind': project_kind(top)[0], 'skills': {}, 'workflow': None, 'claude': None, 'problems': [],
-                    'notes': ['another sync is running']}
+            return {'kind': project_kind(top)[0], 'skills': {}, 'claude_files': {}, 'workflow': None, 'claude': None,
+                    'problems': [], 'notes': ['another sync is running']}
         try:
             return sync_agents_locked(pathlib.Path(top), write, quiet, workflow)
         finally:
@@ -9651,7 +9720,8 @@ def sync_agents(top, write=True, quiet=False, workflow=True):
 
 def sync_agents_locked(top, write, quiet, workflow):
     kind, why = project_kind(top)
-    result = {'kind': kind, 'skills': {}, 'workflow': None, 'claude': None, 'problems': [], 'notes': []}
+    result = {'kind': kind, 'skills': {}, 'claude_files': {}, 'workflow': None, 'claude': None, 'problems': [],
+              'notes': []}
     if kind is None:
         if why and why not in ('declared', 'inferred'):
             result['problems'].append(why)
@@ -9661,16 +9731,25 @@ def sync_agents_locked(top, write, quiet, workflow):
     skills, problem = plugin_skills(profile['plugin'], quiet)
     if problem:
         problems.append(problem)
-    failed = []
-    if profile['design']:
-        design, failed = design_skill_files()
-        skills.update(design)
+    places, failed = {AGENTS_SKILLS: skills}, []
+    if profile['design']:   # Claude Code's homelab-dev is the plugin; its design skills are copies, as the others'
+        for place in (AGENTS_SKILLS, CLAUDE_SKILLS, CLAUDE_AGENTS):
+            design, missed = design_skill_files(place)
+            places.setdefault(place, {}).update(design)
+            failed += [m for m in missed if m not in failed]
         problems += failed
+    locked = locked_skills(top)
+    if locked:   # pinned by the repo itself (skills-lock.json): its own tool writes them
+        places = {place: {k: v for k, v in found.items() if k not in locked} for place, found in places.items()}
+        result['notes'].append(f'{LOCK_FILE} pins {", ".join(sorted(locked))}: the repo\'s own, not written by magehand')
     # Remove only what a clean read of every source no longer lists: never because GitHub was unreachable.
-    result['skills'] = sync_skill_folders(top, skills, write, remove=not problem and not failed)
-    if result['skills']['foreign']:   # the repo's own (or another tool's, like `npx skills`): a note, not a problem
-        result['notes'] = [f'{AGENTS_SKILLS}/: {", ".join(result["skills"]["foreign"])} not written by magehand '
-                           '(the repo\'s own or another tool\'s); left as they are']
+    found = sync_places(top, places, write, remove=not problem and not failed)
+    result['skills'] = found.pop(AGENTS_SKILLS)
+    result['claude_files'] = found
+    for place, done in [(AGENTS_SKILLS, result['skills']), *found.items()]:
+        if done['foreign']:   # the repo's own (or another tool's, like `npx skills`): a note, not a problem
+            result['notes'].append(f'{place}/: {", ".join(done["foreign"])} not written by magehand (the repo\'s own '
+                                   'or another tool\'s); left as they are')
     if profile['workflow'] and workflow:
         result['workflow'], problem = sync_workflow(top, write=write)
         if problem:
@@ -9685,8 +9764,6 @@ def sync_agents_locked(top, write, quiet, workflow):
             settings.write_bytes(before)
         if problem:
             problems.append(problem)
-    elif not enabled and not profile['off']:
-        result['claude'] = f"this machine's {plugin_id(profile['plugin'])} (the repo's .claude/settings.json doesn't enable it yet)"
     return result
 
 
@@ -9702,10 +9779,10 @@ def refresh_agents(root=None):
         result = sync_agents(top, quiet=True, workflow=False)
     except Exception:  # noqa: BLE001  # a quiet refresh never breaks the command it rides on
         return
-    changed = result['skills'].get('written', []) + result['skills'].get('removed', [])
-    if changed or (result['claude'] or '').startswith(('installed', 'updated')):
-        what = [f'{AGENTS_SKILLS}/ {verb}: {", ".join(result["skills"][key])}'
-                for key, verb in (('written', 'wrote'), ('removed', 'removed')) if result['skills'].get(key)]
+    places = {AGENTS_SKILLS: result['skills'], **result.get('claude_files', {})}
+    what = [f'{place}/ {verb}: {", ".join(done[key])}' for place, done in places.items()
+            for key, verb in (('written', 'wrote'), ('removed', 'removed')) if done.get(key)]
+    if what or (result['claude'] or '').startswith(('installed', 'updated')):
         if (result['claude'] or '').startswith(('installed', 'updated')):
             what.append(f'Claude Code: {result["claude"]}')
         print(f'magehand: the coding agents\' setup refreshed ({"; ".join(what)})', file=sys.stderr)
@@ -9717,8 +9794,9 @@ def cmd_agents_sync(a):
     if not top:
         usage('agents', 'run it in a git checkout of an app or a Designer project')
     result = sync_agents(top, write=not a.check, quiet=a.quiet)
-    skills, kind = result['skills'], result['kind']
-    behind = bool(skills.get('stale')) or result['workflow'] in ('missing', 'stale')
+    kind = result['kind']
+    places = {AGENTS_SKILLS: result['skills'], **result.get('claude_files', {})}
+    behind = any(done.get('stale') for done in places.values()) or result['workflow'] in ('missing', 'stale')
     step = None
     if result['problems']:
         step = 'fix what it lists (a committed file in a PR), then `magehand agents sync` again'
@@ -9732,11 +9810,11 @@ def cmd_agents_sync(a):
         else:
             if kind:
                 print(f'{top}: {KIND_NAMES[kind]}', file=sys.stderr)
-            for key, label in (('written', 'written'), ('removed', 'removed'), ('stale', 'out of date'),
-                               ('current', 'up to date')):
-                if skills.get(key):
-                    print(f'  {AGENTS_SKILLS}/ (Codex, Antigravity, opencode) {label}: {", ".join(skills[key])}',
-                          file=sys.stderr)
+            for place, done in places.items():
+                for key, label in (('written', 'written'), ('removed', 'removed'), ('stale', 'out of date'),
+                                   ('current', 'up to date')):
+                    if done.get(key):
+                        print(f'  {place}/ ({PLACE_NAMES[place]}) {label}: {", ".join(done[key])}', file=sys.stderr)
             if result['workflow']:
                 print(f'  {WORKFLOW_FILE}: {WORKFLOW_STATES[result["workflow"]]}', file=sys.stderr)
             if result['claude']:
@@ -10226,9 +10304,8 @@ def cmd_setup(a):
         print('    ok (already signed in)')
     else:
         cmd_login(None)
-    print(f'5/6 the {DEV_PLUGIN} plugin (the homelab-app skill, the dev-* skills, the app-* agents) and the design '
-          'skills (Impeccable, frontend-design) for Claude Code; the other agents get theirs per checkout '
-          '(`magehand agents sync`)')
+    print(f'5/6 the coding agents\' skills: per repo, never machine-wide ({DEV_PLUGIN} and the design skills in each '
+          'app checkout, from `magehand agents sync`, which a new Claude Code session there runs)')
     for path in install_skill():
         print(f'    ok: {path}')
     report_design_skills()
@@ -13753,7 +13830,7 @@ def build_parser():
                 '  (an app: homelab-dev and the design skills; a Designer project: homelab-designer), kept out of Git\n'
                 '  through .git/info/exclude (this clone only: nothing to commit);\n'
                 "- Claude Code: the kind's plugin installed and updated, where the repo's .claude/settings.json\n"
-                '  enables it (an app whose settings don\'t yet keeps this machine\'s homelab-dev);\n'
+                "  enables it, and an app's design skills in .claude/skills/ (out of Git too);\n"
                 "- an app: the platform's working rules, .magehand/workflow.md (`magehand rules`).\n"
                 'It never writes a committed file: what is wrong in one is reported, with the fix. `status`, `check`,\n'
                 '`verify`, `new` and a new Claude Code session run it quietly, asking GitHub at most every 6 hours.\n'
@@ -13978,7 +14055,7 @@ def build_parser():
                 'examples:\n  magehand doctor\n  magehand doctor --json')
     json_option(p)
     p = command('skill', cmd_skill, 'print the homelab-app skill, or install the skills for coding agents', f'print the homelab-app skill (from {APPS_REPO}), or install the {DEV_PLUGIN} plugin and the design skills for coding agents')
-    p.add_argument('--install', action='store_true', help="install it for Claude Code (the other agents: `agents sync`)")
+    p.add_argument('--install', action='store_true', help="set this machine up for it (each repo then gets its own: `agents sync`)")
     p.add_argument('--refresh', action='store_true', help=argparse.SUPPRESS)  # the session hook's background run
     command('upgrade', cmd_upgrade, 'upgrade magehand, its skill and approvals',
             'upgrade magehand the way it was installed, then refresh what setup installed (the skill, the '
