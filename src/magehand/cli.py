@@ -239,6 +239,9 @@ def current_app(root=None):
     """The app this checkout is: its deploy/app.yaml `app:` if it sets one, else the repo's name."""
     if remote_repo(root) is None:
         die(f'not in a checkout of one of {OWNER}\'s repos (origin github.com/{OWNER}/REPO); pass the app name')
+    top = checkout_top(root)
+    if top and project_kind(top)[0] == 'designer':
+        die(f'{not_an_app(top)}: pass an app\'s name to act on one')
     name = checkout_app(root)
     if not name:
         die('this is a platform repo; pass the app name')
@@ -3085,6 +3088,7 @@ def status_target(name=None):
 def cmd_status(a):
     name, repo = status_target(scoped_app('status', a.app_flag or a.app))
     refresh_workflow()
+    note_project_file()
     deadline = time.monotonic() + a.timeout * 60
     last = None
     # A Railway app's dev and production are Railway's, read from its GitHub Deployments: no kubectl, no
@@ -4184,7 +4188,21 @@ def alerts_steps(repo, alerts):
 SCAFFOLD_PYTHON = ('python:3.14-alpine@sha256:'
                    'a18b20ad69e74df6cf6d2e1b1a260d7a1ecf5380fd83b310f83ba88c461cf894')
 
+# The project file, magehand.yaml (homelab#1422): how it is read is under "the project file" below.
+PROJECT_FILE = 'magehand.yaml'
+PROJECT_KINDS = ('app', 'designer')
+DESIGNER_FILE = 'designer.yaml'
+PROJECT_SEE = 'recipes "Say what kind of project this is"'
+PROJECT_TEXT = {
+    'app': ('# What kind of project this repo is, for magehand and the coding agents it sets up (`magehand guide\n'
+            '# recipes "Say what kind of project this is"`). Keep it.\nkind: app\n'),
+    'designer': ('# What kind of project this repo is, for magehand and the coding agents it sets up: a Designer project,\n'
+                 '# not an app. Keep it.\nkind: designer\n'),
+}
+
+
 SCAFFOLD_FILES = {
+    'magehand.yaml': PROJECT_TEXT['app'],
     'Dockerfile': """\
 FROM {python} AS base
 WORKDIR /app
@@ -4453,7 +4471,8 @@ SCAFFOLD_BASE = tuple(f for f in SCAFFOLD_FILES if f.startswith('deploy/base/'))
 # headers (nothing sets them on Railway) and listens on $PORT, deploy/app.yaml with env:, the post-deploy probe, and
 # no Kubernetes files. Nothing in it keeps a sleeping dev awake: no database pool, nothing on a timer.
 RAILWAY_SCAFFOLD_FILES = dict(
-    {rel: SCAFFOLD_FILES[rel] for rel in ('Dockerfile', '.dockerignore', 'requirements-test.txt', '.coveragerc')},
+    {rel: SCAFFOLD_FILES[rel] for rel in ('magehand.yaml', 'Dockerfile', '.dockerignore', 'requirements-test.txt',
+                                          '.coveragerc')},
     **{
         'app.py': '''\
 """{app}: a starting point written by `magehand new --host railway`. Replace it freely; keep /healthz (Railway's
@@ -4708,6 +4727,11 @@ def cmd_new(a):
         if archived:  # how an app is retired: magehand leaves it alone
             die(f'{repo} is archived (a retired app), so magehand changes nothing on it. To work on it again, '
                 f'unarchive it (`gh repo unarchive {repo}`) and run `magehand new` again')
+        code, declared, _ = gh_cli('api', f'repos/{repo}/contents/{PROJECT_FILE}', '-H',
+                                   'Accept: application/vnd.github.raw')  # like every other read here: gh's login
+        if code == 0 and declared.strip() and project_text_kind(declared) == 'designer':
+            die(f'{repo} is a Designer project ({PROJECT_FILE} says `kind: designer`), not an app: `magehand new` '
+                'sets up apps, so nothing was changed')
         print(f'{repo}: exists' + ('' if private else
               f'; it is PUBLIC, app repos are private: gh repo edit {repo} --visibility private '
               '--accept-visibility-change-consequences'), file=sys.stderr)
@@ -7632,10 +7656,89 @@ def try_load_app(name, root=None, entry=None):
     return app
 
 
-def is_app_checkout(root):
-    """True for an app's own repo (not a homelab-apps checkout): it has the template's ui-check.yaml or a deploy/app.yaml."""
+# --- the project file: what kind of project a checkout is (homelab#1422) ----------------------------------------
+# magehand.yaml at the checkout's top, committed (each kind's template has it): `kind: app` or `kind: designer`.
+# Read only at the top of the checkout, never above it. Until a repo has one, the kind is inferred from the files
+# each kind already has (an app's deploy/app.yaml or ui-check.yaml, a Designer project's designer.yaml), and
+# `check` warns. A declared kind wins over the files; an unreadable file or an unknown kind leaves the old
+# inference in place (an app's checks never stop running because of a typo) and is an error in `check`.
+# (PROJECT_FILE, PROJECT_KINDS and the rest are defined above SCAFFOLD_FILES, which writes magehand.yaml.)
+
+def has_app_files(root):
+    """Whether the checkout at `root` has an app's own files: the template's ui-check.yaml or a deploy/app.yaml."""
     root = pathlib.Path(root)
     return (root / 'ui-check.yaml').is_file() or (root / DEPLOY / 'app.yaml').is_file()
+
+
+def project_kind(root):
+    """(kind, how) for the checkout whose top is `root`. how: 'declared' (magehand.yaml says so), 'inferred' (no
+    magehand.yaml: from the kind's own files, an app's first), or a problem (kind None: magehand.yaml unreadable
+    or naming no kind this magehand knows). (None, None): no kind at all (unmanaged)."""
+    root = pathlib.Path(root)
+    path = root / PROJECT_FILE
+    if path.is_file():
+        try:
+            text = path.read_text()
+        except (OSError, ValueError) as error:
+            return None, f'not readable ({error})'
+        kind = project_text_kind(text)
+        if kind in PROJECT_KINDS:
+            return kind, 'declared'
+        return None, kind
+    # No file yet: an app's files win (as before the file existed), then designer.yaml.
+    if has_app_files(root):
+        return 'app', 'inferred'
+    return ('designer', 'inferred') if (root / DESIGNER_FILE).is_file() else (None, None)
+
+
+def project_text_kind(text):
+    """The kind magehand.yaml's text declares, or, when it declares none this magehand knows, why not."""
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        return f'not readable YAML ({str(error).splitlines()[0]})'
+    kind = data.get('kind') if isinstance(data, dict) else None
+    if kind in PROJECT_KINDS:
+        return kind
+    if kind is None:
+        return f"no `kind:` ({' or '.join(PROJECT_KINDS)})"
+    return (f"`kind: {kind}` is not a kind this magehand knows ({', '.join(PROJECT_KINDS)}): fix it, or "
+            '`magehand upgrade` if a newer magehand added it')
+
+
+def is_app_checkout(root):
+    """True for an app's own repo (not a homelab-apps checkout): magehand.yaml says `kind: app`, or without a
+    readable one, it has the template's ui-check.yaml or a deploy/app.yaml."""
+    kind, how = project_kind(root)
+    return kind == 'app' if how == 'declared' else has_app_files(root)
+
+
+def not_an_app(root):
+    """Why the checkout at `root` isn't an app's, for a command that needs one: a Designer project says so."""
+    kind, how = project_kind(root)
+    if kind == 'designer':
+        said = f'{PROJECT_FILE} says `kind: designer`' if how == 'declared' else f'it has {DESIGNER_FILE}'
+        return f'{pathlib.Path(root).resolve()} is a Designer project ({said}), not an app'
+    return f"{pathlib.Path(root).resolve()} is not an app's checkout (no {DEPLOY}/app.yaml or ui-check.yaml)"
+
+
+def check_project_file(root):
+    """check's finding on magehand.yaml: an error when it can't be read or names no kind this magehand knows.
+    A missing one is no finding yet: the app repos get theirs in one migration (homelab#1422 step 5), not in
+    whatever feature PR an agent is on. (check refuses a Designer project.)"""
+    kind, how = project_kind(root)
+    if kind is None and how:
+        return [finding('error', PROJECT_FILE, how, PROJECT_SEE)]
+    return []
+
+
+def note_project_file(root=None):
+    """For status and verify (check reports it as a finding): one line on stderr when the checkout's
+    magehand.yaml can't be read or names no kind this magehand knows; never fails the command."""
+    top = checkout_top(root)
+    kind, how = project_kind(top) if top else (None, None)
+    if kind is None and how:
+        print(f'magehand: {PROJECT_FILE}: {how} (`magehand guide search "kind of project"`)', file=sys.stderr)
 
 
 def check_agents_drift(root):
@@ -8116,6 +8219,9 @@ def cmd_check(a):
     if a.apps_dir:
         APPS_DIR = a.apps_dir
     root = pathlib.Path(a.code)
+    top = checkout_top(root)
+    if top and project_kind(top)[0] == 'designer':
+        die(f'{not_an_app(top)}: `magehand check` checks apps')
     name = scoped_app('check', a.app_flag or a.app, root, repo_name=True)
     refresh_workflow(root)
     catalog = yaml.safe_load(github_file(APPS_REPO, 'catalog.yaml', required=False) or '') or {}
@@ -8169,7 +8275,8 @@ def cmd_check(a):
     skipped = [s for s in skipped if s not in hard]
     if not manifests_only:
         found += (check_code(root, app, catalog) + check_agents_drift(root) + check_merged_branch(root)
-                  + check_pr_line_caps(root) + check_design_sidecar(root) + check_ui_check_narrowed(root))
+                  + check_pr_line_caps(root) + check_design_sidecar(root) + check_ui_check_narrowed(root)
+                  + (check_project_file(top) if top else []))
     report_check(a, name, root, app, found, skipped, 'lab')
 
 
@@ -8180,9 +8287,10 @@ def check_railway(a, name, root, entry, catalog, found):
     app = load_railway_app(name, local, entry) if local else None
     found = found + (check_railway_app(app, catalog, root) if app else railway_deploy_files(root, entry))
     if not a.manifests_only:
+        top = checkout_top(root)
         found += (check_code(root, app, catalog, host='railway') + check_agents_drift(root)
                   + check_merged_branch(root) + check_pr_line_caps(root) + check_design_sidecar(root)
-                  + check_ui_check_narrowed(root))
+                  + check_ui_check_narrowed(root) + (check_project_file(top) if top else []))
     report_check(a, name, root, app, found, [], 'railway')
 
 
@@ -8342,7 +8450,7 @@ def refresh_workflow(root=None):
 def cmd_rules(a):
     top = checkout_top(a.code)
     if not top or not is_app_checkout(top):
-        die(f"{pathlib.Path(a.code).resolve()} is not an app's checkout (no deploy/app.yaml or ui-check.yaml)")
+        die(not_an_app(top or a.code))
     state, problem = sync_workflow(top, write=not a.check)
     path = top / WORKFLOW_FILE
     behind = state in ('missing', 'stale')
@@ -8706,6 +8814,8 @@ def cmd_verify(a):
         APPS_DIR = a.apps_dir
     top = lab_checkout('verify', quiet=a.pre_push)
     refresh_workflow(top)
+    if not a.pre_push:  # the push hook stays quiet
+        note_project_file(top)
     targets = verify_targets(top, sys.stdin.read().splitlines() if a.pre_push else None, a.all)
     if not targets:
         if a.pre_push:
@@ -9302,7 +9412,8 @@ def checkout(cwd):
 
 
 def uses_magehand(top):
-    """True in a checkout whose AGENTS.md or CLAUDE.md names magehand (app repos and the platform's)."""
+    """True in a checkout whose AGENTS.md or CLAUDE.md names magehand (app repos and the platform's). A Designer
+    project's don't: its session gets none of the app skills' refresh (homelab#1422 step 3 gives it its own)."""
     return any('magehand' in (top / n).read_text(errors='replace') for n in ('AGENTS.md', 'CLAUDE.md')
                if (top / n).is_file())
 
@@ -9349,7 +9460,15 @@ if found.get('newer'):
                 'design skills and the pre-approved commands.')
 # An app's checkout: the agents' rules (.magehand/workflow.md), which CLAUDE.md imports. This session has already
 # loaded whatever was there, so a refresh reaches the next session; this one is told to read the page now.
-if (top / 'ui-check.yaml').is_file() or (top / 'deploy' / 'app.yaml').is_file():
+project = ''
+try:
+    project = (top / 'magehand.yaml').read_text(errors='replace')
+except OSError:
+    pass
+declared = [line.split(':', 1)[1].split('#')[0].strip().strip(chr(34) + chr(39)) for line in project.splitlines()
+            if line.startswith('kind:')]
+if declared[:1] == ['app'] or (not declared and ((top / 'ui-check.yaml').is_file()
+                                                 or (top / 'deploy' / 'app.yaml').is_file())):
     rules = ask(['rules', '--json', '--code', str(top)])
     if rules.get('imported') and rules.get('state') in ('written', 'updated'):
         said.append("The platform's working rules for agents (.magehand/workflow.md) were " +
