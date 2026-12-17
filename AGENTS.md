@@ -19,12 +19,21 @@
   were written by another one) and `skill --install` run Claude Code's own `claude
   plugin marketplace add|update` and `plugin install|update` for the
   homelab-dev plugin (Claude Code clones homelab-apps' plugin folders from
-  GitHub with the machine's git credentials), set that one marketplace's
-  `autoUpdate` in Claude Code's user `settings.json` (nothing else there), and,
-  for Codex, copy the plugin's skills from homelab-apps; the Claude Code session
-  hook runs the same quietly in the background (`skill --refresh`) at most every
-  6 hours. A managed copy (the VM) installs no plugin and only copies the skills
-  as files.
+  GitHub with the machine's git credentials) and set that one marketplace's
+  `autoUpdate` in Claude Code's user `settings.json` (nothing else there); the
+  Claude Code session hook runs the same quietly in the background (`skill
+  --refresh`) at most every 6 hours. A managed copy (the VM) installs no plugin
+  and only copies the skills as files, for Claude Code and Codex.
+  `agents sync` (and, quietly, `status`, `check`, `verify`, `new` and the
+  session hook, asking GitHub at most every 6 hours) sets up one checkout by
+  its kind (homelab#1422): it reads the kind's plugin from homelab-apps into
+  `~/.cache/magehand/agents`, copies its skills (and an app's pinned design
+  skills) into the checkout's `.agents/skills/` with a block in the clone's
+  `.git/info/exclude`, and where the repo's committed `.claude/settings.json`
+  enables the plugin runs `claude plugin marketplace update|add`, `install
+  --scope project` or `update` for it in that checkout. It never writes a
+  committed file. How each tool reads a project: `docs/coding-agent-files.md`;
+  read it before changing what magehand writes for coding agents.
   `setup`, `upgrade` and `skill --install` download the pinned design skills
   (homelab#832) from GitHub: Impeccable's release zip
   (`github.com/pbakaus/impeccable/releases`, served from GitHub's release
