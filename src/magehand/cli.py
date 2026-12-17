@@ -6386,9 +6386,9 @@ MCP_SEE = 'mcp "Opting in"'
 def check_mcp_exposure(where, docs, blocks=None):
     """The `mcp` port on a rendered overlay: only Service `mcp` reaches it, that Service carries nothing else and
     selects pods that have the port, no Ingress of the app's routes to it, and no fetch zone serves it. With the
-    app's blocks (`services:`), an mcp block needs Service `mcp`, and a Service `mcp` without the block is served
-    only through LiteLLM's gateway, which is going (a warning). In dev, a warning for an `mcp-callers`
-    ExternalSecret: dev has no MCP callers, so it has nothing to read."""
+    app's blocks (`services:`), an mcp block needs Service `mcp`, and a Service `mcp` without the block is reached
+    by nothing (LiteLLM's MCP gateway was removed; a warning). A warning for an `mcp-callers` ExternalSecret,
+    anywhere: only the gateway wrote one, so it has nothing to read."""
     found, serving = [], []  # serving: (pod labels, mcp container port numbers)
     requested = sorted(name for name, svc in (blocks or {}).items() if isinstance(svc, dict) and svc.get('type') == 'mcp')
     has_service = any(doc.get('kind') == 'Service' and (doc.get('metadata') or {}).get('name') == 'mcp' for doc in docs)
@@ -6397,11 +6397,10 @@ def check_mcp_exposure(where, docs, blocks=None):
                              "the block's /mcp route would reach nothing. Add the Service and the container port "
                              'named `mcp`', MCP_SEE))
     elif blocks is not None and has_service and not requested:
-        found.append(finding('warning', f'{where}: Service mcp', 'serves MCP without the mcp block, so only LiteLLM\'s '
-                             'gateway reaches it, and the gateway is being removed (homelab docs/plans/mcp-block.md): '
-                             'request `type: mcp` in deploy/app.yaml and check tokens with the guide\'s verifier',
-                             MCP_SEE))
-    fetch, dev = f'/{FETCH_DIR}/' in f'{where}/', where.endswith('dev')
+        found.append(finding('warning', f'{where}: Service mcp', 'serves MCP without the mcp block, so nothing '
+                             'reaches it (LiteLLM\'s MCP gateway was removed): request `type: mcp` in deploy/app.yaml '
+                             'and check tokens with the guide\'s verifier', MCP_SEE))
+    fetch = f'/{FETCH_DIR}/' in f'{where}/'
     for _doc, template in pod_templates(docs):
         ports = [port for c in (template.get('spec') or {}).get('containers') or [] for port in c.get('ports') or []]
         numbers = {port.get('containerPort') for port in ports if port.get('name') == 'mcp'}
@@ -6434,15 +6433,15 @@ def check_mcp_exposure(where, docs, blocks=None):
                 elif not selected:
                     found.append(finding('error', f'{where}: Service mcp', 'selects no pod with a container port '
                                          'named `mcp`, so /mcp would reach nothing', MCP_SEE))
-        elif doc.get('kind') == 'ExternalSecret' and dev:
+        elif doc.get('kind') == 'ExternalSecret':
             spec = doc.get('spec') or {}
             keys = [((item.get('extract') or {}).get('key') or '') for item in spec.get('dataFrom') or []] + [
                 ((item.get('remoteRef') or {}).get('key') or '') for item in spec.get('data') or []]
             if any(str(key).rstrip('/').endswith('/mcp-callers') for key in keys):
                 found.append(finding('warning', f'{where}: ExternalSecret {meta.get("name", "?")}',
-                                     'reads mcp-callers, which dev never has (only a registered production app '
-                                     'gets one), so it leaves dev Degraded: put it in deploy/prod/ only',
-                                     'mcp "Who is calling"'))
+                                     'reads mcp-callers, which only LiteLLM\'s MCP gateway wrote, and the gateway '
+                                     'was removed: delete it, and its volume; the caller is the token\'s subject',
+                                     MCP_SEE))
         elif doc.get('kind') == 'Ingress':
             spec = doc.get('spec') or {}
             backends = [((spec.get('defaultBackend') or {}).get('service') or {}).get('name')] + [
