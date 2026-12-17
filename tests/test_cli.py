@@ -4328,6 +4328,95 @@ class Agents(unittest.TestCase):
             self.assertEqual((pathlib.Path(tmp) / 'CLAUDE.md').read_text(), '@AGENTS.md\n')
 
 
+class ProjectKind(unittest.TestCase):
+    """magehand.yaml: what kind of project a checkout is, declared or inferred from its files (homelab#1422)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = pathlib.Path(tmp.name)
+
+    def write(self, rel, text=''):
+        path = self.top / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def test_declared_inferred_and_unmanaged(self):
+        self.assertEqual(magehand.project_kind(self.top), (None, None))  # unmanaged: nothing to go by
+        self.write('designer.yaml', 'services: [designer]\n')
+        self.assertEqual(magehand.project_kind(self.top), ('designer', 'inferred'))
+        self.write('deploy/app.yaml', 'services: {}\n')
+        kind, how = magehand.project_kind(self.top)  # both kinds' files: it has to be said
+        self.assertIsNone(kind)
+        self.assertIn('say which it is in magehand.yaml', how)
+        (self.top / 'designer.yaml').unlink()
+        self.assertEqual(magehand.project_kind(self.top), ('app', 'inferred'))
+        self.write('magehand.yaml', '# a comment\nkind: designer  # the files say app\n')
+        self.assertEqual(magehand.project_kind(self.top), ('designer', 'declared'))  # declared wins
+
+    def test_a_bad_file_keeps_an_apps_checks_running(self):
+        self.write('ui-check.yaml', 'pages: []\n')
+        for text, said in (('kind: [app\n', 'not readable YAML'), ('kind: website\n', '`kind: website` is not a kind'),
+                           ('other: 1\n', 'no `kind:`'), ('', 'no `kind:`')):
+            self.write('magehand.yaml', text)
+            kind, how = magehand.project_kind(self.top)
+            self.assertIsNone(kind, text)
+            self.assertIn(said, how)
+            self.assertTrue(magehand.is_app_checkout(self.top), text)  # the app's rules still run
+            [found] = magehand.check_project_file(self.top)
+            self.assertEqual((found['level'], found['where']), ('error', 'magehand.yaml'), text)
+
+    def test_a_declared_designer_project_is_not_an_app(self):
+        self.write('deploy/app.yaml', 'services: {}\n')
+        self.write('magehand.yaml', 'kind: designer\n')
+        self.assertFalse(magehand.is_app_checkout(self.top))
+        self.assertIn('is a Designer project (magehand.yaml says `kind: designer`)', magehand.not_an_app(self.top))
+        (self.top / 'magehand.yaml').unlink()
+        (self.top / 'deploy/app.yaml').unlink()
+        self.write('designer.yaml')
+        self.assertIn('is a Designer project (it has designer.yaml)', magehand.not_an_app(self.top))
+
+    def test_check_warns_until_the_file_is_there(self):
+        self.write('deploy/app.yaml', 'services: {}\n')
+        [found] = magehand.check_project_file(self.top)
+        self.assertEqual((found['level'], found['see']), ('warning', magehand.PROJECT_SEE))
+        self.assertIn('add it with `kind: app`', found['text'])
+        self.write('magehand.yaml', magehand.PROJECT_TEXT['app'])
+        self.assertEqual(magehand.check_project_file(self.top), [])
+        self.assertEqual(magehand.project_kind(self.top), ('app', 'declared'))
+        self.assertEqual(magehand.yaml.safe_load(magehand.PROJECT_TEXT['designer']), {'kind': 'designer'})
+
+    def test_status_notes_a_missing_file_once_and_a_declared_one_never(self):
+        self.write('deploy/app.yaml', 'services: {}\n')
+        err = io.StringIO()
+        with mock.patch.object(magehand, 'checkout_top', lambda root=None: self.top), contextlib.redirect_stderr(err):
+            magehand.note_project_file()
+            self.write('magehand.yaml', 'kind: app\n')
+            magehand.note_project_file()
+        self.assertEqual(err.getvalue().count('\n'), 1)
+        self.assertIn('no magehand.yaml yet: add one with `kind: app`', err.getvalue())
+        err = io.StringIO()
+        (self.top / 'deploy/app.yaml').unlink()
+        (self.top / 'magehand.yaml').unlink()
+        with mock.patch.object(magehand, 'checkout_top', lambda root=None: self.top), contextlib.redirect_stderr(err):
+            magehand.note_project_file()  # not an app's checkout: nothing to say
+        self.assertEqual(err.getvalue(), '')
+
+    def test_app_commands_refuse_a_designer_project_by_name(self):
+        subprocess.run(['git', 'init', '-q', str(self.top)], check=True)
+        self.write('magehand.yaml', 'kind: designer\n')
+        for argv in (['rules', '--code', str(self.top)], ['check', '--code', str(self.top)]):
+            with self.assertRaises(SystemExit) as caught:
+                magehand.main(argv)
+            self.assertIn('is a Designer project', str(caught.exception.code), argv)
+
+    def test_the_session_hook_reads_a_declared_kind(self):
+        hook = magehand.SESSION_HOOK.format(generated='x', magehand='["magehand"]')
+        self.assertIn("(top / 'magehand.yaml').is_file() or any(", hook)
+        compile(hook, 'session.py', 'exec')  # still valid Python after format()
+        self.assertIn('.strip(chr(34) + chr(39))', hook)  # kind: "app" quoted is still an app
+
+
 class WorkflowRules(unittest.TestCase):
     """`magehand rules`: the guide's workflow page as .magehand/workflow.md in an app checkout, kept out of Git
     (homelab#743)."""
@@ -4442,6 +4531,7 @@ class WorkflowRules(unittest.TestCase):
         self.assertIn("is not an app's checkout", str(caught.exception.code))
 
     def test_the_commands_agents_run_refresh_it_quietly_and_never_fail(self):
+        (self.top / magehand.PROJECT_FILE).write_text('kind: app\n')  # declared: no note about it
         with mock.patch.object(magehand, 'checkout_top', lambda root=None: self.top):
             buf = io.StringIO()
             with contextlib.redirect_stderr(buf):
@@ -4454,6 +4544,7 @@ class WorkflowRules(unittest.TestCase):
                 REFRESH_WORKFLOW()  # unreadable: says nothing, doesn't raise
             self.assertEqual(buf.getvalue(), '')
             (self.top / 'ui-check.yaml').unlink()
+            (self.top / magehand.PROJECT_FILE).unlink()
             self.page = self.PAGE + 'x\n'
             REFRESH_WORKFLOW()  # not an app checkout: untouched
         self.assertEqual((self.top / magehand.WORKFLOW_FILE).read_text(), self.PAGE)
@@ -5706,7 +5797,9 @@ class Scaffold(unittest.TestCase):
             written = magehand.scaffold(root, 'demo', 'demo')
             self.assertEqual((root / 'Dockerfile').read_text(), 'FROM node\n')
             self.assertFalse(set(written) & set(magehand.SCAFFOLD_CODE + magehand.SCAFFOLD_BASE), written)
-            self.assertEqual(sorted(written), ['deploy/app.yaml', 'deploy/dev/kustomization.yaml', 'ui-check.yaml'])
+            self.assertEqual(sorted(written), ['deploy/app.yaml', 'deploy/dev/kustomization.yaml', 'magehand.yaml',
+                                               'ui-check.yaml'])
+            self.assertEqual(magehand.project_kind(root), ('app', 'declared'))
             self.assertEqual(magehand.scaffold(root, 'demo', 'demo'), [])  # safe to re-run
 
     def test_an_app_named_unlike_its_repo(self):
