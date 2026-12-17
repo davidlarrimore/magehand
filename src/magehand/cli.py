@@ -9073,14 +9073,14 @@ def remove_codex_copies():
     return removed
 
 
-def run_claude(*args, cwd=None):
+def run_claude(*args, cwd=None, timeout=300):
     """(exit code, the last JSON line or the output) of `claude plugin ARGS --json` (in `cwd`, for a project's
     plugins); (None, why) without Claude Code."""
     if not shutil.which('claude'):
         return None, 'Claude Code (`claude`) is not on PATH'
     try:
         out = subprocess.run(['claude', 'plugin', *args, '--json'], capture_output=True, text=True,  # nosec B603 B607  # noqa: PLW1510
-                             timeout=300, stdin=subprocess.DEVNULL, cwd=cwd)
+                             timeout=timeout, stdin=subprocess.DEVNULL, cwd=cwd)
     except (OSError, subprocess.TimeoutExpired) as error:
         return 1, str(error)
     found = {}
@@ -9418,10 +9418,14 @@ def sync_due(name, quiet):
         return True
 
 
-def mark_checked(name):
+def mark_checked(name, failed=False):
+    """Record that `name` was asked about now; a failed ask is asked again in an hour, not on every command."""
     stamp = CACHE / 'agents' / f'{name}.checked'
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.touch()
+    if failed:
+        then = time.time() - max(SYNC_HOURS - 1, 0) * 3600
+        os.utime(stamp, (then, then))
 
 
 def cached_tree(key, pin, files_of):
@@ -9458,17 +9462,23 @@ def plugin_skills(plugin, quiet):
                 raise ValueError(f'{path}/.claude-plugin/plugin.json has no version')
             pin = f'{plugin} {version}'
 
-            def files_of():
-                files = {}
-                for name in github_dir(APPS_REPO, f'{path}/skills'):
-                    for file in github_dir(APPS_REPO, f'{path}/skills/{name}'):
-                        if file.endswith('.md'):
+            def files_of():   # github_dir answers [] on any failure: a skill without its SKILL.md is a failed read
+                files, names = {}, github_dir(APPS_REPO, f'{path}/skills')
+                if not names:
+                    raise ValueError(f'{path}/skills: no skills listed')
+                for name in names:
+                    listed = github_dir(APPS_REPO, f'{path}/skills/{name}')
+                    if 'SKILL.md' not in listed:
+                        raise ValueError(f'{path}/skills/{name}: no SKILL.md listed')
+                    for file in listed:
+                        if file.endswith('.md'):   # what homelab-apps' check-plugins.py allows in a skill
                             files[f'{name}/{file}'] = (github_file(APPS_REPO, f'{path}/skills/{name}/{file}').encode(),
                                                        0o644)
                 return files
             tree = cached_tree(plugin, pin, files_of)
             mark_checked(plugin)
         except (SystemExit, OSError, ValueError, AttributeError) as error:
+            mark_checked(plugin, failed=True)
             if cached_pin(plugin) is None:
                 return {}, f'cannot read {APPS_REPO} {path} ({error or "no GitHub access"})'
             pin, tree = cached_pin(plugin), cached_tree(plugin, cached_pin(plugin), dict)
@@ -9523,12 +9533,15 @@ def exclude_skills(top, names):
         path.write_text(text)
 
 
-def sync_skill_folders(top, skills, write):
+def sync_skill_folders(top, skills, write, remove=True):
     """Bring the checkout's .agents/skills/ to `skills` ({name: (files, pin)}): {'written', 'current', 'removed',
     'stale', 'foreign'} lists of names. A folder magehand didn't write is never touched ('foreign'); one it wrote
     for a skill no longer in the kind is removed. With write=False nothing changes: 'stale' lists what would."""
     base = pathlib.Path(top) / AGENTS_SKILLS
     found = {key: [] for key in ('written', 'current', 'removed', 'stale', 'foreign')}
+    if base.parent.is_symlink() or base.is_symlink():   # it points outside the checkout: never written through
+        found['foreign'] = sorted(skills)
+        return found
     if write:   # first, so a folder being written never shows as untracked
         exclude_skills(top, [name for name in skills
                              if (base / name / DESIGN_MARKER).is_file() or not (base / name).exists()])
@@ -9544,7 +9557,7 @@ def sync_skill_folders(top, skills, write):
         else:
             replace_dir(target, files, pin)
             found['written'].append(name)
-    for marker in sorted(base.glob(f'*/{DESIGN_MARKER}')) if base.is_dir() else []:
+    for marker in sorted(base.glob(f'*/{DESIGN_MARKER}')) if base.is_dir() and remove else []:
         if marker.parent.name not in skills:
             if write:
                 shutil.rmtree(marker.parent, ignore_errors=True)
@@ -9593,16 +9606,22 @@ def sync_claude_plugin(top, plugin, quiet):
     mine = plugin_id(plugin)
     if not shutil.which('claude') or not sync_due(mine, quiet):
         return None, None
-    code, found = run_claude('marketplace', 'update', DEV_MARKETPLACE, cwd=top)
+    wait = 60 if quiet else 300
+
+    def claude(*args):
+        return run_claude(*args, cwd=top, timeout=wait)
+    code, found = claude('marketplace', 'update', DEV_MARKETPLACE)
     if code != 0:   # never added on this machine: as setup adds it
-        code, found = run_claude('marketplace', 'add', APPS_REPO, '--sparse', '.claude-plugin', 'plugins', cwd=top)
+        code, found = claude('marketplace', 'add', APPS_REPO, '--sparse', '.claude-plugin', 'plugins')
         if code != 0:
+            mark_checked(mine, failed=True)
             return None, f'`claude plugin marketplace add {APPS_REPO}`: {found}'
-    code, listed = run_claude('list', cwd=top)
+    code, listed = claude('list')
     have = isinstance(listed, list) and any(isinstance(p, dict) and p.get('id') == mine for p in listed)
     step = ('update', mine) if have else ('install', mine, '--scope', 'project')
-    code, found = run_claude(*step, cwd=top)
+    code, found = claude(*step)
     if code != 0:
+        mark_checked(mine, failed=True)
         return None, f'`claude plugin {" ".join(step)}`: {found}'
     mark_checked(mine)
     if not have:
@@ -9622,7 +9641,8 @@ def sync_agents(top, write=True, quiet=False, workflow=True):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if quiet else 0))
         except BlockingIOError:
-            return {'kind': project_kind(top)[0], 'skills': {}, 'workflow': None, 'claude': None, 'problems': []}
+            return {'kind': project_kind(top)[0], 'skills': {}, 'workflow': None, 'claude': None, 'problems': [],
+                    'notes': ['another sync is running']}
         try:
             return sync_agents_locked(pathlib.Path(top), write, quiet, workflow)
         finally:
@@ -9631,7 +9651,7 @@ def sync_agents(top, write=True, quiet=False, workflow=True):
 
 def sync_agents_locked(top, write, quiet, workflow):
     kind, why = project_kind(top)
-    result = {'kind': kind, 'skills': {}, 'workflow': None, 'claude': None, 'problems': []}
+    result = {'kind': kind, 'skills': {}, 'workflow': None, 'claude': None, 'problems': [], 'notes': []}
     if kind is None:
         if why and why not in ('declared', 'inferred'):
             result['problems'].append(why)
@@ -9641,15 +9661,16 @@ def sync_agents_locked(top, write, quiet, workflow):
     skills, problem = plugin_skills(profile['plugin'], quiet)
     if problem:
         problems.append(problem)
+    failed = []
     if profile['design']:
         design, failed = design_skill_files()
         skills.update(design)
         problems += failed
-    if skills or not problem:   # never remove the skills there because GitHub was unreachable
-        result['skills'] = sync_skill_folders(top, skills, write)
-        if result['skills']['foreign']:
-            problems.append(f'{AGENTS_SKILLS}/: {", ".join(result["skills"]["foreign"])} not written by magehand; '
-                            'left as they are, so the other agents may load an old copy')
+    # Remove only what a clean read of every source no longer lists: never because GitHub was unreachable.
+    result['skills'] = sync_skill_folders(top, skills, write, remove=not problem and not failed)
+    if result['skills']['foreign']:   # the repo's own (or another tool's, like `npx skills`): a note, not a problem
+        result['notes'] = [f'{AGENTS_SKILLS}/: {", ".join(result["skills"]["foreign"])} not written by magehand '
+                           '(the repo\'s own or another tool\'s); left as they are']
     if profile['workflow'] and workflow:
         result['workflow'], problem = sync_workflow(top, write=write)
         if problem:
@@ -9673,7 +9694,9 @@ def refresh_agents(root=None):
     """For the commands agents run anyway (status, check, verify, new) and the session hook: `agents sync`, quietly.
     One stderr line when it changed something; never fails the command."""
     top = checkout_top(root)
-    if not top or install_method() == 'managed':   # the VM's agents are set up by the platform (MANAGED_REFUSALS)
+    # Not the VM (its agents are the platform's: MANAGED_REFUSALS), nor CI, whose agents are none and whose home is
+    # wiped after every job (it would download the design skills each time).
+    if not top or install_method() == 'managed' or os.environ.get('CI'):
         return
     try:
         result = sync_agents(top, quiet=True, workflow=False)
@@ -9681,8 +9704,11 @@ def refresh_agents(root=None):
         return
     changed = result['skills'].get('written', []) + result['skills'].get('removed', [])
     if changed or (result['claude'] or '').startswith(('installed', 'updated')):
-        print(f'magehand: the coding agents\' {result["kind"]} setup refreshed (`magehand agents sync` says what)',
-              file=sys.stderr)
+        what = [f'{AGENTS_SKILLS}/ {verb}: {", ".join(result["skills"][key])}'
+                for key, verb in (('written', 'wrote'), ('removed', 'removed')) if result['skills'].get(key)]
+        if (result['claude'] or '').startswith(('installed', 'updated')):
+            what.append(f'Claude Code: {result["claude"]}')
+        print(f'magehand: the coding agents\' setup refreshed ({"; ".join(what)})', file=sys.stderr)
 
 
 def cmd_agents_sync(a):
@@ -9715,6 +9741,8 @@ def cmd_agents_sync(a):
                 print(f'  {WORKFLOW_FILE}: {WORKFLOW_STATES[result["workflow"]]}', file=sys.stderr)
             if result['claude']:
                 print(f'  Claude Code: {result["claude"]}', file=sys.stderr)
+            for note in result.get('notes', []):
+                print(f'  note: {note}', file=sys.stderr)
             for problem in result['problems']:
                 print(f'  problem: {problem}', file=sys.stderr)
         print(next_line(step))
@@ -13735,7 +13763,8 @@ def build_parser():
     asub = p.add_subparsers(dest='agents_action', metavar='ACTION', required=True, parser_class=Parser)
     q = asub.add_parser('sync', help="bring this checkout's coding-agent setup to its kind")
     q.add_argument('--code', default='.', metavar='DIR', help='the checkout (default: .)')
-    q.add_argument('--check', action='store_true', help='only report what is missing or out of date (exit 1 if so)')
+    q.add_argument('--check', action='store_true',
+                   help='only report what is missing or out of date (exit 1 if so; a fresh clone has it all missing)')
     q.add_argument('--quiet', action='store_true', help='print nothing; ask GitHub at most every 6 hours (hooks)')
     json_option(q)
     p = command('update-agents', cmd_agents, "update this repo's AGENTS.md from the template", "update the platform rules in this repo's AGENTS.md from homelab-app-template",
