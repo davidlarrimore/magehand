@@ -15,28 +15,33 @@
   once `live`; the lab's token goes to dev only). And one more: `magehand bucket` talks to the S3 endpoint the platform
   hands the app for *its own* bucket (R2 for dev and prod, the local
   Garage for `--env local`), because that is where the app's data is.
-  `setup`, `upgrade` (only when it installs a new version, or the approvals
-  were written by another one) and `skill --install` run Claude Code's own `claude
-  plugin marketplace add|update` and `plugin install|update` for the
-  homelab-dev plugin (Claude Code clones homelab-apps' plugin folders from
-  GitHub with the machine's git credentials) and set that one marketplace's
-  `autoUpdate` in Claude Code's user `settings.json` (nothing else there); the
-  Claude Code session hook runs the same quietly in the background (`skill
-  --refresh`) at most every 6 hours. A managed copy (the VM) installs no plugin
-  and only copies the skills as files, for Claude Code and Codex.
+  On a laptop nothing is installed for coding agents machine-wide
+  (homelab#1422 step 5): `setup`, `upgrade` (only when it installs a new
+  version, or the approvals were written by another one), `skill --install`
+  and the session hook's `skill --refresh` (at most every 6 hours) run
+  `claude plugin list` and, only to undo an older setup, `claude plugin
+  disable homelab-dev@homelab --scope user` (never uninstall: the repos that
+  enable it load its cached copy), and remove the skill folders an older
+  magehand wrote in `~/.claude` and `~/.codex` (only those with its marker).
+  A managed copy (the VM) installs no plugin and only copies the skills as
+  files, for Claude Code and Codex.
   `agents sync` (and, quietly, `status`, `check`, `verify`, `new` and `rules`
   in an app, and the session hook in an app or a Designer project, asking
   GitHub at most every 6 hours) sets up one checkout by
   its kind (homelab#1422): it reads the kind's plugin from homelab-apps into
   `~/.cache/magehand/agents`, copies its skills (and an app's pinned design
-  skills) into the checkout's `.agents/skills/` with a block in the clone's
-  `.git/info/exclude`, and where the repo's committed `.claude/settings.json`
-  enables the plugin runs `claude plugin marketplace update|add`, `install
-  --scope project` or `update` for it in that checkout. It never writes a
+  skills) into the checkout's `.agents/skills/`, an app's design skills for
+  Claude Code into `.claude/skills/` and `.claude/agents/impeccable/`, with a
+  block in the clone's `.git/info/exclude` (never a skill the repo pins in
+  `skills-lock.json`), and where the repo's committed `.claude/settings.json`
+  enables the plugin runs `claude plugin marketplace update|add` in that
+  checkout and `list`, `install --scope user` or `update`, and `disable
+  --scope user` from the home folder (one install per machine, off at user
+  scope, so it loads only where a repo turns it on). It never writes a
   committed file. How each tool reads a project: `docs/coding-agent-files.md`;
   read it before changing what magehand writes for coding agents.
-  `setup`, `upgrade`, `skill --install` and `agents sync` (an app's, into
-  its own cache) download the pinned design skills
+  `agents sync` (an app's, into its own cache; a managed copy's `setup`,
+  `upgrade` and `skill --install` machine-wide) downloads the pinned design skills
   (homelab#832) from GitHub: Impeccable's release zip
   (`github.com/pbakaus/impeccable/releases`, served from GitHub's release
   storage) and frontend-design's files at a pinned commit of

@@ -46,6 +46,10 @@ The one folder three of them share is **`.agents/skills/`** (Codex, agy, opencod
     second clone with only the committed file showed it enabled.
   - On a machine with no copy, the committed file alone fetches nothing; Claude Code reports it "isn't installed here".
     magehand has to run the install.
+  - **But a project-scope install is keyed by path** (re-tested 2026-12-17 with `claude -p`): a separate clone of the
+    same repo reported "enabled in project settings but isn't installed", while `claude plugin list` still showed the
+    first clone's install. A **user-scope install turned off at user scope** (`install --scope user`, then `disable
+    --scope user`) loads in every clone that turns it on and nowhere else; that is what magehand does.
 - **Overrides.** managed > `--settings` > `.claude/settings.local.json` > project > user. A user's `false` can't turn off
   a project's `true`; `settings.local.json` can.
 - **Updates.** Auto-update runs after the first message of a session, for marketplaces with `autoUpdate: true` (set it
@@ -137,16 +141,21 @@ The one folder three of them share is **`.agents/skills/`** (Codex, agy, opencod
 
 ## What magehand does with it
 
-`magehand agents sync` (homelab#1422 step 4) sets up one checkout by its kind (`magehand.yaml`):
+`magehand agents sync` (homelab#1422 steps 4 and 5) sets up one checkout by its kind (`magehand.yaml`). Nothing is
+installed machine-wide on a laptop: a session in any other repo gets none of it.
 
 - **Codex, Antigravity, opencode:** the kind's skills, copied into `.agents/skills/` (the one folder all three read),
   generated and kept out of Git by a block in the clone's `.git/info/exclude`. Codex takes them from there only: magehand
-  no longer copies skills into `~/.codex/skills` on a laptop, so they load in this repo and once. opencode also reads
-  `~/.claude/skills`, so in an app it sees Impeccable and frontend-design twice until the machine-wide Claude copies go
-  (homelab#1422 step 5). Impeccable's `.agents/skills` copy is the one its release writes for Codex (`$impeccable`, its
+  no longer copies skills into `~/.codex/skills` on a laptop, so they load in this repo and once. Impeccable's `.agents/skills` copy is the one its release writes for Codex (`$impeccable`, its
   Codex agent files); Antigravity and opencode use it as a plain skill. Its hooks are not installed (homelab#832).
-- **Claude Code:** the kind's plugin, installed (`--scope project`) and updated where the repo's committed
-  `.claude/settings.json` enables it. An app whose settings don't yet keeps the machine's `homelab-dev`.
+- **Claude Code:** the kind's plugin, installed once per machine at user scope and turned off there, and updated,
+  where the repo's committed `.claude/settings.json` enables it (which turns it on there); `magehand check` warns when an app's doesn't. An app's design skills are
+  copied into `.claude/skills/` (Impeccable's Claude flavour) and Impeccable's sub-agents into `.claude/agents/impeccable/`,
+  out of Git as above. An older setup's user-scope `homelab-dev` is turned **off** at user scope, not uninstalled: a
+  project's `true` beats the user's `false`, and an uninstall would also take the cached copy the enabling repos
+  load. Impeccable's own hooks in `~/.claude/settings.json` (if its installer added them) point at the removed
+  `~/.claude/skills/impeccable` and skip themselves.
+- **A skill the repo pins itself** (`skills-lock.json`, the `skills` CLI's) is left to it, in every folder.
 - **Instructions:** every tool reads `AGENTS.md`, which tells agents to read `.magehand/workflow.md` (an app's; Claude
   Code imports it through `CLAUDE.md`).
 - **Not yet:** per-tool MCP files (`.agents/mcp_config.json`, `.codex/config.toml`, `opencode.json`) and per-project
