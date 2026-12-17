@@ -34,8 +34,10 @@
   Claude Code into `.claude/skills/` and `.claude/agents/impeccable/`, with a
   block in the clone's `.git/info/exclude` (never a skill the repo pins in
   `skills-lock.json`), and where the repo's committed `.claude/settings.json`
-  enables the plugin runs `claude plugin marketplace update|add`, `install
-  --scope project` or `update` for it in that checkout. It never writes a
+  enables the plugin runs `claude plugin marketplace update|add` in that
+  checkout and `list`, `install --scope user` or `update`, and `disable
+  --scope user` from the home folder (one install per machine, off at user
+  scope, so it loads only where a repo turns it on). It never writes a
   committed file. How each tool reads a project: `docs/coding-agent-files.md`;
   read it before changing what magehand writes for coding agents.
   `agents sync` (an app's, into its own cache; a managed copy's `setup`,
