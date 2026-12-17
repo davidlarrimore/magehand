@@ -5371,7 +5371,6 @@ class PrWatch(unittest.TestCase):
         # homelab#742's review: a verdict names the issues it judged; a description closing another one needs a new one.
         self.assertIsNone(self.step(said((H, 'not_met'), body='Closes #5, closes #6'))[0])
         for name, pr in (('met', said((H, 'met'))), ('met after a not_met', said((H, 'not_met'), (H, 'met'))),
-                         ('an older head', said(('b' * 40, 'not_met'))), ('not OpenClaw', said((H, 'not_met'), who='x')),
                          ('no verdict', self.pr(review=[('APPROVED', H)])),
                          # #138's review: the gate's own conditions (homelab verify_gate)
                          ('closes no issue now', said((H, 'not_met'), body='Part of #5 (no longer closes it)')),
@@ -5380,6 +5379,58 @@ class PrWatch(unittest.TestCase):
                 got, what, _ = self.step(pr)
                 self.assertIsNone(got, what)
                 self.assertIn('waiting for the queue', what)
+        # Gated, and no verdict for this head yet: the verify is what it waits for, not the queue.
+        for name, pr in (('an older head', said(('b' * 40, 'not_met'))), ('not OpenClaw', said((H, 'not_met'), who='x'))):
+            with self.subTest(name):
+                got, what, _ = self.step(pr)
+                self.assertIsNone(got, what)
+                self.assertIn("waiting for the Requirements Owner's verify", what)
+
+    def test_an_approved_gated_pr_with_no_verify_says_the_spec_gate_holds_it(self):
+        # designer-service#92 (homelab, 2026-12-16): the merge waited for a verify that never ran, and the watch blamed
+        # the queue (or said "the owner decides the merge"). After the wait it names the gate and how to move it.
+        H = self.HEAD
+        pr = {**self.pr(review=[('APPROVED', H)], author='homelab-builder'), 'body': 'Closes #91', 'comments': []}
+        memory = {}
+        self.assertIsNone(self.step(pr, memory, now=0)[0])
+        got, what, step = self.step(pr, memory, now=magehand.WATCH_UNMERGED + 1)
+        self.assertEqual(got, 'stalled')
+        self.assertIn('no spec verify', what)
+        self.assertIn('#91', what)
+        self.assertIn('`magehand spec verify 12`', step)
+        self.assertIn('its answer gives the next step', step)
+        self.assertNotIn('queue', step)
+        # homelab's own repos have no spec gate (its NOT_APP_REPOS): the queue's wait, as before.
+        platform = {**pr, 'url': 'https://github.com/davidlarrimore/homelab/pull/12', 'author': {'login': 'davidlarrimore'}}
+        self.assertIn('waiting for the queue', self.step(platform, {}, now=0)[1])
+        # Not gated: the queue's own stall, as before.
+        got, what, step = self.step(self.pr(review=[('APPROVED', H)]), {}, now=0)
+        got, what, step = self.step(self.pr(review=[('APPROVED', H)]), {'approved': 0}, now=magehand.WATCH_UNMERGED + 1)
+        self.assertIn("OpenClaw's queue", step)
+
+    def test_a_clean_review_openclaw_could_not_approve_says_why(self):
+        # designer-service#92: the owner's push made the builder's head his; OpenClaw's review recommended approval and
+        # was a comment, and the watch said "the owner decides the merge". Its own line now says why and what merges it.
+        H = self.HEAD
+        pr = self.pr(review=[('COMMENTED', H)], author='homelab-builder')
+        pr['reviews'][0]['body'] = ('**OpenClaw code review** · risk: low\nFindings:\nNo problems found.\n'
+                                    'Recommendation: approve.\n\n**Not approved, though the review is clean:** its head was '
+                                    "written by the owner on the builder's PR. **To merge it:** leave the push to the builder.")
+        got, what, step = self.step(pr)
+        self.assertEqual(got, 'blocked')
+        self.assertNotIn(got, magehand.WATCH_DONE)
+        self.assertIn("written by the owner on the builder's PR", what)
+        self.assertEqual(step, 'leave the push to the builder')
+        # The owner did what it asked (approved): the queue's wait, not `blocked`.
+        approved = self.pr(review=[('COMMENTED', H), ('davidlarrimore', 'APPROVED', H)], author='davidlarrimore')
+        approved['reviews'][0]['body'] = pr['reviews'][0]['body']
+        got, what, _ = self.step(approved)
+        self.assertIsNone(got, what)
+        self.assertIn('the owner approved it', what)
+        self.assertEqual(self.step(approved, {'approved': 0}, now=magehand.WATCH_UNMERGED + 1)[0], 'stalled')
+        # The builder's PR without the line is its findings, never "the owner decides the merge".
+        got, what, step = self.step(self.pr(review=[('COMMENTED', H)], author='homelab-builder'))
+        self.assertEqual(got, 'findings', what)
 
     def test_live_test_holds_the_owners_homelab_pr_that_changes_openclaws_runtime(self):
         H, url = self.HEAD, 'https://github.com/davidlarrimore/homelab/pull/12'
@@ -10950,6 +11001,63 @@ class PrLineCaps(unittest.TestCase):
         root = self.repo({'AGENTS.md': 'Keep a PR under ~500 changed lines.\n'})
         with mock.patch.object(magehand, 'is_app_checkout', lambda r: False):
             self.assertEqual(magehand.check_pr_line_caps(root), [])
+
+
+class UiCheckNarrowed(unittest.TestCase):
+    """A selector moved from a page's `visible:` to one size only is a warning (homelab's designer-service#92: the
+    builder moved `.button.print` to `visible_desktop:` to hide a phone regression)."""
+
+    BASE = ('pages:\n  - name: asset\n    path: /a\n    visible: [.main, .button.print]\n'
+            '    visible_desktop: [.sidebar]\n  - name: home\n    path: /\n    visible: [.main]\n')
+
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.git('init', '-q', '-b', 'main')
+        for k, v in (('user.name', 'T'), ('user.email', 't@example.com'), ('commit.gpgsign', 'false')):
+            self.git('config', k, v)
+        (self.root / 'ui-check.yaml').write_text(self.BASE)
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'base')
+        self.git('switch', '-qc', 'work')
+
+    def git(self, *args):
+        return subprocess.run(['git', '-C', str(self.root), *args], check=True, capture_output=True, text=True).stdout
+
+    def check(self, text, base='main'):
+        (self.root / 'ui-check.yaml').write_text(text)
+        with mock.patch.object(magehand, 'is_app_checkout', lambda r: True), \
+                mock.patch.object(magehand, 'default_base', lambda r: base):
+            return magehand.check_ui_check_narrowed(self.root)
+
+    def test_a_selector_moved_to_one_size_is_a_warning(self):
+        moved = self.BASE.replace('visible: [.main, .button.print]', 'visible: [.main]').replace(
+            'visible_desktop: [.sidebar]', 'visible_desktop: [.sidebar, .button.print]')
+        found = self.check(moved)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]['level'], 'warning')
+        self.assertIn('page asset: `.button.print` moved from `visible:` to `visible_desktop:`', found[0]['text'])
+        self.assertIn('on a phone', found[0]['text'])
+        mobile = moved.replace('visible_desktop: [.sidebar, .button.print]', 'visible_desktop: [.sidebar]\n'
+                               '    visible_mobile: [.button.print]')
+        self.assertIn('on a desktop', self.check(mobile)[0]['text'])
+        self.git('commit', '-qam', 'moved')  # committed on the branch: still the branch's change
+        self.assertEqual(len(self.check(moved)), 1)
+
+    def test_other_changes_are_nothing(self):
+        for name, text in (('unchanged', self.BASE),
+                           ('removed, not moved', self.BASE.replace('[.main, .button.print]', '[.main]')),
+                           ('added', self.BASE.replace('[.main]\n', '[.main, .new]\n')),
+                           ('a page removed', self.BASE.split('  - name: home')[0]),
+                           ('already at one size before', self.BASE.replace('[.sidebar]', '[.sidebar, .button.print]')),
+                           ('moved to both sizes', self.BASE.replace('[.main, .button.print]', '[.main]').replace(
+                               '[.sidebar]', '[.sidebar, .button.print]\n    visible_mobile: [.button.print]')),
+                           ('unreadable', 'pages: [')):
+            with self.subTest(name):
+                self.assertEqual(self.check(text), [])
+        self.assertEqual(self.check(self.BASE.replace('[.main, .button.print]', '[.main]'), base='nowhere'), [])
+        with mock.patch.object(magehand, 'is_app_checkout', lambda r: False):
+            self.assertEqual(magehand.check_ui_check_narrowed(self.root), [])
 
 
 class DesignSidecar(unittest.TestCase):
