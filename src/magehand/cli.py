@@ -7844,7 +7844,7 @@ def check_ui_check_narrowed(root):
         if not page:
             continue
         for selector in sorted(was['visible'] - page['visible']):
-            sizes = [key for key in UI_CHECK_SIZES if selector in page[key] and selector not in was[key]]
+            sizes = [key for key in UI_CHECK_SIZES if selector in page[key]]
             if len(sizes) != 1:  # not moved, or moved to both sizes: still checked at both
                 continue
             other = 'a phone' if sizes == ['visible_desktop'] else 'a desktop'
@@ -11630,12 +11630,17 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
                 'tell the owner: OpenClaw has not taken the review (is it running?)'
         return None, 'review requested; waiting for OpenClaw to take it', None
     review = bot_review_of(pr, head)
-    if review and review.get('state') == 'APPROVED':
+    withheld = WITHHELD.search((review or {}).get('body') or '')
+    # A clean review OpenClaw couldn't approve whose step was the owner's approval, and he gave it: the same gates
+    # as OpenClaw's own approval (#188's review: a hold, a live test, a verdict still apply).
+    by_owner = bool(withheld) and owner_approved_head(pr, head)
+    if (review and review.get('state') == 'APPROVED') or by_owner:
+        approved = 'the owner approved it' if by_owner else 'approved'
         if held:
-            return 'held', f'approved; held (label `{HOLD}`): the queue will not merge it', \
+            return 'held', f'{approved}; held (label `{HOLD}`): the queue will not merge it', \
                 'nothing: the owner removes the label when it may merge'
         if live and not live_tested(pr):
-            return 'live-test', (f'approved; held for a live test: it changes what OpenClaw runs on its own '
+            return 'live-test', (f'{approved}; held for a live test: it changes what OpenClaw runs on its own '
                                  f'({", ".join(live[:3])}{", ..." if len(live) > 3 else ""}) and {head[:7]} has no '
                                  f'`{LIVE_TESTED}` label with a `{LIVE_TESTED}: <sha>` comment line for it'), \
                 (f"run the change's real entry path in OpenClaw's VM on live data (homelab "
@@ -11643,7 +11648,7 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
                  f'`{LIVE_TESTED}: {head}`, add the label (`gh pr edit {n} --add-label {LIVE_TESTED}`), then '
                  f'`magehand pr watch {n}`: the queue merges it')
         if running:
-            return None, 'approved; checks still running', None
+            return None, f'{approved}; checks still running', None
         verdict = head_verdict(pr, head)
         if verdict and verdict != 'met':  # homelab#742: the merge waits for `met`; this verdict holds it
             return 'findings', f"the Requirements Owner's verify of {head[:7]}: `{verdict}`; the merge waits for `met`", \
@@ -11655,21 +11660,14 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
         if now - memory['approved'] > WATCH_UNMERGED:
             if gate:  # the merge waits for `met`, and no verify of this head ever answered
                 issues = ', '.join(f'#{i}' for i in gate)
-                return 'stalled', (f'approved and green, but no spec verify of {head[:7]} after '
+                return 'stalled', (f'{approved} and green, but no spec verify of {head[:7]} after '
                                    f'{WATCH_UNMERGED // 60} minutes: the merge waits for `met` on {issues}'), \
                     f'`magehand spec verify {n}` asks for it now; its answer gives the next step'
-            return 'stalled', f'approved and green, not merged after {WATCH_UNMERGED // 60} minutes', \
+            return 'stalled', f'{approved} and green, not merged after {WATCH_UNMERGED // 60} minutes', \
                 "tell the owner: OpenClaw's queue has not merged it"
         if gate:
-            return None, "approved; waiting for the Requirements Owner's verify (the merge waits for `met`)", None
-        return None, 'approved; waiting for the queue to merge it', None
-    withheld = WITHHELD.search((review or {}).get('body') or '')
-    if withheld and owner_approved_head(pr, head):  # its step was the owner's approval, and he gave it
-        memory.setdefault('approved', now)
-        if now - memory['approved'] > WATCH_UNMERGED:
-            return 'stalled', f'the owner approved {head[:7]}, not merged after {WATCH_UNMERGED // 60} minutes', \
-                "tell the owner: OpenClaw's queue has not merged it (its message says why)"
-        return None, 'the owner approved it; waiting for the queue to merge it', None
+            return None, f"{approved}; waiting for the Requirements Owner's verify (the merge waits for `met`)", None
+        return None, f'{approved}; waiting for the queue to merge it', None
     if withheld:  # a clean review OpenClaw could not approve: its own line says why and what merges it
         return 'blocked', f'OpenClaw recommends {head[:7]} but did not approve it: {withheld.group(1)}', \
             withheld.group(2)

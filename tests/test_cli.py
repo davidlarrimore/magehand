@@ -5428,6 +5428,22 @@ class PrWatch(unittest.TestCase):
         self.assertIsNone(got, what)
         self.assertIn('the owner approved it', what)
         self.assertEqual(self.step(approved, {'approved': 0}, now=magehand.WATCH_UNMERGED + 1)[0], 'stalled')
+        # #188's review: the owner's approval passes the same gates as OpenClaw's (a hold, a verdict, running checks).
+        builders = self.pr(review=[('COMMENTED', H), ('davidlarrimore', 'APPROVED', H)], author='homelab-builder',
+                           labels=['hold'])
+        builders['reviews'][0]['body'] = pr['reviews'][0]['body']
+        self.assertEqual(self.step(builders)[0], 'held')
+        builders.update(labels=[], body='Closes #91', comments=[
+            {'author': {'login': magehand.BOT}, 'body': f'<!-- spec-verdict sha={H} issues=91 decision=not_met -->'}])
+        self.assertEqual(self.step(builders)[0], 'findings')
+        builders['comments'] = []
+        got, what, _ = self.step(builders)
+        self.assertIsNone(got, what)
+        self.assertIn("the owner approved it; waiting for the Requirements Owner's verify", what)
+        running = {**builders, 'statusCheckRollup': [{'name': 'tests', 'status': 'IN_PROGRESS', 'conclusion': None}]}
+        memory = {}
+        self.assertIn('checks still running', self.step(running, memory)[1])
+        self.assertNotIn('approved', memory)  # the stall clock starts only once the checks are done
         # The builder's PR without the line is its findings, never "the owner decides the merge".
         got, what, step = self.step(self.pr(review=[('COMMENTED', H)], author='homelab-builder'))
         self.assertEqual(got, 'findings', what)
@@ -11043,6 +11059,19 @@ class UiCheckNarrowed(unittest.TestCase):
         self.assertIn('on a desktop', self.check(mobile)[0]['text'])
         self.git('commit', '-qam', 'moved')  # committed on the branch: still the branch's change
         self.assertEqual(len(self.check(moved)), 1)
+
+    def test_a_selector_also_listed_at_one_size_and_dropped_from_visible_is_a_warning(self):
+        # #188's review: the base listed it in `visible:` and `visible_desktop:`; dropping it from `visible:` still
+        # stops the phone check.
+        both = self.BASE.replace('[.sidebar]', '[.sidebar, .button.print]')
+        (self.root / 'ui-check.yaml').write_text(both)
+        self.git('commit', '-qam', 'both')
+        self.git('switch', '-q', 'main')
+        self.git('merge', '-q', '--ff-only', 'work')
+        self.git('switch', '-q', 'work')
+        found = self.check(both.replace('visible: [.main, .button.print]', 'visible: [.main]'))
+        self.assertEqual(len(found), 1)
+        self.assertIn('on a phone', found[0]['text'])
 
     def test_other_changes_are_nothing(self):
         for name, text in (('unchanged', self.BASE),
