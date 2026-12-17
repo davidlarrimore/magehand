@@ -7784,8 +7784,8 @@ def check_design_sidecar(root):
     local = set((edited + '\n' + new).split())
     if DESIGN_SIDECAR in local:
         return []  # being written now: it is as new as this checkout's DESIGN.md
-    fix = ('run `/impeccable document` to refresh it from DESIGN.md (it keeps DESIGN.md as it is) and commit it '
-           'with the DESIGN.md change')
+    fix = ('run `/impeccable document`, asking it to refresh only the sidecar from DESIGN.md (it then keeps DESIGN.md '
+           'as it is), and commit it with the DESIGN.md change')
     see = 'design "The app\'s design files"'
     if 'DESIGN.md' in local:
         return [finding('warning', DESIGN_SIDECAR, 'DESIGN.md has changes here that this file doesn\'t, so its '
@@ -7797,6 +7797,64 @@ def check_design_sidecar(root):
         return []
     return [finding('warning', DESIGN_SIDECAR, f'DESIGN.md changed ({md[:7]}) after this file was last written '
                     f'({sidecar[:7]}), so its tokens and component snippets may contradict DESIGN.md: {fix}', see)]
+
+
+UI_CHECK_SIZES = ('visible_desktop', 'visible_mobile')
+
+
+def ui_check_pages(text):
+    """{page name: {key: set of selectors}} from ui-check.yaml's text, for `visible` and UI_CHECK_SIZES; {} when it
+    can't be read (the browser check itself reports a broken file)."""
+    try:
+        doc = yaml.safe_load(text or '') or {}
+    except yaml.YAMLError:
+        return {}
+    pages = doc.get('pages') if isinstance(doc, dict) else None
+    found = {}
+    for page in pages if isinstance(pages, list) else []:
+        if isinstance(page, dict) and isinstance(page.get('name'), str):
+            found[page['name']] = {key: {str(x) for x in page.get(key) or [] if isinstance(x, str)}
+                                   if isinstance(page.get(key), list) else set()
+                                   for key in ('visible',) + UI_CHECK_SIZES}
+    return found
+
+
+def check_ui_check_narrowed(root):
+    """A warning for each selector this branch moved from a page's `visible:` to `visible_desktop:` or
+    `visible_mobile:` in ui-check.yaml (homelab's designer-service#92, 2026-12-16: a fix moved `.button.print` to
+    `visible_desktop:` to hide that an approver's new controls pushed it below a phone's first screen). The browser
+    check then no longer checks it at the other size, which hides the layout bug instead of fixing it. A warning: a
+    page may mean to hide it at one size (a sidebar that collapses on a phone), and then the PR says so. Compared
+    with the merge base on origin's default branch; skipped outside an app's own repo, without git or that base."""
+    root = pathlib.Path(root)
+    if not is_app_checkout(root) or not (root / 'ui-check.yaml').is_file():
+        return []
+    head = git_out(['rev-parse', 'HEAD'], root)
+    base = git_out(['merge-base', head, default_base(root)], root) if head else None
+    before = git_out(['show', f'{base}:ui-check.yaml'], root) if base else None
+    if before is None:
+        return []
+    try:
+        now = ui_check_pages((root / 'ui-check.yaml').read_text())
+    except OSError:
+        return []
+    found = []
+    for name, was in sorted(ui_check_pages(before).items()):
+        page = now.get(name)
+        if not page:
+            continue
+        for selector in sorted(was['visible'] - page['visible']):
+            sizes = [key for key in UI_CHECK_SIZES if selector in page[key]]
+            if len(sizes) != 1:  # not moved, or moved to both sizes: still checked at both
+                continue
+            other = 'a phone' if sizes == ['visible_desktop'] else 'a desktop'
+            found.append(finding('warning', 'ui-check.yaml', f'page {name}: `{selector}` moved from `visible:` to '
+                                 f'`{sizes[0]}:` on this branch, so the browser check no longer checks it on '
+                                 f'{other}: if the change pushed it off that screen, fix the layout and keep it in '
+                                 '`visible:`; if the page means to move it there, check it where it went (a `steps` '
+                                 'click that opens it) and say so in the PR',
+                                 'rules "Web UI"'))
+    return found
 
 
 def check_merged_branch(root):
@@ -8112,7 +8170,7 @@ def cmd_check(a):
     skipped = [s for s in skipped if s not in hard]
     if not manifests_only:
         found += (check_code(root, app, catalog) + check_agents_drift(root) + check_merged_branch(root)
-                  + check_pr_line_caps(root) + check_design_sidecar(root))
+                  + check_pr_line_caps(root) + check_design_sidecar(root) + check_ui_check_narrowed(root))
     report_check(a, name, root, app, found, skipped, 'lab')
 
 
@@ -8124,7 +8182,8 @@ def check_railway(a, name, root, entry, catalog, found):
     found = found + (check_railway_app(app, catalog, root) if app else railway_deploy_files(root, entry))
     if not a.manifests_only:
         found += (check_code(root, app, catalog, host='railway') + check_agents_drift(root)
-                  + check_merged_branch(root) + check_pr_line_caps(root) + check_design_sidecar(root))
+                  + check_merged_branch(root) + check_pr_line_caps(root) + check_design_sidecar(root)
+                  + check_ui_check_narrowed(root))
     report_check(a, name, root, app, found, [], 'railway')
 
 
@@ -11391,7 +11450,7 @@ def cmd_pr(a):
 # needs the agent or the PR is done, then prints what happened and the next step and exits, so an agent that
 # runs it in the background (Claude Code wakes when it exits) or in the foreground (Codex) picks the work up.
 # Exit 0: done (`result` merged, held, green, reviewed); 1: something to do, `next:` says what (findings,
-# failed, cancelled, closed, stalled, unrequested, live-test, timeout). Usage errors exit 2, as everywhere.
+# blocked, failed, cancelled, closed, stalled, unrequested, live-test, timeout). Usage errors exit 2, as everywhere.
 
 WATCH_FIELDS = PR_FIELDS + ',reviews,assignees,labels,files,comments'
 # The Requirements Owner's verdict on a head (homelab#742): OpenClaw's comment carries this mark, and a PR that closes
@@ -11401,12 +11460,29 @@ GATED_AUTHORS = (OWNER.lower(), 'homelab-builder')  # whose PRs the gate holds: 
 CLOSING = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+#(\d+)\b', re.IGNORECASE)  # homelab's CLOSES
 
 
+def gated_issues(pr):
+    """The issues whose spec gates this PR's merge (homelab's verify_gate), sorted; [] where the gate doesn't apply:
+    a PR that closes no issue, or someone else's (#138's review: a description edited to drop its `Closes #N` leaves
+    the old verdict behind, and the queue no longer waits for it)."""
+    if login_of(pr.get('author')) not in GATED_AUTHORS or pr_repo_name(pr) in UNGATED_REPOS:
+        return []
+    return sorted({int(n) for n in CLOSING.findall(pr.get('body') or '')})
+
+
+UNGATED_REPOS = ('homelab', 'homelab-apps')  # homelab's NOT_APP_REPOS: the platform's own repos have no spec gate
+
+
+def pr_repo_name(pr):
+    """The repo name (no owner) of a PR from its URL, lowercased, or ''."""
+    parts = (pr.get('url') or '').split('/')
+    return parts[4].lower() if len(parts) > 4 else ''
+
+
 def head_verdict(pr, head):
     """The latest verify decision OpenClaw's comments give for `head`, or None; None too where the gate doesn't apply
-    (homelab's verify_gate): a PR that closes no issue, or someone else's (#138's review: a description edited to
-    drop its `Closes #N` leaves the old verdict behind, and the queue no longer waits for it)."""
-    closes = sorted({int(n) for n in CLOSING.findall(pr.get('body') or '')})
-    if login_of(pr.get('author')) not in GATED_AUTHORS or not closes:
+    (gated_issues)."""
+    closes = gated_issues(pr)
+    if not closes:
         return None
     want, found = ','.join(map(str, closes)), None  # a verdict for these issues: another list needs a new one
     for c in pr.get('comments') or []:
@@ -11415,6 +11491,10 @@ def head_verdict(pr, head):
                 if sha == head and issues == want:
                     found = decision
     return found
+# OpenClaw's line in a review that recommends approval but isn't one (homelab's withheld_reason, designer-service#92:
+# the owner's push made the builder's head his, and the watch said "the owner decides the merge"). Keep in step.
+WITHHELD = re.compile(r'^\*\*Not approved, though the review is clean:\*\* (.+?)\.? \*\*To merge it:\*\* (.+?)\.?\s*$',
+                      re.MULTILINE)
 WATCH_POLL = 30           # seconds between reads
 WATCH_TIMEOUT = 60        # minutes, by default
 WATCH_UNPICKED = 15 * 60  # seconds a requested review may wait unqueued before it is reported
@@ -11451,6 +11531,13 @@ def bot_review_of(pr, head):
 def bot_reviews(pr):
     """How many reviews OpenClaw has posted on the PR."""
     return sum(login_of(r.get('author')) == BOT.lower() for r in pr.get('reviews') or [])
+
+
+def owner_approved_head(pr, head):
+    """True if the owner's latest deciding review of `head` approves it."""
+    mine = [r for r in pr.get('reviews') or [] if login_of(r.get('author')) == OWNER.lower()
+            and (r.get('commit') or {}).get('oid') == head and r.get('state') in ('APPROVED', 'CHANGES_REQUESTED')]
+    return bool(mine) and mine[-1].get('state') == 'APPROVED'
 
 
 def owner_verdict(pr, head):
@@ -11543,12 +11630,17 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
                 'tell the owner: OpenClaw has not taken the review (is it running?)'
         return None, 'review requested; waiting for OpenClaw to take it', None
     review = bot_review_of(pr, head)
-    if review and review.get('state') == 'APPROVED':
+    withheld = WITHHELD.search((review or {}).get('body') or '')
+    # A clean review OpenClaw couldn't approve whose step was the owner's approval, and he gave it: the same gates
+    # as OpenClaw's own approval (#188's review: a hold, a live test, a verdict still apply).
+    by_owner = bool(withheld) and owner_approved_head(pr, head)
+    if (review and review.get('state') == 'APPROVED') or by_owner:
+        approved = 'the owner approved it' if by_owner else 'approved'
         if held:
-            return 'held', f'approved; held (label `{HOLD}`): the queue will not merge it', \
+            return 'held', f'{approved}; held (label `{HOLD}`): the queue will not merge it', \
                 'nothing: the owner removes the label when it may merge'
         if live and not live_tested(pr):
-            return 'live-test', (f'approved; held for a live test: it changes what OpenClaw runs on its own '
+            return 'live-test', (f'{approved}; held for a live test: it changes what OpenClaw runs on its own '
                                  f'({", ".join(live[:3])}{", ..." if len(live) > 3 else ""}) and {head[:7]} has no '
                                  f'`{LIVE_TESTED}` label with a `{LIVE_TESTED}: <sha>` comment line for it'), \
                 (f"run the change's real entry path in OpenClaw's VM on live data (homelab "
@@ -11556,20 +11648,31 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
                  f'`{LIVE_TESTED}: {head}`, add the label (`gh pr edit {n} --add-label {LIVE_TESTED}`), then '
                  f'`magehand pr watch {n}`: the queue merges it')
         if running:
-            return None, 'approved; checks still running', None
+            return None, f'{approved}; checks still running', None
         verdict = head_verdict(pr, head)
         if verdict and verdict != 'met':  # homelab#742: the merge waits for `met`; this verdict holds it
             return 'findings', f"the Requirements Owner's verify of {head[:7]}: `{verdict}`; the merge waits for `met`", \
                 (f'`gh pr ready {n} --undo`, fix what its answer on the PR lists, push '
                  f'until green, then `magehand pr ready {n}` and `magehand pr watch {n}`. Nothing to push (the owner '
                  f'fixed the spec or answered): `magehand spec verify {n}` judges the same head again')
+        gate = gated_issues(pr) if not verdict else []  # approved, no verdict yet: OpenClaw's verify comes next
         memory.setdefault('approved', now)
         if now - memory['approved'] > WATCH_UNMERGED:
-            return 'stalled', f'approved and green, not merged after {WATCH_UNMERGED // 60} minutes', \
+            if gate:  # the merge waits for `met`, and no verify of this head ever answered
+                issues = ', '.join(f'#{i}' for i in gate)
+                return 'stalled', (f'{approved} and green, but no spec verify of {head[:7]} after '
+                                   f'{WATCH_UNMERGED // 60} minutes: the merge waits for `met` on {issues}'), \
+                    f'`magehand spec verify {n}` asks for it now; its answer gives the next step'
+            return 'stalled', f'{approved} and green, not merged after {WATCH_UNMERGED // 60} minutes', \
                 "tell the owner: OpenClaw's queue has not merged it"
-        return None, 'approved; waiting for the queue to merge it', None
-    if review and author != OWNER.lower():  # OpenClaw approves only the owner's PRs: a comment is its whole review
-        return 'reviewed', f"OpenClaw reviewed {head[:7]} (it approves only the owner's PRs)", \
+        if gate:
+            return None, f"{approved}; waiting for the Requirements Owner's verify (the merge waits for `met`)", None
+        return None, f'{approved}; waiting for the queue to merge it', None
+    if withheld:  # a clean review OpenClaw could not approve: its own line says why and what merges it
+        return 'blocked', f'OpenClaw recommends {head[:7]} but did not approve it: {withheld.group(1)}', \
+            withheld.group(2)
+    if review and author not in GATED_AUTHORS:  # OpenClaw approves only the owner's and the builder's PRs
+        return 'reviewed', f"OpenClaw reviewed {head[:7]} (it approves only the owner's and the builder's PRs)", \
             "read its review; the owner decides the merge"
     if review:
         return 'findings', f"OpenClaw's review of {head[:7]} has findings", \
