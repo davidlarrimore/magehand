@@ -3416,6 +3416,31 @@ class Skill(unittest.TestCase):
         self.assertFalse(old.exists())
         self.assertEqual(done, [f'Claude Code: homelab-dev@homelab (auto-updates from {magehand.APPS_REPO})'])
 
+    def test_refresh_says_only_what_changed(self):
+        versions = []
+
+        def run_claude(*args):
+            self.calls.append(args)
+            if args == ('list',):
+                return 0, [{'id': magehand.DEV_PLUGIN_ID, 'version': versions.pop(0)}]
+            return 0, {'outcome': 'ok'}
+
+        def refresh(listed):
+            versions[:] = listed  # skill_installed's look, then before and after the install
+            out = io.StringIO()
+            with mock.patch.object(magehand, 'run_claude', run_claude), \
+                    mock.patch.object(magehand, 'set_auto_update', lambda _s: None), \
+                    mock.patch.object(magehand, 'install_method', lambda *a: 'uv'), \
+                    mock.patch.object(magehand, 'install_design_skills', lambda: ([], [])), \
+                    mock.patch.object(magehand, 'github_token', lambda: 't'), \
+                    mock.patch.object(magehand, 'lab_health', lambda: 200), \
+                    contextlib.redirect_stdout(out):
+                magehand.setup_refresh('lab.example.com')
+            return [line for line in out.getvalue().splitlines() if line.startswith('refreshed')]
+        self.assertEqual(refresh(['1.0.5', '1.0.5', '1.0.6']),
+                         [f'refreshed Claude Code: {magehand.DEV_PLUGIN_ID} (1.0.5 -> 1.0.6)'])
+        self.assertEqual(refresh(['1.0.6', '1.0.6', '1.0.6']), [])
+
     def test_a_skill_magehand_did_not_write_stays(self):
         mine = self.old_skill(self.claude, '---\nname: homelab-app\n---\n# My own notes\n')
         with mock.patch.object(magehand, 'install_method', lambda *a: 'uv'):
@@ -6096,6 +6121,10 @@ class Approvals(unittest.TestCase):
         self.assertIn('refreshed the pre-approved commands', out)
         self.assertNotEqual((self.plugin / 'hooks/approve.py').read_text(), 'stale')
         self.assertEqual(out.splitlines()[-1], 'next: nothing')
+        with mock.patch.object(magehand, 'github_token', lambda: 't'), \
+                mock.patch.object(magehand, 'lab_health', lambda: 200):
+            _, out, _ = CommandLine.run_main(self, 'setup', '--refresh')
+        self.assertNotIn('refreshed', out)  # nothing changed: it says nothing about them (homelab#1422 step 0)
         with mock.patch.object(magehand, 'github_token', lambda: sys.exit('no token')), \
                 mock.patch.object(magehand, 'lab_health', lambda: None), \
                 mock.patch.object(magehand, 'local_network_blocked', lambda: False):
@@ -6109,23 +6138,41 @@ class Approvals(unittest.TestCase):
         self.assertNotIn('not reachable', out)
         self.assertEqual(out.splitlines()[-1], 'next: nothing')
 
-    def test_upgrade_runs_the_new_versions_quiet_setup(self):
+    def upgrade_calls(self, latest):
+        """`magehand upgrade` from 0.38.0 with `latest` released: (code, out, the commands it ran, minus argv[0])."""
         calls = []
 
         def run(cmd, **kw):
             calls.append(cmd[1:])
-            return mock.Mock(returncode=0, stdout='0.38.0\n', stderr='')
+            return mock.Mock(returncode=0, stdout=f'{latest}\n', stderr='')
         with tempfile.TemporaryDirectory() as tmp:
             exe = pathlib.Path(tmp) / 'magehand'
             exe.write_text('')
             with mock.patch.object(magehand, 'install_method', lambda: 'uv'), \
                     mock.patch.object(magehand, 'installed_version', lambda: '0.38.0'), \
-                    mock.patch.object(magehand, 'latest_version', lambda max_age=0: '0.38.0'), \
+                    mock.patch.object(magehand, 'latest_version', lambda max_age=0: latest), \
                     mock.patch.object(magehand.sys, 'executable', str(pathlib.Path(tmp) / 'python')), \
                     mock.patch.object(magehand.subprocess, 'run', run):
                 code, out, _ = CommandLine.run_main(self, 'upgrade')
+        return code, out, calls
+
+    def test_upgrade_runs_the_new_versions_quiet_setup(self):
+        code, _, calls = self.upgrade_calls('0.39.0')
         self.assertEqual(code, 0)
-        self.assertEqual(calls, [['version'], ['setup', '--refresh']])
+        self.assertEqual(calls[-2:], [['version'], ['setup', '--refresh']])
+
+    def test_upgrade_with_nothing_new_leaves_the_skills_and_approvals_alone(self):
+        # homelab#1422 step 0: every `magehand upgrade` rewrote the skills and approvals, a new version or not
+        with mock.patch.object(magehand, 'installed_version', lambda: '0.38.0'):
+            magehand.install_approvals()
+        code, out, calls = self.upgrade_calls('0.38.0')
+        self.assertEqual((code, calls), (0, []))
+        self.assertEqual(out.splitlines(), ['magehand 0.38.0 is the latest', 'next: nothing'])
+        # approvals an older version wrote (magehand installed some other way): refreshed, though nothing is new
+        plugin_json = self.plugin / '.claude-plugin' / 'plugin.json'
+        plugin_json.write_text(json.dumps({'name': magehand.APPROVALS_PLUGIN, 'version': '0.37.0'}))
+        code, out, calls = self.upgrade_calls('0.38.0')
+        self.assertEqual((code, calls), (0, [['version'], ['setup', '--refresh']]))
 
     def upgrade_with_refresh(self, refresh_code, skill_code=0):
         calls = []
@@ -6134,12 +6181,12 @@ class Approvals(unittest.TestCase):
             calls.append(cmd[1:])
             code = {('setup', '--refresh'): refresh_code, ('skill', '--install'): skill_code}.get(tuple(cmd[1:]), 0)
             return mock.Mock(returncode=code,
-                             stdout='0.38.0\n', stderr='')
+                             stdout='0.39.0\n', stderr='')
         with tempfile.TemporaryDirectory() as tmp:
             (pathlib.Path(tmp) / 'magehand').write_text('')
             with mock.patch.object(magehand, 'install_method', lambda: 'uv'), \
                     mock.patch.object(magehand, 'installed_version', lambda: '0.38.0'), \
-                    mock.patch.object(magehand, 'latest_version', lambda max_age=0: '0.38.0'), \
+                    mock.patch.object(magehand, 'latest_version', lambda max_age=0: '0.39.0'), \
                     mock.patch.object(magehand.sys, 'executable', str(pathlib.Path(tmp) / 'python')), \
                     mock.patch.object(magehand.subprocess, 'run', run):
                 code, out, _ = CommandLine.run_main(self, 'upgrade')
