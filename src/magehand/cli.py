@@ -9165,15 +9165,14 @@ def plugin_per_project():
     a user-scope install an older setup made is turned off at user scope, never uninstalled, so its copy stays for
     the repos that enable it (a project's `true` beats the user's `false`; an uninstall would take the copy from
     them too). Returns (done, problem or None)."""
-    code, listed = run_claude('list')
+    code, users = user_installed({DEV_PLUGIN_ID})
     if code is None:
         return None, None   # no Claude Code: nothing machine-wide
-    if code != 0 or not isinstance(listed, list):
-        return None, f'`claude plugin list`: {listed}'
-    if any(isinstance(p, dict) and p.get('id') == DEV_PLUGIN_ID and p.get('scope') == 'user' and p.get('enabled')
-           for p in listed):
-        code, found = run_claude('disable', DEV_PLUGIN_ID, '--scope', 'user')
-        if code != 0:
+    if code != 0:
+        return None, f'`claude plugin list`: {users}'
+    if users.get(DEV_PLUGIN_ID):
+        code, found = run_claude('disable', DEV_PLUGIN_ID, '--scope', 'user', cwd=str(HOME))
+        if code != 0 and not gone_already(found):
             return None, f'`claude plugin disable {DEV_PLUGIN_ID} --scope user`: {found}'
         print(f'turned {DEV_PLUGIN_ID} off machine-wide: it loads in the repos whose .claude/settings.json turns it '
               'on (`magehand agents sync`)', file=sys.stderr)
@@ -9669,9 +9668,32 @@ def project_settings_problems(top, profile):
     return enabled, problems
 
 
+def user_installed(plugin_ids):
+    """(code, {id: enabled} of the user-scope installs among `plugin_ids`, or the error). Whether one is turned on
+    is read from Claude Code's user settings, not from `list`: inside a repo that turns it on, `list` reports it on."""
+    code, listed = run_claude('list', cwd=str(HOME))
+    if code != 0 or not isinstance(listed, list):
+        return code, listed
+    try:
+        enabled = json.loads((claude_dir() / 'settings.json').read_text()).get('enabledPlugins') or {}
+    except (OSError, ValueError, AttributeError):
+        enabled = {}
+    return code, {p.get('id'): enabled.get(p.get('id')) is not False for p in listed
+                  if isinstance(p, dict) and p.get('scope') == 'user' and p.get('id') in plugin_ids}
+
+
+def gone_already(found):
+    """Whether a `claude plugin` answer says the step had nothing to do (it exits 1 for that)."""
+    text = json.dumps(found) if isinstance(found, (dict, list)) else str(found)
+    return 'already_in_goal_state' in text or 'alreadyInGoalState' in text or 'already disabled' in text
+
+
 def sync_claude_plugin(top, plugin, quiet):
-    """Install the repo's plugin for Claude Code if this machine lacks it, else update it (at most every SYNC_HOURS
-    when quiet). (what happened, problem); nothing without Claude Code."""
+    """Make the repo's plugin load here and update it (at most every SYNC_HOURS when quiet): one install per
+    machine, at user scope and turned off there, which every repo whose .claude/settings.json turns it on loads (a
+    project's `true` beats the user's `false`) and no other repo does. A project-scope install would load in that
+    one folder only: Claude Code keys it by path, so a second clone or a moved checkout would find "not installed"
+    while `list` still shows it. (what happened, problem); nothing without Claude Code."""
     mine = plugin_id(plugin)
     if not shutil.which('claude') or not sync_due(mine, quiet):
         return None, None
@@ -9685,13 +9707,22 @@ def sync_claude_plugin(top, plugin, quiet):
         if code != 0:
             mark_checked(mine, failed=True)
             return None, f'`claude plugin marketplace add {APPS_REPO}`: {found}'
-    code, listed = claude('list')
-    have = isinstance(listed, list) and any(isinstance(p, dict) and p.get('id') == mine for p in listed)
-    step = ('update', mine) if have else ('install', mine, '--scope', 'project')
-    code, found = claude(*step)
+    code, users = user_installed({mine})
     if code != 0:
         mark_checked(mine, failed=True)
-        return None, f'`claude plugin {" ".join(step)}`: {found}'
+        return None, f'`claude plugin list`: {users}'
+    have = mine in users
+    steps = [('update', mine)] if have else [('install', mine, '--scope', 'user')]
+    if not have or users[mine]:
+        steps.append(('disable', mine, '--scope', 'user'))   # on only where a repo turns it on
+    for step in steps:
+        code, found = run_claude(*step, cwd=str(HOME), timeout=wait)
+        if code != 0 and not (step[0] == 'disable' and gone_already(found)):
+            mark_checked(mine, failed=True)
+            return None, f'`claude plugin {" ".join(step)}`: {found}'
+        if step[0] in ('update', 'install'):
+            outcome = found
+    found = outcome
     mark_checked(mine)
     if not have:
         return f'installed {mine}', None
@@ -9738,6 +9769,9 @@ def sync_agents_locked(top, write, quiet, workflow):
             places.setdefault(place, {}).update(design)
             failed += [m for m in missed if m not in failed]
         problems += failed
+    own = top / CLAUDE_SKILLS / 'impeccable'
+    if CLAUDE_AGENTS in places and own.exists() and not (own / DESIGN_MARKER).is_file():
+        places[CLAUDE_AGENTS].pop('impeccable', None)   # its sub-agents only beside the Impeccable magehand pinned
     locked = locked_skills(top)
     if locked:   # pinned by the repo itself (skills-lock.json): its own tool writes them
         places = {place: {k: v for k, v in found.items() if k not in locked} for place, found in places.items()}
@@ -9945,7 +9979,7 @@ found = ask(['version', '--json'])
 if found.get('newer'):
     said.append('magehand ' + str(found.get('latest')) + ' is out; this machine has ' + str(found.get('version')) +
                 '. Tell the user before any platform work: `magehand upgrade` updates it, and with it the '
-                'design skills and the pre-approved commands.')
+                'pre-approved commands.')
 # An app's checkout: the agents' rules (.magehand/workflow.md), which CLAUDE.md imports. This session has already
 # loaded whatever was there, so a refresh reaches the next session; this one is told to read the page now.
 project = ''
@@ -14054,7 +14088,9 @@ def build_parser():
                 'an archived repo is not checked. Run it at the start of a session. Exit 1 on a failure.\n\n'
                 'examples:\n  magehand doctor\n  magehand doctor --json')
     json_option(p)
-    p = command('skill', cmd_skill, 'print the homelab-app skill, or install the skills for coding agents', f'print the homelab-app skill (from {APPS_REPO}), or install the {DEV_PLUGIN} plugin and the design skills for coding agents')
+    p = command('skill', cmd_skill, 'print the homelab-app skill, or set this machine up for the coding agents',
+                f'print the homelab-app skill (from {APPS_REPO}), or set this machine up for the coding agents (on a laptop '
+                'nothing machine-wide: each repo gets its skills from `magehand agents sync`)')
     p.add_argument('--install', action='store_true', help="set this machine up for it (each repo then gets its own: `agents sync`)")
     p.add_argument('--refresh', action='store_true', help=argparse.SUPPRESS)  # the session hook's background run
     command('upgrade', cmd_upgrade, 'upgrade magehand, its skill and approvals',

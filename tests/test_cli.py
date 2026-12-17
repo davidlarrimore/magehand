@@ -3385,7 +3385,7 @@ class Skill(unittest.TestCase):
         self.calls = []
         self.real_run_claude = magehand.run_claude
 
-        def run_claude(*args):  # as Claude Code does: adding the marketplace declares it in the user settings
+        def run_claude(*args, **_):  # as Claude Code does: adding the marketplace declares it in the user settings
             self.calls.append(args)
             if args[:2] == ('marketplace', 'add'):
                 self.claude.mkdir(exist_ok=True)
@@ -3409,7 +3409,7 @@ class Skill(unittest.TestCase):
         # homelab#1422 step 5: homelab-dev loads only where a repo's .claude/settings.json turns it on.
         old = self.old_skill(self.claude)
 
-        def run_claude(*args):
+        def run_claude(*args, **_):
             self.calls.append(args)
             if args == ('list',):
                 return 0, [{'id': magehand.DEV_PLUGIN_ID, 'scope': 'user', 'enabled': True},
@@ -3422,8 +3422,9 @@ class Skill(unittest.TestCase):
         self.assertFalse(old.exists())
         self.assertEqual(done, ["Claude Code: homelab-dev@homelab per repo, where its .claude/settings.json turns it on"])
         self.calls.clear()
+        (self.claude / 'settings.json').write_text(json.dumps({'enabledPlugins': {magehand.DEV_PLUGIN_ID: False}}))
 
-        def off(*args):
+        def off(*args, **_):
             self.calls.append(args)
             return 0, [{'id': magehand.DEV_PLUGIN_ID, 'scope': 'user', 'enabled': False}]
         with mock.patch.object(magehand, 'install_method', lambda *a: 'uv'), mock.patch.object(magehand, 'run_claude', off):
@@ -3449,7 +3450,7 @@ class Skill(unittest.TestCase):
     def test_refresh_says_only_what_changed(self):
         versions = []
 
-        def run_claude(*args):
+        def run_claude(*args, **_):
             self.calls.append(args)
             if args == ('list',):
                 return 0, [{'id': magehand.DEV_PLUGIN_ID, 'version': versions.pop(0)}]
@@ -3494,7 +3495,7 @@ class Skill(unittest.TestCase):
         self.assertEqual((old / 'SKILL.md').read_text(), '---\nname: homelab-app\n---\nnew\n')
 
     def test_a_failed_step_is_a_warning_and_stops_the_rest(self):
-        def failing(*args):
+        def failing(*args, **_):
             self.calls.append(args)
             return 1, 'Plugin "homelab-dev" not found'
         err = io.StringIO()
@@ -11340,12 +11341,21 @@ class AgentsSync(unittest.TestCase):
 
         def run_claude(*args, cwd=None, timeout=300):
             self.claude.append((args, cwd))
-            if args == ('list',):
-                return 0, [{'id': pid} for pid in self.listed]
+            if args == ('list',):   # the user-scope installs, as an upgraded machine has them: off
+                return 0, [{'id': pid, 'scope': 'user', 'enabled': False} for pid in self.listed]
             if args[0] == 'update':
                 return 0, {'outcome': 'ok', 'updateOutcome': 'up_to_date', 'newVersion': '1.0.0'}
             return 0, {'outcome': 'ok'}
 
+        # Claude Code's user settings: the user-scope installs turned off, as an upgraded machine has them
+        config = self.tmp / 'claude-config'
+        config.mkdir()
+        (config / 'settings.json').write_text(json.dumps({'enabledPlugins': {
+            'homelab-dev@homelab': False, 'homelab-designer@homelab': False}}))
+        self.config = config
+        patch = mock.patch.object(magehand, 'claude_dir', lambda: config)
+        patch.start()
+        self.addCleanup(patch.stop)
         design = {magehand.AGENTS_SKILLS: {'impeccable': ({'SKILL.md': (b'impeccable $', 0o644)}, 'impeccable 4.12.0 x'),
                                            'frontend-design': ({'SKILL.md': (b'frontend', 0o644)}, 'frontend-design y')},
                   magehand.CLAUDE_SKILLS: {'impeccable': ({'SKILL.md': (b'impeccable /', 0o644)}, 'impeccable 4.12.0 x'),
@@ -11398,7 +11408,9 @@ class AgentsSync(unittest.TestCase):
         self.assertEqual(self.status(top), '')   # info/exclude keeps it out of Git
         self.assertIsNone(result['workflow'])    # the app's workflow page isn't a Designer project's
         self.assertFalse((top / '.magehand').exists())
-        self.assertIn((('install', 'homelab-designer@homelab', '--scope', 'project'), top), self.claude)
+        home = str(magehand.HOME)   # one user-scope install, off: every clone that turns it on loads it
+        self.assertIn((('install', 'homelab-designer@homelab', '--scope', 'user'), home), self.claude)
+        self.assertIn((('disable', 'homelab-designer@homelab', '--scope', 'user'), home), self.claude)
 
     def test_an_app_gets_the_dev_and_design_skills_and_its_workflow(self):
         top = self.app()
@@ -11414,7 +11426,7 @@ class AgentsSync(unittest.TestCase):
         self.assertEqual((top / '.agents/skills/impeccable/SKILL.md').read_bytes(), b'impeccable $')
         self.assertTrue((top / '.claude/agents/impeccable/critique.md').is_file())
         self.assertNotIn('homelab-app', [p.name for p in (top / '.claude/skills').iterdir()])
-        self.assertIn((('install', 'homelab-dev@homelab', '--scope', 'project'), top), self.claude)
+        self.assertIn((('install', 'homelab-dev@homelab', '--scope', 'user'), str(magehand.HOME)), self.claude)
         self.assertEqual(self.status(top), '')   # the committed settings untouched, every copy out of Git
 
     def test_an_app_whose_settings_dont_enable_homelab_dev_is_told_to_add_them(self):
@@ -11535,17 +11547,45 @@ class AgentsSync(unittest.TestCase):
         self.listed = ['homelab-designer@homelab']
         top = self.designer()
         result = magehand.sync_agents(top)
-        self.assertEqual([c[0] for c in self.claude],
-                         [('marketplace', 'update', 'homelab'), ('list',), ('update', 'homelab-designer@homelab')])
+        self.assertEqual(self.claude,
+                         [(('marketplace', 'update', 'homelab'), top), (('list',), str(magehand.HOME)),
+                          (('update', 'homelab-designer@homelab'), str(magehand.HOME))])   # already off: no disable
         self.assertEqual(result['claude'], 'homelab-designer@homelab up to date')
-        self.assertTrue(all(cwd == top for _, cwd in self.claude))
+
+    def test_a_project_install_for_another_folder_is_not_one_here(self):
+        # Claude Code keys a project-scope install by path: `list` shows it, but a second clone has no plugin.
+        top = self.designer()
+        listed = [{'id': 'homelab-designer@homelab', 'scope': 'project', 'enabled': False, 'projectPath': '/elsewhere'}]
+
+        def run_claude(*args, cwd=None, timeout=300):
+            self.claude.append((args, cwd))
+            return 0, (listed if args == ('list',) else {'outcome': 'ok'})
+        with mock.patch.object(magehand, 'run_claude', run_claude):
+            result = magehand.sync_agents(top)
+        self.assertIn(('install', 'homelab-designer@homelab', '--scope', 'user'), [c[0] for c in self.claude])
+        self.assertEqual(result['claude'], 'installed homelab-designer@homelab')
+
+    def test_a_user_install_left_on_is_turned_off_and_already_off_is_fine(self):
+        self.listed = []
+        top = self.designer()
+        (self.config / 'settings.json').write_text('{}')   # installed by an older setup, never turned off
+        answers = {'list': (0, [{'id': 'homelab-designer@homelab', 'scope': 'user', 'enabled': True}]),
+                   'disable': (1, {'outcome': 'error', 'reason': 'already_in_goal_state'})}
+
+        def run_claude(*args, cwd=None, timeout=300):
+            self.claude.append((args, cwd))
+            return answers.get(args[0], (0, {'outcome': 'ok'}))
+        with mock.patch.object(magehand, 'run_claude', run_claude):
+            result = magehand.sync_agents(top)
+        self.assertIn(('disable', 'homelab-designer@homelab', '--scope', 'user'), [c[0] for c in self.claude])
+        self.assertEqual(result['problems'], [])
 
     def test_an_app_whose_settings_enable_homelab_dev(self):
         top = self.app()
         self.listed = ['homelab-dev@homelab']
         result = magehand.sync_agents(top)
         self.assertEqual(result['problems'], [])
-        self.assertIn((('update', 'homelab-dev@homelab'), top), self.claude)
+        self.assertIn((('update', 'homelab-dev@homelab'), str(magehand.HOME)), self.claude)
 
     def test_check_writes_nothing(self):
         top = self.designer()
