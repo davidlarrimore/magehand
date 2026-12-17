@@ -39,6 +39,10 @@ os.environ['MAGEHAND_NO_UPDATE_CHECK'] = '1'  # tests never ask GitHub for the l
 # tests the real one.
 REFRESH_WORKFLOW = magehand.refresh_workflow
 magehand.refresh_workflow = lambda root=None: None
+# Nor the coding agents' setup (`agents sync`), which the real refresh_workflow and the session hook run; AgentsSync
+# tests the real one, with GitHub, the downloads and Claude Code faked.
+REFRESH_AGENTS = magehand.refresh_agents
+magehand.refresh_agents = lambda root=None: None
 # setup, setup --refresh and skill --install install the design skills from GitHub: never in a test (no network).
 # DesignSkills tests the installer itself, with its downloads faked.
 magehand.report_design_skills = lambda: True
@@ -3483,7 +3487,8 @@ class Skill(unittest.TestCase):
         self.assertIn('not read', magehand.set_auto_update(settings))
         self.assertEqual(settings.read_text(), 'not json')  # never rewritten when it can't be read
 
-    def test_codex_gets_the_skills_as_files_from_homelab_apps(self):
+    def test_a_managed_copy_gives_codex_the_skills_as_files_from_homelab_apps(self):
+        # OpenClaw's VM: its coding workers read Codex's skills folder (a laptop's Codex reads each checkout's).
         self.codex.mkdir()
         old = self.old_skill(self.codex)
         foreign = self.codex / 'skills' / 'dev-backend'
@@ -3493,7 +3498,7 @@ class Skill(unittest.TestCase):
                  f'{magehand.DEV_PLUGIN_PATH}/skills/homelab-app/SKILL.md': '---\nname: homelab-app\n---\nnew\n',
                  f'{magehand.DEV_PLUGIN_PATH}/skills/dev-backend/SKILL.md': '---\nname: dev-backend\n---\nnew\n'}
         err = io.StringIO()
-        with mock.patch.object(magehand, 'install_method', lambda *a: 'uv'), \
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'managed'), \
                 mock.patch.object(magehand, 'github_file', lambda repo, path, **_: files[path]), \
                 mock.patch.object(magehand, 'github_dir', lambda repo, path, **_: ['dev-backend', 'homelab-app']), \
                 contextlib.redirect_stderr(err):
@@ -3504,10 +3509,27 @@ class Skill(unittest.TestCase):
         self.assertEqual((foreign / 'SKILL.md').read_text(), 'mine')
         self.assertIn(f'{foreign}: not written by magehand; left as it is', err.getvalue())
 
+    def test_a_laptop_removes_the_codex_copies_magehand_wrote_and_keeps_the_rest(self):
+        # Codex reads each checkout's .agents/skills now (agents sync): machine-wide copies would load in every repo,
+        # and twice beside a checkout's own.
+        mine = self.codex / 'skills' / 'dev-backend'
+        mine.mkdir(parents=True)
+        (mine / 'SKILL.md').write_text('copied')
+        (mine / magehand.DESIGN_MARKER).write_text('homelab-dev 1.0.5\n')
+        foreign = self.codex / 'skills' / 'my-own'
+        foreign.mkdir()
+        (foreign / 'SKILL.md').write_text('mine')
+        err = io.StringIO()
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'uv'), contextlib.redirect_stderr(err):
+            magehand.install_skill()
+        self.assertFalse(mine.exists())
+        self.assertTrue((foreign / 'SKILL.md').is_file())
+        self.assertIn(f'removed {mine}', err.getvalue())
+
     def test_an_empty_listing_is_a_warning_not_nothing_to_do(self):
         self.codex.mkdir()
         err = io.StringIO()
-        with mock.patch.object(magehand, 'install_method', lambda *a: 'uv'), \
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'managed'), \
                 mock.patch.object(magehand, 'github_file', lambda repo, path, **_: '{"version": "1.2.0"}'), \
                 mock.patch.object(magehand, 'github_dir', lambda repo, path, **_: []), contextlib.redirect_stderr(err):
             magehand.install_skill()
@@ -10993,8 +11015,9 @@ class DesignSkills(unittest.TestCase):
             return data
         repo, ref, folder, _ = magehand.FRONTEND_DESIGN
         hashes = {n: hashlib.sha256(t.encode()).hexdigest() for n, t in self.fd.items()}
+        # A managed copy (OpenClaw's VM) writes them for Codex too; a laptop's Codex gets them per checkout.
         for name, value in (('claude_dir', lambda: self.tmp / 'claude'), ('codex_dir', lambda: self.tmp / 'codex'),
-                            ('fetch_pinned', fetch),
+                            ('install_method', lambda *a: 'managed'), ('fetch_pinned', fetch),
                             ('IMPECCABLE_ZIP', ('https://github.com/x/releases/u.zip', hashlib.sha256(self.zip).hexdigest())),
                             ('FRONTEND_DESIGN', (repo, ref, folder, hashes)),
                             ('github_file', mock.Mock(side_effect=AssertionError('no token needed: raw host')))):
@@ -11090,6 +11113,12 @@ class DesignSkills(unittest.TestCase):
         self.assertTrue(any('unsafe path' in p for p in problems), problems)
         self.assertFalse((self.tmp / 'evil').exists())
         self.assertFalse((self.tmp / 'claude/skills/impeccable').exists())
+
+    def test_a_laptop_writes_none_for_codex(self):
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'uv'):
+            magehand.install_design_skills()
+        self.assertTrue((self.tmp / 'claude/skills/impeccable/SKILL.md').is_file())
+        self.assertFalse((self.tmp / 'codex/skills').exists())
 
     def test_codex_only_when_installed(self):
         shutil.rmtree(self.tmp / 'codex')
@@ -11250,6 +11279,373 @@ class UiCheckNarrowed(unittest.TestCase):
         self.assertEqual(self.check(self.BASE.replace('[.main, .button.print]', '[.main]'), base='nowhere'), [])
         with mock.patch.object(magehand, 'is_app_checkout', lambda r: False):
             self.assertEqual(magehand.check_ui_check_narrowed(self.root), [])
+
+
+class AgentsSync(unittest.TestCase):
+    """`agents sync` (homelab#1422 step 4): each coding agent's setup in a checkout follows its kind, in that repo only;
+    nothing committed is ever written."""
+    DESIGNER_SETTINGS = {
+        'extraKnownMarketplaces': {'homelab': {'source': {'source': 'github', 'repo': magehand.APPS_REPO,
+                                                          'sparsePaths': ['.claude-plugin', 'plugins']},
+                                               'autoUpdate': True}},
+        'enabledPlugins': {'homelab-designer@homelab': True, 'homelab-dev@homelab': False}}
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.versions = {'homelab-dev': '1.0.5', 'homelab-designer': '1.0.0'}
+        self.skills = {'homelab-dev': {'homelab-app': 'app routine', 'dev-backend': 'backend'},
+                       'homelab-designer': {'designer-assets': 'assets steps'}}
+        self.github = []
+        self.claude = []
+        self.listed = []
+
+        def github_file(repo, path, **_):
+            self.github.append(path)
+            if path == magehand.WORKFLOW_PAGE:
+                return '# workflow\n'
+            plugin = path.split('/')[1]
+            if path.endswith('plugin.json'):
+                return json.dumps({'name': plugin, 'version': self.versions[plugin]})
+            name = path.split('/')[3]
+            return f'---\nname: {name}\n---\n{self.skills[plugin][name]}\n'
+
+        def github_dir(repo, path, **_):
+            parts = path.split('/')
+            return sorted(self.skills[parts[1]]) if len(parts) == 3 else ['SKILL.md']
+
+        def run_claude(*args, cwd=None, timeout=300):
+            self.claude.append((args, cwd))
+            if args == ('list',):
+                return 0, [{'id': pid} for pid in self.listed]
+            if args[0] == 'update':
+                return 0, {'outcome': 'ok', 'updateOutcome': 'up_to_date', 'newVersion': '1.0.0'}
+            return 0, {'outcome': 'ok'}
+
+        design = {'impeccable': ({'SKILL.md': (b'impeccable', 0o644)}, 'impeccable 4.12.0 x'),
+                  'frontend-design': ({'SKILL.md': (b'frontend', 0o644)}, 'frontend-design y')}
+        for name, value in (('CACHE', self.tmp / 'cache'), ('github_file', github_file), ('github_dir', github_dir),
+                            ('run_claude', run_claude), ('design_skill_files', lambda: (dict(design), []))):
+            patch = mock.patch.object(magehand, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(magehand.shutil, 'which', lambda name: f'/bin/{name}' if name == 'claude' else shutil.which(name))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def repo(self, name, files):
+        top = self.tmp / name
+        top.mkdir()
+        subprocess.run(['git', 'init', '-q', str(top)], check=True)
+        for rel, text in files.items():
+            (top / rel).parent.mkdir(parents=True, exist_ok=True)
+            (top / rel).write_text(text if isinstance(text, str) else json.dumps(text))
+        subprocess.run(['git', '-C', str(top), 'add', '-A'], check=True)
+        subprocess.run(['git', '-C', str(top), '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x'],
+                       check=True)
+        return top
+
+    def designer(self, settings=None):
+        return self.repo('designer', {'magehand.yaml': 'kind: designer\n', 'designer.yaml': 'assets: assets\n',
+                                      '.claude/settings.json': self.DESIGNER_SETTINGS if settings is None else settings})
+
+    def app(self, files=None):
+        return self.repo('app', {'deploy/app.yaml': 'blocks: {}\n', **(files or {})})
+
+    @staticmethod
+    def status(top):
+        return subprocess.run(['git', '-C', str(top), 'status', '--porcelain'], capture_output=True, text=True,
+                              check=True).stdout
+
+    def test_a_designer_project_gets_its_skills_and_nothing_to_commit(self):
+        top = self.designer()
+        result = magehand.sync_agents(top)
+        self.assertEqual(result['problems'], [])
+        self.assertEqual(result['skills']['written'], ['designer-assets'])
+        skill = top / '.agents/skills/designer-assets'
+        self.assertIn('assets steps', (skill / 'SKILL.md').read_text())
+        self.assertEqual((skill / magehand.DESIGN_MARKER).read_text().strip(), 'homelab-designer 1.0.0')
+        self.assertEqual(self.status(top), '')   # info/exclude keeps it out of Git
+        self.assertIsNone(result['workflow'])    # the app's workflow page isn't a Designer project's
+        self.assertFalse((top / '.magehand').exists())
+        self.assertIn((('install', 'homelab-designer@homelab', '--scope', 'project'), top), self.claude)
+
+    def test_an_app_gets_the_dev_and_design_skills_and_its_workflow(self):
+        top = self.app()
+        result = magehand.sync_agents(top)
+        self.assertEqual(result['problems'], [])
+        self.assertEqual(sorted(result['skills']['written']),
+                         ['dev-backend', 'frontend-design', 'homelab-app', 'impeccable'])
+        self.assertEqual(result['workflow'], 'written')
+        self.assertEqual(self.status(top), '')
+        self.assertIn("this machine's homelab-dev@homelab", result['claude'])  # its settings don't enable it yet
+        self.assertEqual(self.claude, [])
+
+    def test_a_second_run_changes_nothing_and_check_passes(self):
+        top = self.designer()
+        magehand.sync_agents(top)
+        result = magehand.sync_agents(top, write=False)
+        self.assertEqual(result['skills']['current'], ['designer-assets'])
+        self.assertEqual(result['skills']['stale'], [])
+
+    def test_a_new_plugin_version_is_stale_for_check_then_written(self):
+        top = self.designer()
+        magehand.sync_agents(top)
+        self.versions['homelab-designer'] = '1.0.1'
+        self.skills['homelab-designer']['designer-assets'] = 'new steps'
+        self.assertEqual(magehand.sync_agents(top, write=False)['skills']['stale'], ['designer-assets'])
+        self.assertIn('new steps', (magehand.CACHE / 'agents/homelab-designer/designer-assets/SKILL.md').read_text())
+        self.assertNotIn('new steps', (top / '.agents/skills/designer-assets/SKILL.md').read_text())  # check wrote nothing
+        magehand.sync_agents(top)
+        self.assertIn('new steps', (top / '.agents/skills/designer-assets/SKILL.md').read_text())
+
+    def test_a_skill_the_plugin_drops_is_removed_and_unlisted(self):
+        top = self.app()
+        magehand.sync_agents(top)
+        del self.skills['homelab-dev']['dev-backend']
+        self.versions['homelab-dev'] = '1.0.6'
+        result = magehand.sync_agents(top)
+        self.assertEqual(result['skills']['removed'], ['dev-backend'])
+        self.assertFalse((top / '.agents/skills/dev-backend').exists())
+        exclude = (top / '.git/info/exclude').read_text()
+        self.assertNotIn('dev-backend', exclude)
+        self.assertEqual(exclude.count(magehand.AGENTS_EXCLUDE[0]), 1)   # one block, rewritten
+
+    def test_a_folder_magehand_did_not_write_stays_and_is_reported(self):
+        top = self.designer()
+        own = top / '.agents/skills/designer-assets'
+        own.mkdir(parents=True)
+        (own / 'SKILL.md').write_text('the repo\'s own')
+        result = magehand.sync_agents(top)
+        self.assertEqual((own / 'SKILL.md').read_text(), 'the repo\'s own')
+        self.assertEqual(result['skills']['foreign'], ['designer-assets'])
+        self.assertEqual(result['problems'], [])   # the repo's own (or `npx skills`'): a note, the run still passes
+        self.assertTrue(any('not written by magehand' in n for n in result['notes']))
+        self.assertNotIn('designer-assets', (top / '.git/info/exclude').read_text())
+
+    def test_a_repos_own_committed_skill_stays_tracked(self):
+        top = self.repo('app', {'deploy/app.yaml': 'x: 1\n', '.agents/skills/ours/SKILL.md': 'ours'})
+        magehand.sync_agents(top)
+        self.assertTrue((top / '.agents/skills/ours/SKILL.md').is_file())
+        self.assertNotIn('/ours/', (top / '.git/info/exclude').read_text())
+        self.assertEqual(self.status(top), '')
+
+    def test_github_unreachable_keeps_what_is_there(self):
+        top = self.designer()
+        magehand.sync_agents(top)
+
+        def unreachable(*_a, **_k):
+            raise SystemExit('magehand: cannot read it')
+        with mock.patch.object(magehand, 'github_file', unreachable):
+            result = magehand.sync_agents(top)   # from the cache
+        self.assertEqual(result['problems'], [])
+        self.assertEqual(result['skills']['current'], ['designer-assets'])
+        shutil.rmtree(magehand.CACHE)
+        with mock.patch.object(magehand, 'github_file', unreachable):
+            result = magehand.sync_agents(top)   # no cache either: say so, remove nothing
+        self.assertTrue(any('cannot read' in p for p in result['problems']))
+        self.assertTrue((top / '.agents/skills/designer-assets/SKILL.md').is_file())
+
+    def test_quiet_asks_github_at_most_every_six_hours(self):
+        top = self.designer()
+        magehand.sync_agents(top, quiet=True)
+        asked, calls = len(self.github), len(self.claude)
+        magehand.sync_agents(top, quiet=True)
+        self.assertEqual((len(self.github), len(self.claude)), (asked, calls))
+        magehand.sync_agents(top)   # by hand: always
+        self.assertGreater(len(self.github), asked)
+
+    def test_a_designer_project_whose_settings_dont_enable_its_plugin(self):
+        result = magehand.sync_agents(self.designer({}))
+        self.assertTrue(any("doesn't enable homelab-designer@homelab" in p for p in result['problems']))
+        self.assertEqual(self.claude, [])
+
+    def test_a_designer_project_that_leaves_homelab_dev_on(self):
+        settings = json.loads(json.dumps(self.DESIGNER_SETTINGS))
+        del settings['enabledPlugins']['homelab-dev@homelab']
+        result = magehand.sync_agents(self.designer(settings))
+        self.assertTrue(any("doesn't turn homelab-dev@homelab off" in p for p in result['problems']))
+
+    def test_a_marketplace_declared_unlike_magehand(self):
+        settings = json.loads(json.dumps(self.DESIGNER_SETTINGS))
+        settings['extraKnownMarketplaces']['homelab']['source']['repo'] = 'someone/else'
+        result = magehand.sync_agents(self.designer(settings))
+        self.assertTrue(any('declares the homelab marketplace unlike magehand' in p for p in result['problems']))
+
+    def test_claude_code_updates_a_plugin_it_has(self):
+        self.listed = ['homelab-designer@homelab']
+        top = self.designer()
+        result = magehand.sync_agents(top)
+        self.assertEqual([c[0] for c in self.claude],
+                         [('marketplace', 'update', 'homelab'), ('list',), ('update', 'homelab-designer@homelab')])
+        self.assertEqual(result['claude'], 'homelab-designer@homelab up to date')
+        self.assertTrue(all(cwd == top for _, cwd in self.claude))
+
+    def test_an_app_whose_settings_enable_homelab_dev(self):
+        top = self.app({'.claude/settings.json': {**self.DESIGNER_SETTINGS,
+                                                  'enabledPlugins': {'homelab-dev@homelab': True}}})
+        self.listed = ['homelab-dev@homelab']
+        result = magehand.sync_agents(top)
+        self.assertEqual(result['problems'], [])
+        self.assertIn((('update', 'homelab-dev@homelab'), top), self.claude)
+
+    def test_check_writes_nothing(self):
+        top = self.designer()
+        result = magehand.sync_agents(top, write=False)
+        self.assertEqual(result['skills']['stale'], ['designer-assets'])
+        self.assertFalse((top / '.agents').exists())
+        self.assertEqual(self.claude, [])
+
+    def test_outside_an_app_or_designer_project_nothing_happens(self):
+        top = self.repo('other', {'README.md': 'x'})
+        result = magehand.sync_agents(top)
+        self.assertEqual(result, {'kind': None, 'skills': {}, 'workflow': None, 'claude': None, 'problems': [],
+                                  'notes': []})
+        self.assertFalse((top / '.agents').exists())
+
+    def test_the_command(self):
+        top = self.designer()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as done:
+            magehand.cmd_agents_sync(argparse.Namespace(code=str(top), check=True, quiet=False, json=True))
+        self.assertEqual(done.exception.code, 1)   # missing: check fails
+        self.assertEqual(json.loads(out.getvalue())['next'], '`magehand agents sync`')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as done:
+            magehand.cmd_agents_sync(argparse.Namespace(code=str(top), check=False, quiet=False, json=False))
+        self.assertEqual(done.exception.code, 0)
+        self.assertIn('a Designer project', err.getvalue())
+        self.assertIn('written: designer-assets', err.getvalue())
+        self.assertEqual(out.getvalue().strip(), 'next: nothing')
+
+    def test_refresh_says_one_line_only_when_it_changed_something(self):
+        top = self.designer()
+        for expect in (1, 0):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                REFRESH_AGENTS(top)
+            self.assertEqual(len(err.getvalue().splitlines()), expect, err.getvalue())
+            if expect:
+                self.assertIn('wrote: designer-assets', err.getvalue())
+
+    def test_a_committed_settings_file_is_never_left_changed(self):
+        top = self.designer()
+        before = (top / '.claude/settings.json').read_bytes()
+
+        def rewriting(*args, cwd=None, timeout=300):   # as Claude Code might: re-serialise the project's settings on install
+            if args[0] == 'install':
+                (top / '.claude/settings.json').write_text(json.dumps(self.DESIGNER_SETTINGS, indent=4))
+            return 0, ([] if args == ('list',) else {'outcome': 'ok'})
+        with mock.patch.object(magehand, 'run_claude', rewriting):
+            magehand.sync_agents(top)
+        self.assertEqual((top / '.claude/settings.json').read_bytes(), before)
+        self.assertEqual(self.status(top), '')
+
+    def test_a_wrong_settings_file_gets_no_install(self):
+        settings = json.loads(json.dumps(self.DESIGNER_SETTINGS))
+        del settings['extraKnownMarketplaces']
+        magehand.sync_agents(self.designer(settings))
+        self.assertEqual(self.claude, [])
+
+    def test_an_interrupted_copy_is_out_of_git_too(self):
+        top = self.designer()
+        magehand.sync_agents(top)
+        (top / '.agents/skills/.designer-assets.abc123').mkdir()
+        (top / '.agents/skills/.designer-assets.abc123/SKILL.md').write_text('half')
+        self.assertEqual(self.status(top), '')
+
+    def test_a_quiet_run_skips_while_another_holds_the_lock(self):
+        top = self.designer()
+        magehand.CACHE.mkdir(parents=True)
+        with open(magehand.CACHE / 'agents.lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = magehand.sync_agents(top, quiet=True)
+        self.assertEqual((result['kind'], result['skills']), ('designer', {}))
+        self.assertFalse((top / '.agents').exists())
+
+    def test_offline_with_the_design_skills_cached_removes_none_of_the_apps(self):
+        top = self.app()
+        magehand.sync_agents(top)
+        shutil.rmtree(magehand.CACHE / 'agents' / 'homelab-dev')
+
+        def unreachable(*_a, **_k):
+            raise SystemExit('magehand: cannot read it')
+        with mock.patch.object(magehand, 'github_file', unreachable):
+            result = magehand.sync_agents(top)   # the design skills still come from their cache
+        self.assertEqual(result['skills']['removed'], [])
+        self.assertTrue((top / '.agents/skills/dev-backend/SKILL.md').is_file())
+        self.assertTrue((top / '.agents/skills/homelab-app/SKILL.md').is_file())
+
+    def test_a_failed_listing_never_caches_a_smaller_plugin(self):
+        top = self.designer()
+        self.versions['homelab-designer'] = '1.0.1'
+        with mock.patch.object(magehand, 'github_dir', lambda repo, path, **_: []):   # as on any GitHub error
+            result = magehand.sync_agents(top)
+        self.assertTrue(any('no skills listed' in p for p in result['problems']))
+        self.assertIsNone(magehand.cached_pin('homelab-designer'))
+        self.skills['homelab-designer']['second'] = 'two'
+        listing = {'plugins/homelab-designer/skills': ['designer-assets', 'second'],
+                   'plugins/homelab-designer/skills/designer-assets': ['SKILL.md']}   # second's listing failed
+        with mock.patch.object(magehand, 'github_dir', lambda repo, path, **_: listing.get(path, [])), \
+                mock.patch.object(magehand, 'sync_due', lambda *a: True):
+            result = magehand.sync_agents(top)
+        self.assertTrue(any('second: no SKILL.md listed' in p for p in result['problems']))
+
+    def test_a_failure_is_asked_again_in_an_hour_not_on_every_command(self):
+        top = self.designer()
+
+        def unreachable(*_a, **_k):
+            raise SystemExit('magehand: cannot read it')
+        with mock.patch.object(magehand, 'github_file', unreachable):
+            magehand.sync_agents(top, quiet=True)
+        asked = len(self.github)
+        with mock.patch.object(magehand, 'github_file', unreachable):
+            magehand.sync_agents(top, quiet=True)
+        self.assertEqual(len(self.github), asked)   # backed off
+        stamp = magehand.CACHE / 'agents' / 'homelab-designer.checked'
+        then = stamp.stat().st_mtime - 3600
+        os.utime(stamp, (then, then))
+        magehand.sync_agents(top, quiet=True)
+        self.assertTrue((top / '.agents/skills/designer-assets').is_dir())   # an hour later it tries, and works
+
+    def test_a_failed_claude_step_backs_off(self):
+        self.listed = []
+        top = self.designer()
+        failing = lambda *a, cwd=None, timeout=300: (1, 'offline') if a[0] == 'install' else (0, [] if a == ('list',) else {})  # noqa: E731
+        with mock.patch.object(magehand, 'run_claude', failing):
+            first = magehand.sync_agents(top, quiet=True)
+            second = magehand.sync_agents(top, quiet=True)
+        self.assertTrue(any('install' in p for p in first['problems']))
+        self.assertEqual(second['problems'], [])   # not asked again yet
+
+    def test_a_symlinked_agents_folder_is_never_written_through(self):
+        top = self.designer()
+        elsewhere = self.tmp / 'elsewhere'
+        elsewhere.mkdir()
+        (top / '.agents').symlink_to(elsewhere)
+        result = magehand.sync_agents(top)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertEqual(result['skills']['foreign'], ['designer-assets'])
+
+    def test_ci_never_syncs(self):
+        top = self.app()
+        with mock.patch.dict(os.environ, {'CI': 'true'}):
+            REFRESH_AGENTS(top)
+        self.assertFalse((top / '.agents').exists())
+
+    def test_the_vm_sets_up_its_own_agents(self):
+        top = self.designer()
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'managed'):
+            REFRESH_AGENTS(top)
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                magehand.cmd_agents_sync(argparse.Namespace(code=str(top), check=False, quiet=False, json=False))
+        self.assertFalse((top / '.agents').exists())
+
+    def test_the_session_hook_syncs_any_app_or_designer_checkout(self):
+        hook = magehand.SESSION_HOOK.format(generated='x', magehand='["magehand"]')
+        compile(hook, 'session.py', 'exec')
+        self.assertIn("['agents', 'sync', '--quiet', '--code', str(top)]", hook)
+        self.assertLess(hook.index('sync(top)'), hook.index('if not uses_magehand(top)'))
 
 
 class DesignSidecar(unittest.TestCase):
