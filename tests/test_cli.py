@@ -1994,7 +1994,7 @@ class AppMcpChecks(unittest.TestCase):
         self.assertEqual([f['level'] for f in found], ['error'])
         self.assertIn('fetch zone', found[0]['text'])
 
-    def test_mcp_callers_in_dev_is_a_warning(self):
+    def test_mcp_callers_is_a_warning_anywhere(self):
         def secret(key, data=False):
             spec = ({'data': [{'secretKey': 'owner', 'remoteRef': {'key': key, 'property': 'owner'}}]} if data
                     else {'dataFrom': [{'extract': {'key': key}}]})
@@ -2002,7 +2002,9 @@ class AppMcpChecks(unittest.TestCase):
         for doc in (secret('demo-dev/mcp-callers'), secret('demo-dev/mcp-callers', data=True)):
             found = self.found([doc])
             self.assertEqual([(lvl, w) for lvl, w, _ in found], [('warning', 'deploy/dev: ExternalSecret mcp-callers')])
-        self.assertEqual(magehand.check_mcp_exposure('deploy/prod', [secret('demo/mcp-callers')]), [])
+        found = magehand.check_mcp_exposure('deploy/prod', [secret('demo/mcp-callers')])
+        self.assertEqual([(f['level'], f['where']) for f in found], [('warning', 'deploy/prod: ExternalSecret mcp-callers')])
+        self.assertIn('gateway was removed', found[0]['text'])
         self.assertEqual(self.found([secret('demo-dev/bucket-files')]), [])
 
     def test_no_ingress_to_the_mcp_service(self):
@@ -12784,5 +12786,5 @@ class McpBlockManifests(unittest.TestCase):
         self.assertEqual([(f['level'], f['where']) for f in found], [('error', 'deploy/dev')])
         found = magehand.check_mcp_exposure('deploy/prod', [deploy, service], {})
         self.assertEqual([(f['level'], f['where']) for f in found], [('warning', 'deploy/prod: Service mcp')])
-        self.assertIn('gateway is being removed', found[0]['text'])
+        self.assertIn('nothing reaches it', found[0]['text'])
         self.assertEqual(magehand.check_mcp_exposure('deploy/dev', [deploy, service]), [])  # blocks unknown
