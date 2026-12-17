@@ -89,18 +89,22 @@ directory inside it), never from a setting or a file of its own:
    `kind: app` (or, without one, it has `ui-check.yaml` or `deploy/app.yaml`)
    and its `origin` is `github.com/davidlarrimore/REPO` (https, `ssh://` or
    `git@`). Another owner's repo of the same name, a look-alike host or a
-   checkout with no `origin` is not one. `kind: designer` marks a Designer
-   project, which app commands refuse by name.
+   checkout with no `origin` is not one. A Designer project (`kind:
+   designer`, or `designer.yaml` and no app files) is never an app: `check`,
+   `rules`, `new` and every command that takes its app from the checkout
+   refuse it by name.
 2. The app is `deploy/app.yaml`'s `app:` when it sets a valid name, else REPO.
 
 **The project file.** `magehand.yaml`, committed at the checkout's top,
 says what kind of project it is: `kind: app` or `kind: designer`. Each
-kind's template has it, and `magehand new` writes it into an app repo without
-one. magehand reads it only at the top of the checkout, never above it.
-Until a repo has one, magehand infers the kind from the files above (and
-`designer.yaml` for a Designer project); `check` warns, and `status` and
-`verify` say so in one line. An unreadable file or an unknown kind is an error
-in `check`, and the app's other rules keep running (homelab#1422).
+kind's template has it, and `magehand new`'s scaffold writes it. magehand
+reads it only at the top of the checkout, never above it.
+Until a repo has one, magehand infers the kind from the files above (an
+app's first, then `designer.yaml` for a Designer project), and says nothing
+about it: the app repos get the file in one migration, not in feature PRs. An
+unreadable file or an unknown kind is an error in `check` (and one line from
+`status` and `verify`), and the app's other rules keep running
+(homelab#1422).
 
 **In an app checkout, every app command acts on that app only.** `app`,
 `status`, `check`, `release`, `dev`, `run`, `bucket`, `llm`, `job`, `fetch` and
