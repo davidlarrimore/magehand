@@ -5415,12 +5415,12 @@ class PrWatch(unittest.TestCase):
         pr = self.pr(review=[('COMMENTED', H)], author='homelab-builder')
         pr['reviews'][0]['body'] = ('**OpenClaw code review** · risk: low\nFindings:\nNo problems found.\n'
                                     'Recommendation: approve.\n\n**Not approved, though the review is clean:** its head was '
-                                    "written by the owner on the builder's PR. **To merge it:** leave the push to the builder.")
+                                    "written by someone on the builder's PR. **To merge it:** the builder or the owner pushes a head of their own.")
         got, what, step = self.step(pr)
         self.assertEqual(got, 'blocked')
         self.assertNotIn(got, magehand.WATCH_DONE)
-        self.assertIn("written by the owner on the builder's PR", what)
-        self.assertEqual(step, 'leave the push to the builder')
+        self.assertIn("written by someone on the builder's PR", what)
+        self.assertEqual(step, 'the builder or the owner pushes a head of their own')
         # The owner did what it asked (approved): the queue's wait, not `blocked`.
         approved = self.pr(review=[('COMMENTED', H), ('davidlarrimore', 'APPROVED', H)], author='davidlarrimore')
         approved['reviews'][0]['body'] = pr['reviews'][0]['body']
