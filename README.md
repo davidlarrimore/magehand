@@ -59,8 +59,9 @@ It allows a chain of plain commands (`cd app && magehand check`) only when every
 with a redirect, `$(…)` or an assignment. `setup --undo` removes them. This is fewer prompts, not a boundary: the
 ruleset on `main`, where only your approval merges, is the boundary. Every other command assumes setup is done.
 Upgrade with `magehand upgrade` (any command says, at most once a day, when a new version is out): it then runs the
-new version's setup quietly, which refreshes the plugin, the design skills and the pre-approved commands and says if `magehand setup`
-needs you. (An upgrade from 0.38 or earlier is run by the old version, which doesn't do this: run `magehand
+new version's setup quietly, which refreshes the plugin, the design skills and the pre-approved commands, says only
+what changed, and says if `magehand setup` needs you. With no new version it changes nothing (unless the pre-approved
+commands were written by another version, which it then refreshes). (An upgrade from 0.38 or earlier is run by the old version, which doesn't do this: run `magehand
 setup` once after it; `magehand doctor` says when the pre-approved commands aren't installed.) In an app repo, `magehand check` says when `AGENTS.md`'s platform rules are out of date; `magehand new
 REPO` or `magehand update-agents` refreshes them.
 

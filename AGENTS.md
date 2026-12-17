@@ -15,7 +15,8 @@
   once `live`; the lab's token goes to dev only). And one more: `magehand bucket` talks to the S3 endpoint the platform
   hands the app for *its own* bucket (R2 for dev and prod, the local
   Garage for `--env local`), because that is where the app's data is.
-  `setup`, `upgrade` and `skill --install` run Claude Code's own `claude
+  `setup`, `upgrade` (only when it installs a new version, or the approvals
+  were written by another one) and `skill --install` run Claude Code's own `claude
   plugin marketplace add|update` and `plugin install|update` for the
   homelab-dev plugin (Claude Code clones homelab-apps' plugin folders from
   GitHub with the machine's git credentials), set that one marketplace's

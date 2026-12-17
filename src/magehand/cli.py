@@ -8965,10 +8965,17 @@ def run_claude(*args):
     return out.returncode, found if isinstance(found, (dict, list)) and found else (out.stderr.strip() or out.stdout.strip())
 
 
-def dev_plugin_installed():
+def dev_plugin_version():
+    """The homelab-dev plugin's version in Claude Code ('?' if it gives none), or None if it isn't installed."""
     code, found = run_claude('list')
-    return code == 0 and isinstance(found, list) and any(isinstance(p, dict) and p.get('id') == DEV_PLUGIN_ID
-                                                         for p in found)
+    if code != 0 or not isinstance(found, list):
+        return None
+    return next((str(p.get('version') or '?') for p in found if isinstance(p, dict) and p.get('id') == DEV_PLUGIN_ID),
+                None)
+
+
+def dev_plugin_installed():
+    return dev_plugin_version() is not None
 
 
 def old_skill(folder):
@@ -9709,17 +9716,58 @@ def cmd_setup(a):
     print(next_line('in an app repo, `magehand status` (or `magehand new REPO` to start one)'))
 
 
+def skills_state():
+    """What refreshing the skills can change, so a refresh says only what it changed: the homelab-dev plugin's
+    version in Claude Code, and the pin of each skill folder magehand copied (Codex's; a managed copy's)."""
+    state = {} if install_method() == 'managed' else {f'Claude Code: {DEV_PLUGIN_ID}': dev_plugin_version()}
+    for base in skill_dirs():
+        for marker in sorted(base.glob(f'*/{DESIGN_MARKER}')):
+            with contextlib.suppress(OSError, ValueError):
+                state[str(marker.parent)] = marker.read_text().strip()
+    return state
+
+
+def approvals_state():
+    """The bytes of every file the approvals are written to, so a refresh says only whether it changed them."""
+    plugin = claude_dir() / 'skills' / APPROVALS_PLUGIN
+    files = sorted(p for p in plugin.rglob('*') if p.is_file()) if plugin.is_dir() else []
+    files.append(codex_dir() / 'rules' / CODEX_RULES)
+    state = {}
+    for path in files:
+        with contextlib.suppress(OSError):
+            state[str(path)] = path.read_bytes()
+    return state
+
+
+def setup_behind():
+    """Whether this machine's approvals were written by another magehand version than the installed one (installed
+    some other way than `upgrade`, or an upgrade whose refresh failed): `upgrade` refreshes them then even when
+    there is no new version. The approvals' plugin.json carries the version that wrote it."""
+    plugin = claude_dir() / 'skills' / APPROVALS_PLUGIN / '.claude-plugin' / 'plugin.json'
+    try:
+        return json.loads(plugin.read_text()).get('version') != installed_version()
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def setup_refresh(host):
     """`setup --refresh`, which `upgrade` runs from the new version: rewrite the skill and the approvals where
-    setup installed them, check what can break without asking anything, and say whether setup is needed."""
+    setup installed them, check what can break without asking anything, and say whether setup is needed. It
+    says only what changed: a refresh that finds everything current prints none of it."""
     if skill_installed():
-        for done in install_skill():
-            print(f'refreshed {done}')
+        before = skills_state()
+        install_skill()
+        after = skills_state()
+        for what, now in after.items():
+            if now != before.get(what):
+                print(f'refreshed {what}' + (f' ({before.get(what) or "none"} -> {now})' if now else ''))
         report_design_skills()
     rejected = None
     if approvals_installed():
+        before = approvals_state()
         rejected = next((problem for _, problem in install_approvals() if problem), None)
-        print('refreshed the pre-approved commands' + (' (not for Codex: it rejected them)' if rejected else ''))
+        if rejected or approvals_state() != before:
+            print('refreshed the pre-approved commands' + (' (not for Codex: it rejected them)' if rejected else ''))
     needs = []
     try:
         github_token()
@@ -9905,6 +9953,9 @@ def cmd_upgrade(_a):
     upgraded = False
     if current and latest and version_tuple(latest) <= (version_tuple(current) or ()):
         print(f'magehand {current} is the latest')
+        if not setup_behind():   # nothing new: the skills and approvals stay as they are (homelab#1422 step 0)
+            print(next_line(None))
+            return
     else:
         upgraded, cmd = True, UPGRADE_COMMANDS[method]
         print(f'magehand {current or "?"} -> {latest or "latest"}: {shlex.join(cmd)}', flush=True)
