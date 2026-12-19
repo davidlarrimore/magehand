@@ -4215,8 +4215,8 @@ APP_SETTINGS_TEXT = """{
 PROJECT_TEXT = {
     'app': ('# What kind of project this repo is, for magehand and the coding agents it sets up (`magehand guide\n'
             '# recipes "Say what kind of project this is"`). Keep it.\nkind: app\n'),
-    'designer': ('# What kind of project this repo is, for magehand and the coding agents it sets up: a Designer project,\n'
-                 '# not an app. Keep it.\nkind: designer\n'),
+    'designer': ('# What kind of project this repo is, for magehand and the coding agents it sets up: a Designer project\n'
+                 "# (its agents work with the lab's Designer), not an app. Keep it.\nkind: designer\n"),
     'basic': ('# What kind of project this repo is, for magehand and the coding agents it sets up: a basic project,\n'
               '# neither an app nor a Designer project, with no platform plugin. Keep it.\nkind: basic\n'),
 }
@@ -10071,7 +10071,8 @@ def init_steps(kind, repo, has):
         if not has(f'{DEPLOY}/app.yaml'):
             steps.append(f'write: {DEPLOY}/app.yaml and the app\'s deployment   guide: magehand guide search new app')
     elif kind == 'designer' and not has(DESIGNER_FILE):
-        steps.append(f"write: {DESIGNER_FILE} (from {DESIGNER_TEMPLATE}), linking the repo to its Designer project")
+        steps.append(f"write: if the repo keeps the Designer's files, {DESIGNER_FILE} (from {DESIGNER_TEMPLATE}), "
+                     'naming its assets folder; a repo that only makes or finds work in the Designer needs none')
     elif kind == 'basic' and not has('AGENTS.md'):
         steps.append('write: if Codex, Antigravity or opencode work here too, AGENTS.md with the rules they should '
                      'follow (they read only it), imported at the top of CLAUDE.md (`@AGENTS.md`)')
