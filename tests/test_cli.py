@@ -13699,6 +13699,11 @@ class Init(unittest.TestCase):
         self.assertIn('**Not done here**', magehand.init_body(plan))
         self.assertIn('CLAUDE.md is a symbolic link', magehand.init_body(plan))
 
+    def test_a_pr_with_nothing_left_to_do_has_no_after_the_merge_heading(self):
+        plan = self.plan(self.repo({'AGENTS.md': '# G\n\nrules\n'}), 'basic')
+        self.assertEqual(plan['steps'], [])
+        self.assertNotIn('After the merge', magehand.init_body(plan))
+
     def test_an_unread_template_gitignore_is_reported(self):
         top = self.repo({'AGENTS.md': 'x\n'})
         with mock.patch.dict(self.templates, {(magehand.DESIGNER_TEMPLATE, '.gitignore'): None}):
