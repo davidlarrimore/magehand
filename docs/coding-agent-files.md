@@ -158,6 +158,21 @@ installed machine-wide on a laptop: a session in any other repo gets none of it.
 - **A skill the repo pins itself** (`skills-lock.json`, the `skills` CLI's) is left to it, in every folder.
 - **Instructions:** every tool reads `AGENTS.md`, which tells agents to read `.magehand/workflow.md` (an app's; Claude
   Code imports it through `CLAUDE.md`).
+- **A repo's kind** is `magehand.yaml`'s `kind:` — `app`, `designer`, or `basic` (neither yet, such as a game:
+  no platform plugin and no platform rules, so `agents sync` writes nothing; its own `AGENTS.md` and skills are
+  all its agents get). A new repo gets it from its template or `magehand new`; an existing one from `magehand init
+  --kind KIND`, in a draft PR (homelab#1422 step 7). `init` writes the committed files a template has, merged
+  into what the repo has, never over its own rules:
+  - `magehand.yaml`;
+  - `AGENTS.md` (an app or a Designer project): the template's platform part on top, the repo's own rules below
+    `## This app` / `## This repo`, their headings one level down; a basic project's is untouched;
+  - `CLAUDE.md`: `@AGENTS.md` (when there is an `AGENTS.md`) and an app's `@.magehand/workflow.md` added at the top;
+  - `.claude/settings.json`: the kind's plugin and marketplace merged in, the rest kept (not for a basic project);
+  - `.gitignore`: the template's missing entries, never one that would ignore a tracked file;
+  - an app's `.github/workflows/build.yaml`, if missing.
+
+  A file that is a symbolic link or isn't UTF-8 is left as it is and reported, and so is the repo's own skill
+  named like one the kind brings. The generated copies come later, from `agents sync`, as above.
 - **Not yet:** per-tool MCP files (`.agents/mcp_config.json`, `.codex/config.toml`, `opencode.json`) and per-project
   pre-approved commands; magehand's approvals stay machine-wide for Claude Code and Codex.
 

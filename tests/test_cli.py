@@ -13430,11 +13430,12 @@ class Init(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.gh = []
         self.owner = 'davidlarrimore'
-        templates = {(magehand.TEMPLATE_REPO, 'AGENTS.md'): self.APP_AGENTS,
-                     (magehand.TEMPLATE_REPO, magehand.BUILD_WORKFLOW): 'name: build\n',
-                     (magehand.TEMPLATE_REPO, '.gitignore'): self.APP_IGNORE,
-                     (magehand.DESIGNER_TEMPLATE, 'AGENTS.md'): self.DESIGNER_AGENTS,
-                     (magehand.DESIGNER_TEMPLATE, '.gitignore'): self.DESIGNER_IGNORE}
+        self.templates = templates = {
+            (magehand.TEMPLATE_REPO, 'AGENTS.md'): self.APP_AGENTS,
+            (magehand.TEMPLATE_REPO, magehand.BUILD_WORKFLOW): 'name: build\n',
+            (magehand.TEMPLATE_REPO, '.gitignore'): self.APP_IGNORE,
+            (magehand.DESIGNER_TEMPLATE, 'AGENTS.md'): self.DESIGNER_AGENTS,
+            (magehand.DESIGNER_TEMPLATE, '.gitignore'): self.DESIGNER_IGNORE}
 
         def gh_cli(*args, stdin=None, timeout=60):
             self.gh.append((args, stdin))
@@ -13691,6 +13692,18 @@ class Init(unittest.TestCase):
         top = self.repo({'AGENTS.md': 'x\n'})
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             magehand.main(['init', '--kind', 'basic', '--json', '--code', str(top)])
+
+    def test_what_init_could_not_do_is_in_the_pr_body(self):
+        top = self.link_repo({'AGENTS.md': '# G\n\nrules\n'}, {'CLAUDE.md': 'AGENTS.md'})
+        plan = self.plan(top, 'basic')
+        self.assertIn('**Not done here**', magehand.init_body(plan))
+        self.assertIn('CLAUDE.md is a symbolic link', magehand.init_body(plan))
+
+    def test_an_unread_template_gitignore_is_reported(self):
+        top = self.repo({'AGENTS.md': 'x\n'})
+        with mock.patch.dict(self.templates, {(magehand.DESIGNER_TEMPLATE, '.gitignore'): None}):
+            plan = self.plan(top, 'designer')
+        self.assertIn('.gitignore: not read', ' '.join(plan['problems']))
 
     def test_an_entry_the_gitignore_has_in_another_form_is_not_added_again(self):
         top = self.repo({'.gitignore': '/node_modules\n.env/\n'})

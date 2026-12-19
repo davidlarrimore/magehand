@@ -93,6 +93,14 @@
   `host-move-HOST` from main, rewrites deploy/ for that host (removing the
   other host's deploy/ files, never data), commits, pushes it and opens a
   draft PR as whoever `gh` is signed in as, and
+  `magehand init --kind KIND`, which on a repo of the owner's pushes the
+  branch `magehand-init` (a commit built from origin's default branch with a
+  private index, never from or into the checkout, and never over an existing
+  branch of that name) and opens a draft PR as whoever `gh` is signed in as,
+  after showing the diff and asking (`--yes` skips the question); it writes
+  only `magehand.yaml`, `AGENTS.md`, `CLAUDE.md`, `.claude/settings.json`,
+  `.gitignore` and an app's missing `.github/workflows/build.yaml`, merged
+  into what the repo has (docs/coding-agent-files.md), and
   `magehand bucket cp` / `sync`, which put objects into that app's own
   bucket only (the app of the checkout you are in; `--app` may only name it), on an explicit command, with the keys of the environment
   asked for (`--env prod` writes production data), and never delete.

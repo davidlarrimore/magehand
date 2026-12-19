@@ -10037,7 +10037,8 @@ class Plumbing:
 
     def commit(self, base, files, message):
         for path, text in files.items():
-            blob = self.git('hash-object', '-w', '--stdin', '--path', path, stdin=text.encode())[1].strip()
+            # --no-filters: the checkout's own .gitattributes (maybe not origin's) never changes the bytes
+            blob = self.git('hash-object', '-w', '--stdin', '--no-filters', stdin=text.encode())[1].strip()
             self.git('update-index', '--add', '--cacheinfo', f'100644,{blob},{path}')
         tree = self.git('write-tree')[1].strip()
         return self.git('commit-tree', tree, '-p', base, '-m', message)[1].strip()
@@ -10133,8 +10134,10 @@ def init_plan(top, kind, git):
             problems.append(f'{TEMPLATE_REPO} {BUILD_WORKFLOW}: not read; add it by hand')
     new['.claude/settings.json'], problem = init_settings(old['.claude/settings.json'], kind)
     problems += [problem] if problem else []
-    new['.gitignore'], skipped = init_gitignore(old['.gitignore'], tfile('.gitignore') if template else None, template,
-                                                git.ignores_tracked)
+    ignore = tfile('.gitignore') if template else None
+    if template and ignore is None:
+        problems.append(f'{template} .gitignore: not read; its entries are not added')
+    new['.gitignore'], skipped = init_gitignore(old['.gitignore'], ignore, template, git.ignores_tracked)
     conflicts, problem = init_conflicts(lambda folder: git.listed(base, folder), kind)
     problems += [problem] if problem else []
     new.update({path: old[path] for path in kept})
@@ -10171,6 +10174,8 @@ def init_body(plan):
     if plan['skipped']:
         lines += ['', '**.gitignore entries left out** (each would ignore files this repo tracks):'] + \
                  [f'- `{s}`' for s in plan['skipped']]
+    if plan['problems']:
+        lines += ['', '**Not done here** (set up by hand, in this PR or after it):'] + [f'- {p}' for p in plan['problems']]
     lines += ['', '**After the merge:**'] + [f'- {step_text(s)}' for s in plan['steps']]
     return '\n'.join(lines) + '\n'
 
