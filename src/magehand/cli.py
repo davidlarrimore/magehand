@@ -240,7 +240,7 @@ def current_app(root=None):
     if remote_repo(root) is None:
         die(f'not in a checkout of one of {OWNER}\'s repos (origin github.com/{OWNER}/REPO); pass the app name')
     top = checkout_top(root)
-    if top and project_kind(top)[0] == 'designer':
+    if top and project_kind(top)[0] in ('designer', 'basic'):
         die(f'{not_an_app(top)}: pass an app\'s name to act on one')
     name = checkout_app(root)
     if not name:
@@ -3588,6 +3588,7 @@ def cmd_release(a):
 
 OWNER = APPS_REPO.split('/')[0]
 TEMPLATE_REPO = f'{OWNER}/homelab-app-template'
+DESIGNER_TEMPLATE = f'{OWNER}/designer-project-template'
 BOT = 'davidlarrimore-bot'
 APP_NAME = re.compile(r'^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$')  # homelab-apps validate.yaml
 # The platform's names (homelab scripts/sync-prod-apps.py RESERVED, homelab-apps validate.yaml: an app's name is
@@ -4190,7 +4191,7 @@ SCAFFOLD_PYTHON = ('python:3.14-alpine@sha256:'
 
 # The project file, magehand.yaml (homelab#1422): how it is read is under "the project file" below.
 PROJECT_FILE = 'magehand.yaml'
-PROJECT_KINDS = ('app', 'designer')
+PROJECT_KINDS = ('app', 'designer', 'basic')
 DESIGNER_FILE = 'designer.yaml'
 PROJECT_SEE = 'recipes "Say what kind of project this is"'
 # An app's committed .claude/settings.json (homelab-app-template's): homelab-dev for Claude Code in this repo only
@@ -4216,6 +4217,8 @@ PROJECT_TEXT = {
             '# recipes "Say what kind of project this is"`). Keep it.\nkind: app\n'),
     'designer': ('# What kind of project this repo is, for magehand and the coding agents it sets up: a Designer project,\n'
                  '# not an app. Keep it.\nkind: designer\n'),
+    'basic': ('# What kind of project this repo is, for magehand and the coding agents it sets up: a basic project,\n'
+              '# neither an app nor a Designer project, with no platform plugin. Keep it.\nkind: basic\n'),
 }
 
 
@@ -4748,8 +4751,9 @@ def cmd_new(a):
                 f'unarchive it (`gh repo unarchive {repo}`) and run `magehand new` again')
         code, declared, _ = gh_cli('api', f'repos/{repo}/contents/{PROJECT_FILE}', '-H',
                                    'Accept: application/vnd.github.raw')  # like every other read here: gh's login
-        if code == 0 and declared.strip() and project_text_kind(declared) == 'designer':
-            die(f'{repo} is a Designer project ({PROJECT_FILE} says `kind: designer`), not an app: `magehand new` '
+        was = project_text_kind(declared) if code == 0 and declared.strip() else None
+        if was in ('designer', 'basic'):
+            die(f'{repo} is {KIND_NAMES[was]} ({PROJECT_FILE} says `kind: {was}`), not an app: `magehand new` '
                 'sets up apps, so nothing was changed')
         print(f'{repo}: exists' + ('' if private else
               f'; it is PUBLIC, app repos are private: gh repo edit {repo} --visibility private '
@@ -7738,7 +7742,10 @@ def not_an_app(root):
     if kind == 'designer':
         said = f'{PROJECT_FILE} says `kind: designer`' if how == 'declared' else f'it has {DESIGNER_FILE}'
         return f'{pathlib.Path(root).resolve()} is a Designer project ({said}), not an app'
-    return f"{pathlib.Path(root).resolve()} is not an app's checkout (no {DEPLOY}/app.yaml or ui-check.yaml)"
+    if kind == 'basic':
+        return f'{pathlib.Path(root).resolve()} is a basic project ({PROJECT_FILE} says `kind: basic`), not an app'
+    return (f"{pathlib.Path(root).resolve()} is not an app's checkout (no {DEPLOY}/app.yaml or ui-check.yaml; "
+            '`magehand init --kind app` makes an existing repo one)')
 
 
 def check_project_file(root):
@@ -7752,8 +7759,9 @@ def check_project_file(root):
         return [finding('error', PROJECT_FILE, how, PROJECT_SEE)]
     found = []
     if how == 'inferred':
-        found.append(finding('warning', PROJECT_FILE, 'missing: add homelab-app-template\'s (`kind: app`), so magehand '
-                             'and the coding agents know what this repo is', PROJECT_SEE))
+        found.append(finding('warning', PROJECT_FILE, 'missing: `magehand init --kind app` adds it in a PR (with the '
+                             'rest of an app\'s agent setup), so magehand and the coding agents know what this repo is',
+                             PROJECT_SEE))
     if kind == 'app':
         _, problems = project_settings_problems(root, PROFILES['app'])
         found += [finding('warning', '.claude/settings.json', problem.split(': ', 1)[1], PROJECT_SEE)
@@ -8249,7 +8257,7 @@ def cmd_check(a):
         APPS_DIR = a.apps_dir
     root = pathlib.Path(a.code)
     top = checkout_top(root)
-    if top and project_kind(top)[0] == 'designer':
+    if top and project_kind(top)[0] in ('designer', 'basic'):
         die(f'{not_an_app(top)}: `magehand check` checks apps')
     name = scoped_app('check', a.app_flag or a.app, root, repo_name=True)
     refresh_workflow(root)
@@ -9385,8 +9393,9 @@ def cmd_skill(a):
 PROFILES = {
     'app': {'plugin': DEV_PLUGIN, 'off': None, 'design': True, 'workflow': True},
     'designer': {'plugin': 'homelab-designer', 'off': DEV_PLUGIN, 'design': False, 'workflow': False},
+    'basic': {'plugin': None, 'off': None, 'design': False, 'workflow': False},   # its own AGENTS.md and skills only
 }
-KIND_NAMES = {'app': 'an app', 'designer': 'a Designer project'}
+KIND_NAMES = {'app': 'an app', 'designer': 'a Designer project', 'basic': 'a basic project'}
 AGENTS_SKILLS = '.agents/skills'
 CLAUDE_SKILLS = '.claude/skills'   # an app's design skills for Claude Code (its homelab-dev comes from the plugin)
 CLAUDE_AGENTS = '.claude/agents'   # Impeccable's sub-agents, in a folder of their own (Claude Code reads it recursively)
@@ -9611,6 +9620,8 @@ def sync_places(top, places, write, remove):
 def project_settings_problems(top, profile):
     """(enabled, problems): whether the repo's committed .claude/settings.json enables the kind's plugin, and what is
     wrong in it for this kind (it is fixed in a PR, never by sync)."""
+    if not profile['plugin']:   # a basic project: no platform plugin, nothing of the platform's in its settings
+        return False, []
     path = pathlib.Path(top) / '.claude' / 'settings.json'
     rel, mine = '.claude/settings.json', plugin_id(profile['plugin'])
     try:
@@ -9728,7 +9739,7 @@ def sync_agents_locked(top, write, quiet, workflow):
         return result
     profile = PROFILES[kind]
     problems = result['problems']
-    skills, problem = plugin_skills(profile['plugin'], quiet)
+    skills, problem = plugin_skills(profile['plugin'], quiet) if profile['plugin'] else ({}, None)
     if problem:
         problems.append(problem)
     places, failed = {AGENTS_SKILLS: skills}, []
@@ -9809,7 +9820,8 @@ def cmd_agents_sync(a):
         print(json.dumps({'path': str(top), **result, 'next': step}))
     elif not a.quiet:
         if kind is None and not result['problems']:
-            print(f'{top}: not an app or a Designer project (no magehand.yaml): nothing to set up', file=sys.stderr)
+            print(f'{top}: no {PROJECT_FILE}, so nothing to set up (`magehand init --kind app|designer|basic` says '
+                  'what it is, in a PR)', file=sys.stderr)
         else:
             if kind:
                 print(f'{top}: {KIND_NAMES[kind]}', file=sys.stderr)
@@ -9828,6 +9840,338 @@ def cmd_agents_sync(a):
                 print(f'  problem: {problem}', file=sys.stderr)
         print(next_line(step))
     sys.exit(1 if result['problems'] or (a.check and behind) else 0)
+
+
+# --- init: an existing repo says what kind of project it is (homelab#1422 step 7) ----------------------------------
+# `new` makes a repo from its kind's template; `init` brings an existing one to the same shape, through a PR only:
+# magehand.yaml, AGENTS.md's platform part above the repo's own rules, CLAUDE.md's imports, .claude/settings.json's
+# plugin and .gitignore's entries, each merged into what the repo has. The commit is built from origin's default
+# branch with git's plumbing and a private index (never the checkout, its branch or its files: a Git LFS repo's
+# assets are never fetched), pushed as its own branch, and opened as a draft PR after a preview. A `basic` project
+# (homelab#1422, the owner, 2026-12-19: a repo that is neither yet, such as a game) gets only magehand.yaml and
+# CLAUDE.md's import of its own AGENTS.md: no platform plugin, no platform rules. The GitHub side of an app (the bot,
+# rulesets, checks) stays `new`'s: init names it in the steps left.
+KIND_TEMPLATES = {'app': TEMPLATE_REPO, 'designer': DESIGNER_TEMPLATE, 'basic': None}
+OWN_HEADINGS = {'app': APP_HEADING, 'designer': '## This repo'}
+INIT_BRANCH = 'magehand-init'
+INIT_FILES = (PROJECT_FILE, 'AGENTS.md', 'CLAUDE.md', '.claude/settings.json', '.gitignore')
+FENCE = re.compile(r'^\s*(```|~~~)')
+
+
+def split_at(text, heading):
+    """(platform part, own part) of an AGENTS.md split at `heading`'s line; (text, None) without one."""
+    m = re.search(rf'^{re.escape(heading)}[ \t]*$', text, re.MULTILINE)
+    return (text[:m.start()], text[m.start():]) if m else (text, None)
+
+
+def as_own_part(text, heading):
+    """A repo's own AGENTS.md as the part under `heading`: its leading `# title` dropped (the platform part has the
+    file's title) and every other heading one level down, outside code blocks."""
+    lines, out, fenced = text.strip('\n').splitlines(), [], False
+    if lines and re.match(r'^# \S', lines[0]):
+        lines = lines[1:]
+        while lines and not lines[0].strip():
+            lines = lines[1:]
+    for line in lines:
+        if FENCE.match(line):
+            fenced = not fenced
+        out.append('#' + line if not fenced and re.match(r'^#{1,5} \S', line) else line)
+    return f'{heading}\n\n' + '\n'.join(out) + '\n'
+
+
+def init_agents(current, kind, template):
+    """(the AGENTS.md text the kind wants, problem): its template's platform part above the repo's own rules (kept
+    whole under the kind's heading); the repo's own file, untouched, for a basic project."""
+    if kind == 'basic':
+        return current, None
+    heading = OWN_HEADINGS[kind]
+    platform, own = split_at(template or '', heading)
+    if own is None:
+        return current, f'{KIND_TEMPLATES[kind]} AGENTS.md has no "{heading}" heading; tell the owner'
+    if not (current or '').strip():
+        return template, None
+    _, mine = split_at(current, heading)
+    return platform + (mine if mine is not None else as_own_part(current, heading)), None
+
+
+def init_claude(current, kind, agents):
+    """The CLAUDE.md text with the kind's imports at the top (`@AGENTS.md`, and an app's workflow), the rest kept;
+    `agents`: whether the repo will have an AGENTS.md."""
+    want = (['@AGENTS.md'] if agents else []) + ([WORKFLOW_IMPORT] if kind == 'app' else [])
+    have = {line.strip() for line in (current or '').splitlines()}
+    missing = [line for line in want if line not in have]
+    if not missing:
+        return current
+    if not (current or '').strip():
+        return '\n'.join(want) + '\n'
+    return '\n'.join(missing) + '\n\n' + current
+
+
+def init_settings(current, kind):
+    """(the .claude/settings.json text the kind wants, problem): the homelab marketplace as magehand declares it and
+    the kind's plugin on (a Designer project's homelab-dev off), merged into the repo's own settings."""
+    profile = PROFILES[kind]
+    if not profile['plugin']:
+        return current, None
+    if current is None and kind == 'app':
+        return APP_SETTINGS_TEXT, None
+    try:
+        data = json.loads(current) if current else {}
+        if not isinstance(data, dict):
+            raise ValueError('not a JSON object')
+    except ValueError as error:
+        return current, f".claude/settings.json: not read ({error}); add {KIND_TEMPLATES[kind]}'s entries by hand"
+    before = json.loads(json.dumps(data))
+    for key in ('extraKnownMarketplaces', 'enabledPlugins'):
+        if not isinstance(data.get(key), dict):
+            data[key] = {}
+    data['extraKnownMarketplaces'][DEV_MARKETPLACE] = {'source': MARKETPLACE_SOURCE, 'autoUpdate': True}
+    data['enabledPlugins'][plugin_id(profile['plugin'])] = True
+    if profile['off']:
+        data['enabledPlugins'][plugin_id(profile['off'])] = False
+    return (current if data == before else json.dumps(data, indent=2) + '\n'), None
+
+
+def init_gitignore(current, template, source, ignores_tracked):
+    """(.gitignore with the template's entries it lacks, the entries left out): an entry that would ignore a file
+    the repo tracks (`ignores_tracked(pattern)`) is left out, and so are the exceptions (`!…`) that follow it."""
+    if not template:
+        return current, []
+    have = {line.strip() for line in (current or '').splitlines()}
+    added, skipped, kept = [], [], True
+    for line in template.splitlines():
+        entry = line.strip()
+        if not entry or entry.startswith('#'):
+            continue
+        if not entry.startswith('!'):
+            kept = not ignores_tracked(entry)
+        if not kept:
+            skipped.append(entry)
+        elif entry not in have:
+            added.append(entry)
+    if not added:
+        return current, skipped
+    head = (current or '') + ('\n' if current and not current.endswith('\n') else '')
+    return head + ('\n' if head else '') + f'# From {source} (magehand init)\n' + '\n'.join(added) + '\n', skipped
+
+
+class Plumbing:
+    """git in a checkout, on a private index: reads origin's default branch and builds a commit on it, touching
+    neither the checkout's files, its index nor its branch. Git LFS never smudges (cat-file and hash-object only)."""
+
+    def __init__(self, top):
+        self.top = pathlib.Path(top)
+        self.index = pathlib.Path(tempfile.mkdtemp(prefix='magehand-init.')) / 'index'
+        self.env = {**os.environ, 'GIT_INDEX_FILE': str(self.index), 'GIT_LFS_SKIP_SMUDGE': '1'}
+
+    def git(self, *args, stdin=None, check=True):
+        """(exit status, stdout as text) of `git ARGS` here; a failure raises RuntimeError unless check is off."""
+        out = subprocess.run(['git', '-C', str(self.top), *args], capture_output=True, input=stdin,  # nosec B603 B607
+                             env=self.env, check=False)
+        if check and out.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args[:2])}: {out.stderr.decode(errors='replace').strip() or 'failed'}")
+        return out.returncode, out.stdout.decode(errors='replace')
+
+    def base(self):
+        """(default branch, its commit on origin), fetched now."""
+        _, head = self.git('ls-remote', '--symref', 'origin', 'HEAD')
+        m = re.search(r'^ref: refs/heads/(\S+)\tHEAD', head, re.MULTILINE)
+        if not m:
+            raise RuntimeError("origin's default branch: not found (`git ls-remote --symref origin HEAD`)")
+        branch = m.group(1)
+        self.git('fetch', '-q', '--no-tags', 'origin', f'refs/heads/{branch}')
+        commit = self.git('rev-parse', 'FETCH_HEAD^{commit}')[1].strip()
+        self.git('read-tree', commit)
+        return branch, commit
+
+    def read(self, commit, path):
+        code, text = self.git('cat-file', 'blob', f'{commit}:{path}', check=False)
+        return text if code == 0 else None
+
+    def listed(self, commit, folder):
+        """The names directly in `folder` at `commit` ([] when there is none)."""
+        code, text = self.git('ls-tree', '--name-only', f'{commit}:{folder}', check=False)
+        return text.split() if code == 0 else []
+
+    def ignores_tracked(self, pattern):
+        return bool(self.git('ls-files', '--cached', '--ignored', f'--exclude={pattern}', check=False)[1].strip())
+
+    def commit(self, base, files, message):
+        for path, text in files.items():
+            blob = self.git('hash-object', '-w', '--stdin', '--path', path, stdin=text.encode())[1].strip()
+            self.git('update-index', '--add', '--cacheinfo', f'100644,{blob},{path}')
+        tree = self.git('write-tree')[1].strip()
+        return self.git('commit-tree', tree, '-p', base, '-m', message)[1].strip()
+
+    def close(self):
+        shutil.rmtree(self.index.parent, ignore_errors=True)
+
+
+def init_conflicts(listed, kind):
+    """(the repo's own skills that share a name with one the kind brings, problem): Codex and the other agents read
+    only the repo's copy of such a skill (sync leaves it), and Claude Code loads both."""
+    profile, names = PROFILES[kind], set()
+    problem = None
+    if profile['plugin']:
+        skills, problem = plugin_skills(profile['plugin'], quiet=False)
+        names |= set(skills)
+    if profile['design']:
+        names |= {'impeccable', 'frontend-design'}
+    found = sorted(f'{place}/{name}' for place in (AGENTS_SKILLS, CLAUDE_SKILLS) for name in listed(place)
+                   if name in names)
+    return found, (f"the repo's own skills were not compared with the kind's ({problem})" if problem else None)
+
+
+def init_steps(kind, repo, has):
+    """What is left after the PR merges, for the kind: `has(path)` says whether the repo has a file."""
+    steps = []
+    if kind == 'app':
+        steps.append(f'run:   magehand new {repo.split("/", 1)[1]}   # the GitHub side: the bot, rulesets, checks')
+        if not has(f'{DEPLOY}/app.yaml'):
+            steps.append(f'write: {DEPLOY}/app.yaml and the app\'s deployment   guide: magehand guide search new app')
+    elif kind == 'designer' and not has(DESIGNER_FILE):
+        steps.append(f"write: {DESIGNER_FILE} (from {DESIGNER_TEMPLATE}), linking the repo to its Designer project")
+    elif kind == 'basic' and not has('AGENTS.md'):
+        steps.append('write: AGENTS.md with the rules every coding agent should follow (Codex, Antigravity and '
+                     'opencode read only it), then import it at the top of CLAUDE.md (`@AGENTS.md`)')
+    if PROFILES[kind]['plugin']:
+        steps.append('run:   magehand agents sync   # in each checkout, once the PR is merged')
+    return steps
+
+
+def init_plan(top, kind, git):
+    """What init would change: {repo, kind, base, branch, files: {path: (old, new)}, conflicts, skipped, problems,
+    steps}."""
+    repo = origin_repo(top)
+    branch, base = git.base()
+    def read(path):
+        return git.read(base, path)
+    problems = []
+    declared = read(PROJECT_FILE)
+    if declared is not None:
+        was = project_text_kind(declared)
+        if was not in PROJECT_KINDS:
+            die(f'{PROJECT_FILE} on {branch}: {was}; fix it in a PR first')
+        if was != kind:
+            die(f'{repo} is already {KIND_NAMES[was]} ({PROJECT_FILE} on {branch} says `kind: {was}`): another kind '
+                'is a change you make by hand, in a PR')
+    template = KIND_TEMPLATES[kind]
+    tfile = (lambda path: github_file(template, path, required=False)) if template else (lambda path: None)
+    old = {path: read(path) for path in INIT_FILES}
+    new = dict(old)
+    new[PROJECT_FILE] = declared if declared is not None else PROJECT_TEXT[kind]
+    new['AGENTS.md'], problem = init_agents(old['AGENTS.md'], kind, tfile('AGENTS.md') if template else None)
+    problems += [problem] if problem else []
+    new['CLAUDE.md'] = init_claude(old['CLAUDE.md'], kind, agents=bool((new['AGENTS.md'] or '').strip()))
+    new['.claude/settings.json'], problem = init_settings(old['.claude/settings.json'], kind)
+    problems += [problem] if problem else []
+    new['.gitignore'], skipped = init_gitignore(old['.gitignore'], tfile('.gitignore') if template else None, template,
+                                                git.ignores_tracked)
+    conflicts, problem = init_conflicts(lambda folder: git.listed(base, folder), kind)
+    problems += [problem] if problem else []
+    files = {path: (old[path], new[path]) for path in INIT_FILES if new[path] != old[path] and new[path] is not None}
+    steps = init_steps(kind, repo, lambda path: read(path) is not None)
+    return {'repo': repo, 'kind': kind, 'branch': branch, 'base': base, 'files': files, 'conflicts': conflicts,
+            'skipped': skipped, 'problems': problems, 'steps': steps}
+
+
+def init_diff(files):
+    """The preview: each file's unified diff."""
+    out = []
+    for path, (old, new) in files.items():
+        out += difflib.unified_diff((old or '').splitlines(keepends=True), new.splitlines(keepends=True),
+                                    f'a/{path}' if old is not None else '/dev/null', f'b/{path}')
+    return ''.join(line if line.endswith('\n') else line + '\n' for line in out)
+
+
+def init_body(plan):
+    """The PR's description."""
+    lines = [f'`magehand init --kind {plan["kind"]}`: this repo says it is {KIND_NAMES[plan["kind"]]}, so magehand '
+             'and the coding agents set it up as one.', '', '**What changes:**']
+    lines += [f'- `{path}`: {"new" if old is None else "updated"}' for path, (old, _) in plan['files'].items()]
+    if plan['conflicts']:
+        lines += ['', "**The repo's own skills with the name of one the kind brings** (left as they are: rename or "
+                  'remove each, or keep it on purpose):'] + [f'- `{c}`' for c in plan['conflicts']]
+    if plan['skipped']:
+        lines += ['', '**.gitignore entries left out** (each would ignore files this repo tracks):'] + \
+                 [f'- `{s}`' for s in plan['skipped']]
+    lines += ['', '**After the merge:**'] + [f'- {step_text(s)}' for s in plan['steps']]
+    return '\n'.join(lines) + '\n'
+
+
+def cmd_init(a):
+    refuse_if_managed('init')
+    top = checkout_top(a.code)
+    if not top:
+        usage('init', 'run it in a git checkout of the repo')
+    repo = origin_repo(top)
+    if not repo or repo.split('/')[0].lower() != OWNER.lower():
+        die(f"{top}: its origin is not one of {OWNER}'s GitHub repos, so there is no PR to open")
+    git = Plumbing(top)
+    try:
+        try:
+            plan = init_plan(top, a.kind, git)
+        except RuntimeError as error:
+            die(str(error))
+        files = plan['files']
+        step = None
+        if not files:
+            step = plan['steps'][0] if plan['steps'] else None
+        elif a.dry_run:
+            step = f'`magehand init --kind {a.kind}` to open the PR'
+        if not a.json:
+            print(f'{repo}: {KIND_NAMES[a.kind]}, from {plan["branch"]} ({plan["base"][:7]})', file=sys.stderr)
+            if not files:
+                print('  nothing to change: it is set up for its kind', file=sys.stderr)
+            else:
+                sys.stderr.write(init_diff(files))
+            for c in plan['conflicts']:
+                print(f"  conflict: {c} is the repo's own, and the kind brings a skill of that name (left as it is)",
+                      file=sys.stderr)
+            for s in plan['skipped']:
+                print(f'  .gitignore: `{s}` left out (it would ignore files the repo tracks)', file=sys.stderr)
+            for p in plan['problems']:
+                print(f'  problem: {p}', file=sys.stderr)
+        pr = None
+        if files and not a.dry_run:
+            if not a.yes:
+                if not sys.stdin.isatty():
+                    die('not a terminal: the preview above is what the PR would hold; run it again with --yes to '
+                        'open it, or --dry-run to only preview')
+                if input(f'\nOpen a draft PR on {repo} with these changes? [y/N] ').strip().lower() not in ('y', 'yes'):
+                    die('cancelled; nothing was pushed')
+            if git.git('ls-remote', '--heads', 'origin', INIT_BRANCH)[1].strip():
+                die(f'{repo} already has a {INIT_BRANCH} branch (an earlier init\'s PR?): `gh pr list -R {repo} '
+                    f'--head {INIT_BRANCH}`; delete the branch once that PR is closed, then run it again')
+            try:
+                commit = git.commit(plan['base'], {path: new for path, (_, new) in files.items()},
+                                    f'Say what kind of project this is: {a.kind} (magehand init)')
+                git.git('push', '-q', 'origin', f'{commit}:refs/heads/{INIT_BRANCH}')
+            except RuntimeError as error:
+                die(f'{error}; nothing was opened')
+            code, out, err = gh_cli('pr', 'create', '-R', repo, '--draft', '--base', plan['branch'], '--head',
+                                    INIT_BRANCH, '--title', f'Say what kind of project this is: {a.kind}',
+                                    '--body-file', '-', stdin=init_body(plan))
+            if code != 0:
+                die(f'pushed {INIT_BRANCH}, but gh could not open the PR: {err}; open it from that branch')
+            pr = out.strip().splitlines()[-1] if out.strip() else None
+            number = pr.rstrip('/').rsplit('/', 1)[-1] if pr else None
+            step = (f'`magehand pr ready {number}` once its checks are green' if a.kind == 'app' and number else
+                    f'review the PR ({pr}) and merge it')
+            if not a.json:
+                print(f'{repo}: opened {pr}', file=sys.stderr)
+        if a.json:
+            print(json.dumps({'repo': repo, 'kind': a.kind, 'base': plan['base'], 'files': sorted(files),
+                              'conflicts': plan['conflicts'], 'skipped': plan['skipped'], 'problems': plan['problems'],
+                              'steps': [step_text(s) for s in plan['steps']], 'pr': pr, 'next': step}))
+        else:
+            if plan['steps'] and files:
+                print('after the merge:', file=sys.stderr)
+                for s in plan['steps']:
+                    print(f'  {s}', file=sys.stderr)
+            print(next_line(step))
+    finally:
+        git.close()
 
 
 # --- pre-approved commands: one list, for Claude Code and Codex ------------------------
@@ -10488,6 +10832,7 @@ MANAGED_REFUSALS = {
     'check --ui': (f"can't run the browser check here: {NOT_IN_VM}. CI runs it on every push",
                    '`magehand check`, then push'),
     'setup': ('this machine is set up by the platform (homelab platform/openclaw/vm/provision.sh)', None),
+    'init': ("a repo's kind is the owner's choice: run `magehand init` on the owner's own machine", None),
     'agents': ("the platform sets up this machine's coding agents itself: the builder loads its plugin and design "
                "skills each run, and OpenClaw's reviewers and coding workers load no platform skills (homelab#1422)",
                None),
@@ -13439,7 +13784,7 @@ def cmd_host(a):
 
 # The root help groups commands by task, most used first (each line from the
 # command's short help).
-GROUPS = (('start an app', ('new', 'icon', 'host')),
+GROUPS = (('start an app', ('new', 'init', 'icon', 'host')),
           ('learn the platform and check an app', ('guide', 'app', 'status', 'check', 'verify', 'api', 'mcp', 'llm')),
           ('ship an app', ('spec', 'pr', 'release', 'job', 'fetch')),
           ('run an app locally', ('run', 'dev', 'bucket', 'runtime', 'login')),
@@ -13848,6 +14193,27 @@ def build_parser():
                    help='only report what is missing or out of date (exit 1 if so; a fresh clone has it all missing)')
     q.add_argument('--quiet', action='store_true', help='print nothing; ask GitHub at most every 6 hours (hooks)')
     json_option(q)
+    p = command('init', cmd_init, 'say what kind of project an existing repo is, in a PR',
+                "set up an existing repo as an app, a Designer project or a basic project, through a draft PR",
+                'Writes what a repo made from its kind\'s template has, merged into what the repo already has:\n'
+                "- magehand.yaml (`kind: app`, `designer` or `basic`);\n"
+                "- AGENTS.md: the template's platform part on top, the repo's own rules kept below it (an app's\n"
+                '  under "## This app", a Designer project\'s under "## This repo"); a basic project\'s is untouched;\n'
+                "- CLAUDE.md: `@AGENTS.md` (and an app's `@.magehand/workflow.md`) added at the top;\n"
+                "- .claude/settings.json: the kind's plugin turned on (not for a basic project);\n"
+                "- .gitignore: the template's entries it lacks (never one that would ignore a tracked file).\n"
+                "It builds the commit from origin's default branch without touching your checkout (a Git LFS repo's\n"
+                'assets are never fetched), shows the diff, asks, then pushes the branch magehand-init and opens a\n'
+                "draft PR. It reports the repo's own skills that share a name with one the kind brings, and leaves\n"
+                "them. An app's GitHub side (the bot, rulesets, checks) is `magehand new`'s: init lists it in the\n"
+                'steps left. A repo that already says its kind gets only what it is missing.\n\n'
+                'examples:\n  magehand init --kind basic --dry-run   the preview only\n'
+                '  magehand init --kind designer\n  magehand init --kind app --yes         no question (scripts)')
+    p.add_argument('--kind', required=True, choices=PROJECT_KINDS, help='what the repo is')
+    p.add_argument('--code', default='.', metavar='DIR', help='the checkout (default: .)')
+    p.add_argument('--dry-run', action='store_true', help='show what the PR would hold; push nothing')
+    p.add_argument('--yes', action='store_true', help='open the PR without asking')
+    json_option(p)
     p = command('update-agents', cmd_agents, "update this repo's AGENTS.md from the template", "update the platform rules in this repo's AGENTS.md from homelab-app-template",
                 'Replaces everything above the "## This app" heading with the template\'s current text and keeps\n'
                 "the heading and everything below it (the app's own notes). When the template's header has the marker\n"

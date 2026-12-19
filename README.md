@@ -96,9 +96,12 @@ directory inside it), never from a setting or a file of its own:
 2. The app is `deploy/app.yaml`'s `app:` when it sets a valid name, else REPO.
 
 **The project file.** `magehand.yaml`, committed at the checkout's top,
-says what kind of project it is: `kind: app` or `kind: designer`. Each
-kind's template has it, and `magehand new`'s scaffold writes it. magehand
-reads it only at the top of the checkout, never above it.
+says what kind of project it is: `kind: app`, `kind: designer`, or
+`kind: basic` (neither yet, such as a game: no platform plugin, only the
+repo's own `AGENTS.md` and skills). Each kind's template has it, `magehand
+new`'s scaffold writes it, and `magehand init --kind KIND` adds it to an
+existing repo, in a PR. magehand reads it only at the top of the checkout,
+never above it.
 Until a repo has one, magehand infers the kind from the files above (an
 app's first, then `designer.yaml` for a Designer project), and says nothing
 about it: the app repos get the file in one migration, not in feature PRs. An
@@ -184,6 +187,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | `magehand doctor` | Check this machine, the sign-in and this app repo's setup (a Railway app's `production` ruleset too) |
 | `magehand hooks install / status / remove` | The pre-push hook that runs `verify` |
 | `magehand upgrade` | Upgrade magehand, the skills (the homelab-dev plugin and the pinned design skills) and approvals |
+| `magehand init --kind app\|designer\|basic [--dry-run] [--yes]` | Set up an existing repo as its kind, through a draft PR: `magehand.yaml`, the kind's platform part on top of `AGENTS.md` (the repo's own rules kept below it), `CLAUDE.md`'s imports, the kind's plugin in `.claude/settings.json` and the template's `.gitignore` entries, each merged into what the repo has. Built from origin's default branch without touching the checkout (a Git LFS repo's assets are never fetched); it shows the diff and asks first. It reports the repo's own skills named like one the kind brings, and never ignores a tracked file. An app's GitHub side (the bot, rulesets, checks) stays `magehand new`'s |
 | `magehand agents sync [--check]` | Set up each coding agent in this checkout for its kind (`magehand.yaml`: an app or a Designer project), in this repo only: the kind's skills in `.agents/skills/` for Codex, Antigravity and opencode (an app: homelab-dev and the design skills; a Designer project: homelab-designer), Claude Code's plugin installed and updated where the repo's `.claude/settings.json` enables it, and an app's `.magehand/workflow.md`. Generated files stay out of Git (`.git/info/exclude`); a committed file it finds wrong is reported, never written. In an app, `status`, `check`, `verify`, `new` and `rules` run it quietly; in any app or Designer project, so does a new Claude Code session. Run it yourself before a headless agent run on a fresh clone. Each tool's project files: [docs/coding-agent-files.md](docs/coding-agent-files.md) |
 | `magehand rules` | Write the platform's working rules for agents (`magehand guide workflow`) into this app checkout as `.magehand/workflow.md`, which its CLAUDE.md imports; kept out of Git. `status`, `check`, `verify`, `new` and a new Claude Code session do it too; run it before a headless agent run on a fresh clone |
 | `magehand update-agents, skill, version, help` | Rarely needed: refresh AGENTS.md from the template (and CLAUDE.md's import of the rules), print the skill, the version, help |

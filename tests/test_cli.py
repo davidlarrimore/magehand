@@ -13415,3 +13415,226 @@ class McpBlockManifests(unittest.TestCase):
         self.assertEqual([(f['level'], f['where']) for f in found], [('warning', 'deploy/prod: Service mcp')])
         self.assertIn('nothing reaches it', found[0]['text'])
         self.assertEqual(magehand.check_mcp_exposure('deploy/dev', [deploy, service]), [])  # blocks unknown
+
+
+class Init(unittest.TestCase):
+    """`init` (homelab#1422 step 7): an existing repo says what kind it is, through a draft PR built from origin's
+    default branch; the checkout itself is never touched."""
+    APP_AGENTS = '# Rules for agents\n\nplatform rules\n\n## This app\n\n(the app\'s notes)\n'
+    DESIGNER_AGENTS = '# Rules for agents\n\ndesigner rules\n\n## This repo\n\n(notes)\n'
+    APP_IGNORE = 'node_modules/\n.env\n# comment\n__pycache__/\n'
+    DESIGNER_IGNORE = '.DS_Store\n/assets/**\n!/assets/**/\n!/assets/**/*.designer.json\n'
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.gh = []
+        self.owner = 'davidlarrimore'
+        templates = {(magehand.TEMPLATE_REPO, 'AGENTS.md'): self.APP_AGENTS,
+                     (magehand.TEMPLATE_REPO, '.gitignore'): self.APP_IGNORE,
+                     (magehand.DESIGNER_TEMPLATE, 'AGENTS.md'): self.DESIGNER_AGENTS,
+                     (magehand.DESIGNER_TEMPLATE, '.gitignore'): self.DESIGNER_IGNORE}
+
+        def gh_cli(*args, stdin=None, timeout=60):
+            self.gh.append((args, stdin))
+            return 0, 'https://github.com/davidlarrimore/thing/pull/7\n', ''
+        skills = {'homelab-dev': {'homelab-app': None, 'dev-backend': None}, 'homelab-designer': {'designer-assets': None}}
+        for name, value in (('github_file', lambda repo, path, **_: templates.get((repo, path))), ('gh_cli', gh_cli),
+                            ('plugin_skills', lambda plugin, quiet: (skills[plugin], None)),
+                            ('install_method', lambda *a: 'uv'),
+                            ('origin_repo', lambda root: self.owner + '/thing')):
+            patch = mock.patch.object(magehand, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def git(self, *args, cwd):
+        return subprocess.run(['git', '-C', str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    def repo(self, files):
+        """A checkout whose origin is a local bare repo with `files` on main (origin_repo() names it
+        davidlarrimore/thing)."""
+        origin = self.tmp / 'origin.git'
+        subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(origin)], check=True)
+        seed = self.tmp / 'seed'
+        subprocess.run(['git', 'init', '-q', '-b', 'main', str(seed)], check=True)
+        for rel, text in files.items():
+            (seed / rel).parent.mkdir(parents=True, exist_ok=True)
+            (seed / rel).write_text(text)
+        self.git('add', '-A', cwd=seed)
+        self.git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'seed', cwd=seed)
+        self.git('push', '-q', str(origin), 'main', cwd=seed)
+        top = self.tmp / 'thing'
+        subprocess.run(['git', 'clone', '-q', str(origin), str(top)], check=True)
+        self.git('config', 'user.name', 't', cwd=top)
+        self.git('config', 'user.email', 't@t', cwd=top)
+        self.origin = origin
+        return top
+
+    def run_init(self, top, kind, *flags, tty=False):
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with mock.patch.object(magehand.sys.stdin, 'isatty', lambda: tty), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            try:
+                magehand.cmd_init(argparse.Namespace(code=str(top), kind=kind, dry_run='--dry-run' in flags,
+                                                     yes='--yes' in flags, json='--json' in flags))
+            except SystemExit as error:
+                code = error.code
+        return code, out.getvalue(), err.getvalue()
+
+    def plan(self, top, kind):
+        git = magehand.Plumbing(top)
+        self.addCleanup(git.close)
+        return magehand.init_plan(top, kind, git)
+
+    def pushed(self):
+        return subprocess.run(['git', '--git-dir', str(self.origin), 'rev-parse', '--verify', '-q', 'magehand-init'],
+                              capture_output=True, text=True, check=False).stdout.strip()
+
+    def test_a_basic_project_gets_its_kind_and_claude_md_import_and_its_agents_md_is_untouched(self):
+        top = self.repo({'AGENTS.md': '# Repository Guidelines\n\nUse LFS.\n', '.gitignore': 'Saved/\n'})
+        plan = self.plan(top, 'basic')
+        self.assertEqual(sorted(plan['files']), ['CLAUDE.md', 'magehand.yaml'])
+        self.assertEqual(plan['files']['CLAUDE.md'], (None, '@AGENTS.md\n'))
+        self.assertIn('kind: basic', plan['files']['magehand.yaml'][1])
+        self.assertEqual(magehand.project_text_kind(plan['files']['magehand.yaml'][1]), 'basic')
+        self.assertEqual(plan['steps'], [])   # no plugin: nothing for agents sync to do
+
+    def test_a_basic_project_without_agents_md_keeps_claude_md_and_is_told_to_write_one(self):
+        top = self.repo({'CLAUDE.md': "# Bob's rules\n"})
+        plan = self.plan(top, 'basic')
+        self.assertEqual(sorted(plan['files']), ['magehand.yaml'])
+        self.assertIn('write: AGENTS.md', plan['steps'][0])
+
+    def test_a_designer_project_keeps_its_own_rules_under_its_heading(self):
+        own = ('# Repository Guidelines\n\n## Layout\n\nThe game.\n\n```sh\n# not a heading\n```\n\n### Deeper\n')
+        top = self.repo({'AGENTS.md': own, 'CLAUDE.md': 'Old notes.\n', 'designer.yaml': 'assets: assets\n'})
+        files = self.plan(top, 'designer')['files']
+        agents = files['AGENTS.md'][1]
+        self.assertTrue(agents.startswith('# Rules for agents\n\ndesigner rules\n\n## This repo\n\n'))
+        self.assertNotIn('# Repository Guidelines', agents)
+        self.assertIn('\n### Layout\n', agents)
+        self.assertIn('\n# not a heading\n', agents)   # inside a code block: left alone
+        self.assertIn('\n#### Deeper\n', agents)
+        self.assertEqual(files['CLAUDE.md'][1], '@AGENTS.md\n\nOld notes.\n')
+        settings = json.loads(files['.claude/settings.json'][1])
+        self.assertEqual(settings['enabledPlugins'], {'homelab-designer@homelab': True, 'homelab-dev@homelab': False})
+        self.assertEqual(settings['extraKnownMarketplaces']['homelab']['source'], magehand.MARKETPLACE_SOURCE)
+        self.assertNotIn('designer.yaml', ' '.join(self.plan(top, 'designer')['steps']))
+
+    def test_an_app_merges_settings_imports_and_gitignore_without_ignoring_tracked_files(self):
+        top = self.repo({'AGENTS.md': '# x\n\n## This app\n\nmine\n', 'CLAUDE.md': '@AGENTS.md\n',
+                         '.claude/settings.json': json.dumps({'permissions': {'allow': ['Bash(ls)']},
+                                                              'enabledPlugins': {'other@x': True}}),
+                         '.gitignore': '.env\n', 'node_modules/keep.js': 'tracked on purpose\n'})
+        plan = self.plan(top, 'app')
+        files = plan['files']
+        self.assertEqual(files['AGENTS.md'][1], 'platform rules'.join(['# Rules for agents\n\n', '\n\n']) + '## This app\n\nmine\n')
+        self.assertEqual(files['CLAUDE.md'][1], '@.magehand/workflow.md\n\n@AGENTS.md\n')
+        settings = json.loads(files['.claude/settings.json'][1])
+        self.assertEqual(settings['permissions'], {'allow': ['Bash(ls)']})
+        self.assertEqual(settings['enabledPlugins'], {'other@x': True, 'homelab-dev@homelab': True})
+        self.assertEqual(files['.gitignore'][1], f'.env\n\n# From {magehand.TEMPLATE_REPO} (magehand init)\n__pycache__/\n')
+        self.assertEqual(plan['skipped'], ['node_modules/'])
+        self.assertIn('run:   magehand new thing', plan['steps'][0])
+        self.assertIn('deploy/app.yaml', plan['steps'][1])
+
+    def test_an_ignored_entry_takes_its_exceptions_with_it(self):
+        top = self.repo({'assets/model.glb': 'tracked\n'})
+        plan = self.plan(top, 'designer')
+        self.assertEqual(plan['skipped'], ['/assets/**', '!/assets/**/', '!/assets/**/*.designer.json'])
+        self.assertNotIn('assets', plan['files']['.gitignore'][1])
+
+    def test_the_repos_own_skill_of_a_kinds_name_is_reported_and_left(self):
+        top = self.repo({'.claude/skills/homelab-app/SKILL.md': 'mine\n', '.agents/skills/impeccable/SKILL.md': 'pinned\n',
+                         '.claude/skills/other/SKILL.md': 'x\n'})
+        plan = self.plan(top, 'app')
+        self.assertEqual(plan['conflicts'], ['.agents/skills/impeccable', '.claude/skills/homelab-app'])
+        self.assertNotIn('.claude/skills/homelab-app/SKILL.md', plan['files'])
+
+    def test_another_declared_kind_is_refused_and_the_same_kind_gets_only_what_is_missing(self):
+        top = self.repo({'magehand.yaml': 'kind: designer\n', 'AGENTS.md': self.DESIGNER_AGENTS})
+        code, _, err = self.run_init(top, 'app', '--dry-run')
+        self.assertIn('already a Designer project', str(code))
+        plan = self.plan(top, 'designer')
+        self.assertNotIn('magehand.yaml', plan['files'])
+        self.assertNotIn('AGENTS.md', plan['files'])
+        self.assertIn('CLAUDE.md', plan['files'])
+
+    def test_a_set_up_repo_has_nothing_to_change(self):
+        settings = json.dumps({'extraKnownMarketplaces': {'homelab': {'source': magehand.MARKETPLACE_SOURCE,
+                                                                      'autoUpdate': True}},
+                               'enabledPlugins': {'homelab-designer@homelab': True, 'homelab-dev@homelab': False}})
+        top = self.repo({'magehand.yaml': 'kind: designer\n', 'AGENTS.md': self.DESIGNER_AGENTS, 'CLAUDE.md': '@AGENTS.md\n',
+                         '.claude/settings.json': settings, '.gitignore': self.DESIGNER_IGNORE, 'designer.yaml': 'x: 1\n'})
+        code, out, err = self.run_init(top, 'designer', '--yes')
+        self.assertEqual(code, 0, err)
+        self.assertIn('nothing to change', err)
+        self.assertEqual(self.gh, [])
+        self.assertEqual(self.pushed(), '')
+
+    def test_a_dry_run_and_a_refused_question_push_nothing_and_leave_the_checkout_alone(self):
+        top = self.repo({'AGENTS.md': '# G\n\nrules\n'})
+        head = self.git('rev-parse', 'HEAD', cwd=top)
+        code, out, err = self.run_init(top, 'basic', '--dry-run')
+        self.assertEqual(code, 0, err)
+        self.assertIn('+kind: basic', err)
+        self.assertIn('next: `magehand init --kind basic` to open the PR', out)
+        code, _, _ = self.run_init(top, 'basic')   # not a terminal, no --yes
+        self.assertIn('--yes', str(code))
+        self.assertEqual(self.pushed(), '')
+        self.assertEqual(self.gh, [])
+        self.assertEqual(self.git('status', '--porcelain', cwd=top), '')
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=top), head)
+        self.assertEqual(self.git('branch', '--show-current', cwd=top), 'main')
+
+    def test_yes_pushes_a_branch_on_main_and_opens_a_draft_pr_without_touching_the_checkout(self):
+        top = self.repo({'AGENTS.md': '# G\n\nrules\n', 'big.uasset': 'binary\n'})
+        base = self.git('rev-parse', 'HEAD', cwd=top)
+        code, out, err = self.run_init(top, 'basic', '--yes')
+        self.assertEqual(code, 0, err)
+        commit = self.pushed()
+        self.assertTrue(commit)
+        self.assertEqual(self.git('rev-parse', f'{commit}^', cwd=self.origin), base)
+        changed = self.git('diff', '--name-only', base, commit, cwd=self.origin).split()
+        self.assertEqual(sorted(changed), ['CLAUDE.md', 'magehand.yaml'])
+        self.assertEqual(self.git('show', f'{commit}:CLAUDE.md', cwd=self.origin), '@AGENTS.md')
+        args, body = self.gh[0]
+        self.assertEqual(args[:6], ('pr', 'create', '-R', 'davidlarrimore/thing', '--draft', '--base'))
+        self.assertIn('`magehand init --kind basic`', body)
+        self.assertIn('next: review the PR (https://github.com/davidlarrimore/thing/pull/7) and merge it', out)
+        self.assertEqual(self.git('status', '--porcelain', cwd=top), '')
+        self.assertFalse((top / 'magehand.yaml').exists())
+        code, _, _ = self.run_init(top, 'basic', '--yes')   # its branch is there now: never pushed over
+        self.assertIn('already has a magehand-init branch', str(code))
+        self.assertEqual(len(self.gh), 1)
+
+    def test_an_app_is_told_to_ready_its_pr(self):
+        top = self.repo({'AGENTS.md': '# G\n\nrules\n', 'deploy/app.yaml': 'app: thing\n'})
+        code, out, err = self.run_init(top, 'app', '--yes', '--json')
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result['next'], '`magehand pr ready 7` once its checks are green')
+        self.assertEqual(result['steps'], ['magehand new thing   # the GitHub side: the bot, rulesets, checks',
+                                           'magehand agents sync   # in each checkout, once the PR is merged'])
+
+    def test_the_vm_and_other_owners_repos_are_refused(self):
+        top = self.repo({'AGENTS.md': 'x\n'})
+        with mock.patch.object(magehand, 'install_method', lambda *a: 'managed'), \
+                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            magehand.cmd_init(argparse.Namespace(code=str(top), kind='basic', dry_run=True, yes=False, json=False))
+        self.assertIn("a repo's kind is the owner's choice", err.getvalue())
+        self.owner = 'someone'
+        code, _, _ = self.run_init(top, 'basic', '--dry-run')
+        self.assertIn("not one of davidlarrimore's GitHub repos", str(code))
+
+    def test_a_basic_project_is_no_app_and_has_nothing_to_sync(self):
+        top = self.repo({'magehand.yaml': 'kind: basic\n'})
+        self.assertEqual(magehand.project_kind(top), ('basic', 'declared'))
+        self.assertFalse(magehand.is_app_checkout(top))
+        self.assertIn('is a basic project', magehand.not_an_app(top))
+        self.assertEqual(magehand.project_settings_problems(top, magehand.PROFILES['basic']), (False, []))
+        with mock.patch.object(magehand, 'CACHE', self.tmp / 'cache'), \
+                mock.patch.object(magehand, 'plugin_skills', lambda *a: self.fail('read a plugin')):
+            result = magehand.sync_agents(top, write=True, quiet=True)
+        self.assertEqual((result['kind'], result['problems']), ('basic', []))
