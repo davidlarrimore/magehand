@@ -10176,7 +10176,8 @@ def init_body(plan):
                  [f'- `{s}`' for s in plan['skipped']]
     if plan['problems']:
         lines += ['', '**Not done here** (set up by hand, in this PR or after it):'] + [f'- {p}' for p in plan['problems']]
-    lines += ['', '**After the merge:**'] + [f'- {step_text(s)}' for s in plan['steps']]
+    if plan['steps']:
+        lines += ['', '**After the merge:**'] + [f'- {step_text(s)}' for s in plan['steps']]
     return '\n'.join(lines) + '\n'
 
 
