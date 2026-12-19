@@ -9059,9 +9059,9 @@ def cmd_agents(a):
 # dev-* disciplines and the app-* agents. Claude Code installs it with homelab-apps as a marketplace, auto-update on,
 # so a merged change reaches the next session; homelab-apps raises the plugin's version with each change (its CI).
 # Codex, Antigravity and opencode get the skills per checkout (`agents sync`, .agents/skills/). The builder in OpenClaw's VM
-# loads the plugin from its own checkout (--plugin-dir), so a managed copy of magehand installs no plugin: it copies
-# the skills as files for OpenClaw's coding workers. A copied skill the plugin later drops stays where it is (magehand
-# never deletes a folder on a listing alone); remove it by hand.
+# loads the plugin from its own checkout (--plugin-dir), so a managed copy of magehand installs neither the plugin nor
+# its skills: OpenClaw's reviewers and coding workers load no platform skills, their briefs are their rules
+# (homelab#1422 step 6), and the VM's provision removes the copies an older magehand wrote there.
 SKILL_NAME = 'homelab-app'
 DEV_MARKETPLACE = 'homelab'
 DEV_PLUGIN = 'homelab-dev'
@@ -9182,44 +9182,13 @@ def plugin_per_project():
     return f'Claude Code: {DEV_PLUGIN_ID} per repo, where its .claude/settings.json turns it on', None
 
 
-def install_skill_copies(base, who):
-    """Copy the plugin's skills from homelab-apps into `base` (a skills folder) as plain files, for a client that
-    doesn't load the plugin (Codex; OpenClaw's coding workers). Returns (done, problems)."""
-    try:
-        version = json.loads(github_file(APPS_REPO, f'{DEV_PLUGIN_PATH}/.claude-plugin/plugin.json')).get('version')
-        names = github_dir(APPS_REPO, f'{DEV_PLUGIN_PATH}/skills')
-        if not names:   # github_dir answers [] for a 404, a timeout or an error alike: never "nothing to do"
-            return [], [f'{who}: no skills found in {APPS_REPO} {DEV_PLUGIN_PATH}/skills (GitHub unreachable, or the '
-                        'plugin moved); the copies here are left as they are']
-        skills = {name: github_file(APPS_REPO, f'{DEV_PLUGIN_PATH}/skills/{name}/SKILL.md') for name in names}
-    except (SystemExit, ValueError, AttributeError) as error:
-        return [], [f'{who}: cannot read {APPS_REPO} {DEV_PLUGIN_PATH} ({error or "no GitHub access"})']
-    done, problems = [], []
-    for name, text in skills.items():
-        target = base / name
-        if old_skill(target):
-            shutil.rmtree(target)
-        if not replace_dir(target, {pathlib.PurePosixPath('SKILL.md'): (text.encode(), 0o644)},
-                           f'{DEV_PLUGIN} {version}'):
-            problems.append(f'{target}: not written by magehand; left as it is')
-        else:
-            done.append(target)
-    return done, problems
-
-
 def install_skill():
     """Install or refresh the homelab-dev plugin (Claude Code): [what is current]; a problem is a warning (stderr),
-    never a failure. A managed copy (OpenClaw's VM) writes the skills as files for Claude Code and Codex instead:
-    its coding workers don't install plugins, and its builder loads the plugin itself. On a laptop Codex gets them
-    per checkout (`agents sync`), and the copies an older magehand left in its skills folder go."""
+    never a failure. A managed copy (OpenClaw's VM) does nothing: its builder loads the plugin itself, and its
+    reviewers and coding workers load no platform skills (homelab#1422 step 6). On a laptop Codex gets them per
+    checkout (`agents sync`), and the copies an older magehand left in its skills folder go."""
     done, problems = [], []
-    if install_method() == 'managed':
-        for base, who in ((claude_dir() / 'skills', 'Claude Code'),
-                          *(((codex_dir() / 'skills', 'Codex'),) if codex_dir().is_dir() else ())):
-            written, failed = install_skill_copies(base, who)
-            done += [str(path) for path in written]
-            problems += failed
-    else:
+    if install_method() != 'managed':
         current, problem = plugin_per_project()
         if current:
             done.append(current)
@@ -10519,8 +10488,9 @@ MANAGED_REFUSALS = {
     'check --ui': (f"can't run the browser check here: {NOT_IN_VM}. CI runs it on every push",
                    '`magehand check`, then push'),
     'setup': ('this machine is set up by the platform (homelab platform/openclaw/vm/provision.sh)', None),
-    'agents': ("the platform sets up this machine's coding agents itself (the builder's plugin, the workers' skill "
-               'copies; per-kind loading is homelab#1422 step 6)', None),
+    'agents': ("the platform sets up this machine's coding agents itself: the builder loads its plugin and design "
+               "skills each run, and OpenClaw's reviewers and coding workers load no platform skills (homelab#1422)",
+               None),
 }
 
 
