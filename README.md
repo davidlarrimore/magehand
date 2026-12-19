@@ -96,9 +96,10 @@ directory inside it), never from a setting or a file of its own:
 2. The app is `deploy/app.yaml`'s `app:` when it sets a valid name, else REPO.
 
 **The project file.** `magehand.yaml`, committed at the checkout's top,
-says what kind of project it is: `kind: app`, `kind: designer`, or
-`kind: basic` (neither yet, such as a game: no platform plugin, only the
-repo's own `AGENTS.md` and skills). Each kind's template has it, `magehand
+says what kind of project it is: `kind: app`, `kind: designer` (its agents
+work with the lab's Designer: they keep its assets, or make and find work
+there, with its engines), or `kind: basic` (neither: no platform plugin, only
+the repo's own `AGENTS.md` and skills). Each kind's template has it, `magehand
 new`'s scaffold writes it, and `magehand init --kind KIND` adds it to an
 existing repo, in a PR. magehand reads it only at the top of the checkout,
 never above it.
