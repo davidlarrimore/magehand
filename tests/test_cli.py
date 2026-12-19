@@ -3482,17 +3482,20 @@ class Skill(unittest.TestCase):
         (mine / 'notes.md').write_text('mine')
         self.assertFalse(magehand.old_skill(mine))  # another file in it: not only what magehand wrote
 
-    def test_a_managed_copy_writes_the_skills_as_files_and_installs_no_plugin(self):
-        # OpenClaw's VM: its coding workers don't install plugins; the builder loads the plugin itself.
-        files = {f'{magehand.DEV_PLUGIN_PATH}/.claude-plugin/plugin.json': '{"name": "homelab-dev", "version": "1.2.0"}',
-                 f'{magehand.DEV_PLUGIN_PATH}/skills/homelab-app/SKILL.md': '---\nname: homelab-app\n---\nnew\n'}
+    def test_a_managed_copy_installs_no_plugin_and_writes_no_skills(self):
+        # OpenClaw's VM (homelab#1422 step 6): the builder loads the plugin itself; its reviewers and coding workers
+        # load no platform skills, so nothing is written to Claude Code's or Codex's skills folder, and GitHub isn't read.
+        self.codex.mkdir()
         old = self.old_skill(self.claude)
+
+        def no_github(*args, **_):
+            raise AssertionError('read GitHub')
         with mock.patch.object(magehand, 'install_method', lambda *a: 'managed'), \
-                mock.patch.object(magehand, 'github_file', lambda repo, path, **_: files[path]), \
-                mock.patch.object(magehand, 'github_dir', lambda repo, path, **_: ['homelab-app']):
-            self.assertEqual(magehand.install_skill(), [str(old)])
+                mock.patch.object(magehand, 'github_file', no_github), mock.patch.object(magehand, 'github_dir', no_github):
+            self.assertEqual(magehand.install_skill(), [])
         self.assertEqual(self.calls, [])
-        self.assertEqual((old / 'SKILL.md').read_text(), '---\nname: homelab-app\n---\nnew\n')
+        self.assertTrue((old / 'SKILL.md').is_file())   # provision removes old copies, by its marker; magehand leaves them
+        self.assertFalse((self.codex / 'skills').exists())
 
     def test_a_failed_step_is_a_warning_and_stops_the_rest(self):
         def failing(*args, **_):
@@ -3504,28 +3507,6 @@ class Skill(unittest.TestCase):
             self.assertEqual(magehand.install_skill(), [])
         self.assertEqual(len(self.calls), 1)
         self.assertIn('magehand: warning: the homelab-dev plugin: `claude plugin list`', err.getvalue())
-
-    def test_a_managed_copy_gives_codex_the_skills_as_files_from_homelab_apps(self):
-        # OpenClaw's VM: its coding workers read Codex's skills folder (a laptop's Codex reads each checkout's).
-        self.codex.mkdir()
-        old = self.old_skill(self.codex)
-        foreign = self.codex / 'skills' / 'dev-backend'
-        foreign.mkdir(parents=True)
-        (foreign / 'SKILL.md').write_text('mine')
-        files = {f'{magehand.DEV_PLUGIN_PATH}/.claude-plugin/plugin.json': '{"name": "homelab-dev", "version": "1.2.0"}',
-                 f'{magehand.DEV_PLUGIN_PATH}/skills/homelab-app/SKILL.md': '---\nname: homelab-app\n---\nnew\n',
-                 f'{magehand.DEV_PLUGIN_PATH}/skills/dev-backend/SKILL.md': '---\nname: dev-backend\n---\nnew\n'}
-        err = io.StringIO()
-        with mock.patch.object(magehand, 'install_method', lambda *a: 'managed'), \
-                mock.patch.object(magehand, 'github_file', lambda repo, path, **_: files[path]), \
-                mock.patch.object(magehand, 'github_dir', lambda repo, path, **_: ['dev-backend', 'homelab-app']), \
-                contextlib.redirect_stderr(err):
-            done = magehand.install_skill()
-        self.assertEqual((old / 'SKILL.md').read_text(), '---\nname: homelab-app\n---\nnew\n')
-        self.assertEqual((old / magehand.DESIGN_MARKER).read_text().strip(), 'homelab-dev 1.2.0')
-        self.assertIn(str(old), done)
-        self.assertEqual((foreign / 'SKILL.md').read_text(), 'mine')
-        self.assertIn(f'{foreign}: not written by magehand; left as it is', err.getvalue())
 
     def test_a_laptop_removes_the_codex_copies_magehand_wrote_and_keeps_the_rest(self):
         # Codex reads each checkout's .agents/skills now (agents sync): machine-wide copies would load in every repo,
@@ -3543,15 +3524,6 @@ class Skill(unittest.TestCase):
         self.assertFalse(mine.exists())
         self.assertTrue((foreign / 'SKILL.md').is_file())
         self.assertIn(f'removed {mine}', err.getvalue())
-
-    def test_an_empty_listing_is_a_warning_not_nothing_to_do(self):
-        self.codex.mkdir()
-        err = io.StringIO()
-        with mock.patch.object(magehand, 'install_method', lambda *a: 'managed'), \
-                mock.patch.object(magehand, 'github_file', lambda repo, path, **_: '{"version": "1.2.0"}'), \
-                mock.patch.object(magehand, 'github_dir', lambda repo, path, **_: []), contextlib.redirect_stderr(err):
-            magehand.install_skill()
-        self.assertIn('Codex: no skills found in', err.getvalue())
 
     def test_an_unreadable_old_skill_is_not_ours(self):
         folder = self.claude / 'skills' / 'homelab-app'
