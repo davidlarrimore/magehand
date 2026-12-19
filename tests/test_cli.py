@@ -13423,7 +13423,7 @@ class Init(unittest.TestCase):
     APP_AGENTS = '# Rules for agents\n\nplatform rules\n\n## This app\n\n(the app\'s notes)\n'
     DESIGNER_AGENTS = '# Rules for agents\n\ndesigner rules\n\n## This repo\n\n(notes)\n'
     APP_IGNORE = 'node_modules/\n.env\n# comment\n__pycache__/\n'
-    DESIGNER_IGNORE = '.DS_Store\n/assets/**\n!/assets/**/\n!/assets/**/*.designer.json\n'
+    DESIGNER_IGNORE = '.DS_Store\n/assets/**\n!/assets/**/\n!/assets/**/*.designer.json\n!/assets/.gitkeep\n'
 
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
@@ -13431,6 +13431,7 @@ class Init(unittest.TestCase):
         self.gh = []
         self.owner = 'davidlarrimore'
         templates = {(magehand.TEMPLATE_REPO, 'AGENTS.md'): self.APP_AGENTS,
+                     (magehand.TEMPLATE_REPO, magehand.BUILD_WORKFLOW): 'name: build\n',
                      (magehand.TEMPLATE_REPO, '.gitignore'): self.APP_IGNORE,
                      (magehand.DESIGNER_TEMPLATE, 'AGENTS.md'): self.DESIGNER_AGENTS,
                      (magehand.DESIGNER_TEMPLATE, '.gitignore'): self.DESIGNER_IGNORE}
@@ -13504,7 +13505,7 @@ class Init(unittest.TestCase):
         top = self.repo({'CLAUDE.md': "# Bob's rules\n"})
         plan = self.plan(top, 'basic')
         self.assertEqual(sorted(plan['files']), ['magehand.yaml'])
-        self.assertIn('write: AGENTS.md', plan['steps'][0])
+        self.assertIn('AGENTS.md with the rules', plan['steps'][0])
 
     def test_a_designer_project_keeps_its_own_rules_under_its_heading(self):
         own = ('# Repository Guidelines\n\n## Layout\n\nThe game.\n\n```sh\n# not a heading\n```\n\n### Deeper\n')
@@ -13542,7 +13543,8 @@ class Init(unittest.TestCase):
     def test_an_ignored_entry_takes_its_exceptions_with_it(self):
         top = self.repo({'assets/model.glb': 'tracked\n'})
         plan = self.plan(top, 'designer')
-        self.assertEqual(plan['skipped'], ['/assets/**', '!/assets/**/', '!/assets/**/*.designer.json'])
+        self.assertEqual(plan['skipped'], ['/assets/**', '!/assets/**/', '!/assets/**/*.designer.json',
+                                           '!/assets/.gitkeep'])
         self.assertNotIn('assets', plan['files']['.gitignore'][1])
 
     def test_the_repos_own_skill_of_a_kinds_name_is_reported_and_left(self):
@@ -13615,8 +13617,8 @@ class Init(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result['next'], '`magehand pr ready 7` once its checks are green')
-        self.assertEqual(result['steps'], ['magehand new thing   # the GitHub side: the bot, rulesets, checks',
-                                           'magehand agents sync   # in each checkout, once the PR is merged'])
+        self.assertTrue(result['steps'][0].startswith('magehand new thing   # checks the GitHub side'))
+        self.assertIn('.github/workflows/build.yaml', result['files'])   # its checks, and what `new` looks for
 
     def test_the_vm_and_other_owners_repos_are_refused(self):
         top = self.repo({'AGENTS.md': 'x\n'})
@@ -13627,6 +13629,75 @@ class Init(unittest.TestCase):
         self.owner = 'someone'
         code, _, _ = self.run_init(top, 'basic', '--dry-run')
         self.assertIn("not one of davidlarrimore's GitHub repos", str(code))
+
+    # The review of magehand#200: each case below once went wrong.
+    def link_repo(self, files, links):
+        top = self.repo(files)
+        for name, target in links.items():
+            os.symlink(target, top / name)
+        self.git('add', *links, cwd=top)
+        self.git('commit', '-qm', 'links', cwd=top)
+        self.git('push', '-q', 'origin', 'main', cwd=top)
+        return top
+
+    def test_a_linked_claude_md_or_agents_md_is_left_as_it_is(self):
+        top = self.link_repo({'AGENTS.md': '# G\n\nrules\n'}, {'CLAUDE.md': 'AGENTS.md'})
+        plan = self.plan(top, 'basic')
+        self.assertEqual(sorted(plan['files']), ['magehand.yaml'])
+        self.assertIn('CLAUDE.md is a symbolic link', plan['problems'][0])
+        shutil.rmtree(self.tmp)
+        self.tmp.mkdir()
+        top = self.link_repo({'CLAUDE.md': '# rules\n'}, {'AGENTS.md': 'CLAUDE.md'})
+        plan = self.plan(top, 'app')
+        self.assertNotIn('AGENTS.md', plan['files'])
+        self.assertNotIn('CLAUDE.md', plan['files'])   # its import is right only once AGENTS.md is set up
+
+    def test_a_designer_projects_tracked_records_keep_the_assets_block(self):
+        top = self.repo({'assets/chair.designer.json': '{}\n', 'assets/.gitkeep': ''})
+        plan = self.plan(top, 'designer')
+        self.assertEqual(plan['skipped'], [])
+        self.assertIn('/assets/**\n!/assets/**/\n!/assets/**/*.designer.json\n!/assets/.gitkeep\n',
+                      plan['files']['.gitignore'][1])
+
+    def test_the_repos_own_heading_of_the_kinds_name_keeps_what_is_above_it(self):
+        top = self.repo({'AGENTS.md': '# Warden\n\nintro rule\n\n## Build\n\nmake\n\n## This repo\n\nnotes\n'})
+        agents = self.plan(top, 'designer')['files']['AGENTS.md'][1]
+        self.assertTrue(agents.endswith('## This repo\n\nintro rule\n\n### Build\n\nmake\n\nnotes\n'), agents)
+
+    def test_crlf_files_keep_their_line_endings_and_their_heading_is_found(self):
+        top = self.repo({'AGENTS.md': '# Rules for agents\r\n\r\nold\r\n\r\n## This app\r\n\r\nmine\r\n',
+                         'CLAUDE.md': 'notes\r\n'})
+        files = self.plan(top, 'app')['files']
+        self.assertEqual(files['AGENTS.md'][1],
+                         '# Rules for agents\r\n\r\nplatform rules\r\n\r\n## This app\r\n\r\nmine\r\n')
+        self.assertEqual(files['CLAUDE.md'][1], '@AGENTS.md\r\n@.magehand/workflow.md\r\n\r\nnotes\r\n')
+
+    def test_a_file_that_is_not_utf8_is_left_as_it_is(self):
+        top = self.repo({'README.md': 'x\n'})
+        (top / 'AGENTS.md').write_bytes('caf\xe9\n'.encode('cp1252'))
+        self.git('add', 'AGENTS.md', cwd=top)
+        self.git('commit', '-qm', 'x', cwd=top)
+        self.git('push', '-q', 'origin', 'main', cwd=top)
+        plan = self.plan(top, 'designer')
+        self.assertNotIn('AGENTS.md', plan['files'])
+        self.assertIn('AGENTS.md is not UTF-8', ' '.join(plan['problems']))
+
+    def test_the_kind_magehand_already_infers_must_agree(self):
+        top = self.repo({'designer.yaml': 'assets: assets\n'})
+        code, _, _ = self.run_init(top, 'basic', '--dry-run')
+        self.assertIn('already treats it as a Designer project', str(code))
+
+    def test_json_never_asks(self):
+        top = self.repo({'AGENTS.md': 'x\n'})
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            magehand.main(['init', '--kind', 'basic', '--json', '--code', str(top)])
+
+    def test_an_entry_the_gitignore_has_in_another_form_is_not_added_again(self):
+        top = self.repo({'.gitignore': '/node_modules\n.env/\n'})
+        self.assertNotIn('.gitignore', self.plan(top, 'basic')['files'])
+        added = self.plan(top, 'app')['files']['.gitignore'][1]
+        self.assertNotIn('node_modules/', added)
+        self.assertNotIn('\n.env\n', added)
 
     def test_a_basic_project_is_no_app_and_has_nothing_to_sync(self):
         top = self.repo({'magehand.yaml': 'kind: basic\n'})

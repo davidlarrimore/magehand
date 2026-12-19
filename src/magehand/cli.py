@@ -9854,28 +9854,37 @@ def cmd_agents_sync(a):
 KIND_TEMPLATES = {'app': TEMPLATE_REPO, 'designer': DESIGNER_TEMPLATE, 'basic': None}
 OWN_HEADINGS = {'app': APP_HEADING, 'designer': '## This repo'}
 INIT_BRANCH = 'magehand-init'
-INIT_FILES = (PROJECT_FILE, 'AGENTS.md', 'CLAUDE.md', '.claude/settings.json', '.gitignore')
+INIT_FILES = (PROJECT_FILE, 'AGENTS.md', 'CLAUDE.md', '.claude/settings.json', '.gitignore', BUILD_WORKFLOW)
 FENCE = re.compile(r'^\s*(```|~~~)')
 
 
 def split_at(text, heading):
     """(platform part, own part) of an AGENTS.md split at `heading`'s line; (text, None) without one."""
-    m = re.search(rf'^{re.escape(heading)}[ \t]*$', text, re.MULTILINE)
+    m = re.search(rf'^{re.escape(heading)}[ \t]*\r?$', text, re.MULTILINE)
     return (text[:m.start()], text[m.start():]) if m else (text, None)
 
 
 def as_own_part(text, heading):
     """A repo's own AGENTS.md as the part under `heading`: its leading `# title` dropped (the platform part has the
     file's title) and every other heading one level down, outside code blocks."""
-    lines, out, fenced = text.strip('\n').splitlines(), [], False
+    lines, out, fence = [], [], None
+    for line in text.strip('\n').splitlines():   # the repo's own copy of the heading goes, with the blank line after it
+        if line.rstrip() == heading:
+            lines.append(None)
+        elif not (lines and lines[-1] is None and not line.strip()):
+            lines.append(line)
+    lines = [line for line in lines if line is not None]
     if lines and re.match(r'^# \S', lines[0]):
         lines = lines[1:]
         while lines and not lines[0].strip():
             lines = lines[1:]
     for line in lines:
-        if FENCE.match(line):
-            fenced = not fenced
-        out.append('#' + line if not fenced and re.match(r'^#{1,5} \S', line) else line)
+        opener = FENCE.match(line)
+        if opener and fence in (None, opener.group(1)):
+            fence = None if fence else opener.group(1)
+        out.append('#' + line if not fence and re.match(r'^#{1,5} \S', line) else line)
+    while out and not out[0].strip():
+        out = out[1:]
     return f'{heading}\n\n' + '\n'.join(out) + '\n'
 
 
@@ -9890,15 +9899,26 @@ def init_agents(current, kind, template):
         return current, f'{KIND_TEMPLATES[kind]} AGENTS.md has no "{heading}" heading; tell the owner'
     if not (current or '').strip():
         return template, None
-    _, mine = split_at(current, heading)
-    return platform + (mine if mine is not None else as_own_part(current, heading)), None
+    above, mine = split_at(current, heading)
+    title = (template.strip().splitlines() or [''])[0]
+    # The split is the template's only when what is above the heading came from a template: otherwise the heading
+    # is one of the repo's own, and everything in the file is the repo's.
+    if mine is None or not (above.lstrip().startswith(title) or AGENTS_MARKER in above):
+        mine = as_own_part(current, heading)
+    return platform + mine, None
 
 
 def init_claude(current, kind, agents):
     """The CLAUDE.md text with the kind's imports at the top (`@AGENTS.md`, and an app's workflow), the rest kept;
     `agents`: whether the repo will have an AGENTS.md."""
     want = (['@AGENTS.md'] if agents else []) + ([WORKFLOW_IMPORT] if kind == 'app' else [])
-    have = {line.strip() for line in (current or '').splitlines()}
+    have, fence = set(), None
+    for line in (current or '').splitlines():
+        opener = FENCE.match(line)
+        if opener and fence in (None, opener.group(1)):
+            fence = None if fence else opener.group(1)
+        elif not fence:
+            have.add(re.sub(r'^@\./', '@', line.strip()))
     missing = [line for line in want if line not in have]
     if not missing:
         return current
@@ -9929,26 +9949,32 @@ def init_settings(current, kind):
     data['enabledPlugins'][plugin_id(profile['plugin'])] = True
     if profile['off']:
         data['enabledPlugins'][plugin_id(profile['off'])] = False
-    return (current if data == before else json.dumps(data, indent=2) + '\n'), None
+    return (current if data == before else json.dumps(data, indent=2, ensure_ascii=False) + '\n'), None
 
 
 def init_gitignore(current, template, source, ignores_tracked):
-    """(.gitignore with the template's entries it lacks, the entries left out): an entry that would ignore a file
-    the repo tracks (`ignores_tracked(pattern)`) is left out, and so are the exceptions (`!…`) that follow it."""
+    """(.gitignore with the template's entries it lacks, the entries left out): an entry that, with the exceptions
+    (`!…`) right after it, would ignore a file the repo tracks (`ignores_tracked([patterns])`) is left out, with them."""
     if not template:
         return current, []
-    have = {line.strip() for line in (current or '').splitlines()}
-    added, skipped, kept = [], [], True
+    def same(entry):   # /node_modules, node_modules/ and node_modules: one entry for this purpose
+        return entry.strip().strip('/')
+    have = {same(line) for line in (current or '').splitlines()}
+    groups = []
     for line in template.splitlines():
         entry = line.strip()
         if not entry or entry.startswith('#'):
             continue
-        if not entry.startswith('!'):
-            kept = not ignores_tracked(entry)
-        if not kept:
-            skipped.append(entry)
-        elif entry not in have:
-            added.append(entry)
+        if entry.startswith('!') and groups:
+            groups[-1].append(entry)
+        else:
+            groups.append([entry])
+    added, skipped = [], []
+    for group in groups:
+        if ignores_tracked(group):
+            skipped += group
+        else:
+            added += [entry for entry in group if same(entry) not in have]
     if not added:
         return current, skipped
     head = (current or '') + ('\n' if current and not current.endswith('\n') else '')
@@ -9985,16 +10011,29 @@ class Plumbing:
         return branch, commit
 
     def read(self, commit, path):
-        code, text = self.git('cat-file', 'blob', f'{commit}:{path}', check=False)
-        return text if code == 0 else None
+        """The file's text at `commit`, or None when there is none; a file that isn't UTF-8 raises
+        UnicodeDecodeError (never rewritten with replacement characters)."""
+        out = subprocess.run(['git', '-C', str(self.top), 'cat-file', 'blob', f'{commit}:{path}'],  # nosec B603 B607
+                             capture_output=True, env=self.env, check=False)
+        return out.stdout.decode() if out.returncode == 0 else None
+
+    def is_link(self, commit, path):
+        """Whether `path`, or a folder above it, is a symbolic link at `commit`."""
+        parts = path.split('/')
+        for i in range(1, len(parts) + 1):
+            mode = self.git('ls-tree', commit, '--', '/'.join(parts[:i]), check=False)[1].split(' ', 1)[0]
+            if mode == '120000':
+                return True
+        return False
 
     def listed(self, commit, folder):
         """The names directly in `folder` at `commit` ([] when there is none)."""
         code, text = self.git('ls-tree', '--name-only', f'{commit}:{folder}', check=False)
         return text.split() if code == 0 else []
 
-    def ignores_tracked(self, pattern):
-        return bool(self.git('ls-files', '--cached', '--ignored', f'--exclude={pattern}', check=False)[1].strip())
+    def ignores_tracked(self, patterns):
+        excludes = [f'--exclude={pattern}' for pattern in patterns]
+        return bool(self.git('ls-files', '--cached', '--ignored', *excludes, check=False)[1].strip())
 
     def commit(self, base, files, message):
         for path, text in files.items():
@@ -10026,14 +10065,15 @@ def init_steps(kind, repo, has):
     """What is left after the PR merges, for the kind: `has(path)` says whether the repo has a file."""
     steps = []
     if kind == 'app':
-        steps.append(f'run:   magehand new {repo.split("/", 1)[1]}   # the GitHub side: the bot, rulesets, checks')
+        steps.append(f'run:   magehand new {repo.split("/", 1)[1]}   # checks the GitHub side (the bot, rulesets, '
+                     'checks) and sets up what is missing')
         if not has(f'{DEPLOY}/app.yaml'):
             steps.append(f'write: {DEPLOY}/app.yaml and the app\'s deployment   guide: magehand guide search new app')
     elif kind == 'designer' and not has(DESIGNER_FILE):
         steps.append(f"write: {DESIGNER_FILE} (from {DESIGNER_TEMPLATE}), linking the repo to its Designer project")
     elif kind == 'basic' and not has('AGENTS.md'):
-        steps.append('write: AGENTS.md with the rules every coding agent should follow (Codex, Antigravity and '
-                     'opencode read only it), then import it at the top of CLAUDE.md (`@AGENTS.md`)')
+        steps.append('write: if Codex, Antigravity or opencode work here too, AGENTS.md with the rules they should '
+                     'follow (they read only it), imported at the top of CLAUDE.md (`@AGENTS.md`)')
     if PROFILES[kind]['plugin']:
         steps.append('run:   magehand agents sync   # in each checkout, once the PR is merged')
     return steps
@@ -10055,21 +10095,57 @@ def init_plan(top, kind, git):
         if was != kind:
             die(f'{repo} is already {KIND_NAMES[was]} ({PROJECT_FILE} on {branch} says `kind: {was}`): another kind '
                 'is a change you make by hand, in a PR')
+    elif declared is None:   # the kind magehand already infers from the repo's files (project_kind) must agree
+        has = {path: read(path) is not None for path in (f'{DEPLOY}/app.yaml', 'ui-check.yaml', DESIGNER_FILE)}
+        inferred = ('app' if has[f'{DEPLOY}/app.yaml'] or has['ui-check.yaml'] else
+                    'designer' if has[DESIGNER_FILE] else None)
+        if inferred and inferred != kind:
+            why = DESIGNER_FILE if inferred == 'designer' else f'{DEPLOY}/app.yaml or ui-check.yaml'
+            die(f'{repo} has {why}, so magehand already treats it as {KIND_NAMES[inferred]}: run it with '
+                f'--kind {inferred}, or remove that first in a PR')
     template = KIND_TEMPLATES[kind]
     tfile = (lambda path: github_file(template, path, required=False)) if template else (lambda path: None)
-    old = {path: read(path) for path in INIT_FILES}
+    old, kept, crlf = {}, set(), set()
+    for path in INIT_FILES:
+        if git.is_link(base, path):
+            problems.append(f'{path} is a symbolic link: left as it is (set it up by hand)')
+            kept.add(path)
+            continue
+        try:
+            text = read(path)
+        except UnicodeDecodeError:
+            problems.append(f'{path} is not UTF-8: left as it is (set it up by hand)')
+            kept.add(path)
+            continue
+        if text is not None and '\r\n' in text:   # worked on with \n, written back with the file's own \r\n
+            crlf.add(path)
+            text = text.replace('\r\n', '\n')
+        old[path] = text
+    old.update({path: None for path in kept})
     new = dict(old)
     new[PROJECT_FILE] = declared if declared is not None else PROJECT_TEXT[kind]
     new['AGENTS.md'], problem = init_agents(old['AGENTS.md'], kind, tfile('AGENTS.md') if template else None)
     problems += [problem] if problem else []
     new['CLAUDE.md'] = init_claude(old['CLAUDE.md'], kind, agents=bool((new['AGENTS.md'] or '').strip()))
+    if kind == 'app' and old[BUILD_WORKFLOW] is None:   # its checks, and what `new` looks for before it repairs
+        new[BUILD_WORKFLOW] = tfile(BUILD_WORKFLOW)
+        if new[BUILD_WORKFLOW] is None:
+            problems.append(f'{TEMPLATE_REPO} {BUILD_WORKFLOW}: not read; add it by hand')
     new['.claude/settings.json'], problem = init_settings(old['.claude/settings.json'], kind)
     problems += [problem] if problem else []
     new['.gitignore'], skipped = init_gitignore(old['.gitignore'], tfile('.gitignore') if template else None, template,
                                                 git.ignores_tracked)
     conflicts, problem = init_conflicts(lambda folder: git.listed(base, folder), kind)
     problems += [problem] if problem else []
-    files = {path: (old[path], new[path]) for path in INIT_FILES if new[path] != old[path] and new[path] is not None}
+    new.update({path: old[path] for path in kept})
+    if kept & {'AGENTS.md'} and 'CLAUDE.md' not in kept:   # its import is right only if AGENTS.md is set up
+        new['CLAUDE.md'] = old['CLAUDE.md']
+    files = {}
+    for path in INIT_FILES:
+        if new[path] is None or new[path] == old[path] or path in kept:
+            continue
+        back = (lambda text: text.replace('\n', '\r\n')) if path in crlf else (lambda text: text)
+        files[path] = (None if old[path] is None else back(old[path]), back(new[path]))
     steps = init_steps(kind, repo, lambda path: read(path) is not None)
     return {'repo': repo, 'kind': kind, 'branch': branch, 'base': base, 'files': files, 'conflicts': conflicts,
             'skipped': skipped, 'problems': problems, 'steps': steps}
@@ -10101,6 +10177,8 @@ def init_body(plan):
 
 def cmd_init(a):
     refuse_if_managed('init')
+    if a.json and not (a.yes or a.dry_run):
+        usage('init', '--json needs --dry-run (the preview) or --yes (open the PR): it never asks')
     top = checkout_top(a.code)
     if not top:
         usage('init', 'run it in a git checkout of the repo')
@@ -10140,13 +10218,15 @@ def cmd_init(a):
                         'open it, or --dry-run to only preview')
                 if input(f'\nOpen a draft PR on {repo} with these changes? [y/N] ').strip().lower() not in ('y', 'yes'):
                     die('cancelled; nothing was pushed')
-            if git.git('ls-remote', '--heads', 'origin', INIT_BRANCH)[1].strip():
-                die(f'{repo} already has a {INIT_BRANCH} branch (an earlier init\'s PR?): `gh pr list -R {repo} '
-                    f'--head {INIT_BRANCH}`; delete the branch once that PR is closed, then run it again')
             try:
+                if git.git('ls-remote', 'origin', f'refs/heads/{INIT_BRANCH}')[1].strip():
+                    die(f'{repo} already has a {INIT_BRANCH} branch (an earlier init\'s PR?): `gh pr list -R {repo} '
+                        f'--head {INIT_BRANCH}`; delete the branch once that PR is closed, then run it again')
                 commit = git.commit(plan['base'], {path: new for path, (_, new) in files.items()},
                                     f'Say what kind of project this is: {a.kind} (magehand init)')
-                git.git('push', '-q', 'origin', f'{commit}:refs/heads/{INIT_BRANCH}')
+                # No hooks: the commit is init's few text files on origin's own branch (no Git LFS object, nothing
+                # for `magehand verify` to judge), and a pre-push hook would check the checkout instead.
+                git.git('push', '-q', '--no-verify', 'origin', f'{commit}:refs/heads/{INIT_BRANCH}')
             except RuntimeError as error:
                 die(f'{error}; nothing was opened')
             code, out, err = gh_cli('pr', 'create', '-R', repo, '--draft', '--base', plan['branch'], '--head',
