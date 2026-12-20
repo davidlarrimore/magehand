@@ -2599,6 +2599,28 @@ class FetchZoneRendered(unittest.TestCase):
         self.assertEqual(refused, ['ExternalSecret', 'Ingress', 'Secret', 'Service'])
         self.assertTrue(any('namespace must be demo-fetch-dev' in t for _, t in errors))
 
+    @staticmethod
+    def claim(name, storage='1Gi'):
+        return {'apiVersion': 'v1', 'kind': 'PersistentVolumeClaim', 'metadata': {'name': name},
+                'spec': {'storageClassName': 'local-path', 'resources': {'requests': {'storage': storage}}}}
+
+    def test_a_fetch_zone_may_keep_one_volume_of_a_workers_own(self):
+        # homelab#1429: the Designer's engines runner keeps its sign-ins on a 1Gi volume beside the queue's
+        _, found = self.run_rendered({'fetch/dev': ([self.claim('engines')], None)})
+        self.assertEqual(found, [])
+
+    def test_a_second_volume_or_a_bigger_one_is_an_error(self):
+        _, found = self.run_rendered({'fetch/dev': ([self.claim('one'), self.claim('two')], None),
+                                      'fetch/prod': ([self.claim('big', '2Gi')], None)})
+        errors = [(where, text) for level, where, text in found if level == 'error']
+        self.assertEqual(len(errors), 2, errors)
+        self.assertEqual(errors[0][0], 'deploy/fetch/dev')
+        self.assertIn('2 PersistentVolumeClaims (one, two)', errors[0][1])
+        self.assertEqual(errors[1][0], 'deploy/fetch/prod: PersistentVolumeClaim big')
+        self.assertIn('at most 1Gi', errors[1][1])
+        _, found = self.run_rendered({'fetch/dev': ([self.claim('odd', '500M')], None)})
+        self.assertIn('not 500M', found[0][2])
+
 
 class DeployDir(unittest.TestCase):
     """An app repo with deploy/: magehand reads the app from the checkout, not homelab-apps."""

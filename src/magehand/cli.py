@@ -6164,11 +6164,14 @@ def env_findings(app, container, deployment_file, catalog):
 # What the platform lets an app deploy (the only copy of this list: app CI runs `check --strict`; Argo CD's
 # agent-app-bundles project and Kyverno enforce it in the cluster): namespace, quota, limits and network policy come from the platform.
 # What an app's own deploy/fetch overlays may hold (homelab docs/fetch-zones.md, "Admission rules"): the
-# fetcher's workloads and config. The platform adds the queue, its Secret and the zone's policies.
+# fetcher's workloads and config, and one volume of a worker's own (homelab#1429, decision 8: a sign-in the worker
+# made in the zone, the Designer's engines runner). The platform adds the queue, its Secret and the zone's policies.
 FETCH_ALLOWED_KINDS = {
-    ('', 'ConfigMap'), ('apps', 'Deployment'), ('batch', 'Job'), ('batch', 'CronJob'),
+    ('', 'ConfigMap'), ('', 'PersistentVolumeClaim'), ('apps', 'Deployment'), ('batch', 'Job'), ('batch', 'CronJob'),
     ('policy', 'PodDisruptionBudget'),
 }
+FETCH_MAX_VOLUMES = 1  # the zone's quota: 2 PVCs, one of them the queue block's (homelab#1429)
+FETCH_MAX_VOLUME_MI = 1024  # the zone's LimitRange: a PVC of at most 1Gi
 ALLOWED_KINDS = {
     ('', 'ConfigMap'), ('', 'Secret'), ('', 'Service'), ('', 'ServiceAccount'), ('', 'PersistentVolumeClaim'),
     ('apps', 'Deployment'), ('apps', 'StatefulSet'), ('batch', 'Job'), ('batch', 'CronJob'),
@@ -6278,6 +6281,25 @@ def check_rollout_room(where, overlay, docs, services):
     return found
 
 
+def check_fetch_volumes(where, docs):
+    """A fetch zone's own volumes (homelab#1429): at most one beside the queue's (the zone's quota holds 2 PVCs) and at
+    most 1Gi (its LimitRange); the cluster refuses anything more, so the deploy would never finish."""
+    claims = [d for d in docs if d.get('kind') == 'PersistentVolumeClaim']
+    found = []
+    if len(claims) > FETCH_MAX_VOLUMES:
+        names = ', '.join(sorted(str((c.get('metadata') or {}).get('name', '?')) for c in claims))
+        found.append(finding('error', where, f'{len(claims)} PersistentVolumeClaims ({names}): a fetch zone holds one '
+                             'volume of a worker\'s own beside the queue\'s (the zone\'s quota)', 'fetch'))
+    for claim in claims:
+        size = (((claim.get('spec') or {}).get('resources') or {}).get('requests') or {}).get('storage')
+        mi = memory_mi(size)
+        if mi is None or mi > FETCH_MAX_VOLUME_MI:
+            found.append(finding('error', f'{where}: PersistentVolumeClaim {(claim.get("metadata") or {}).get("name", "?")}',
+                                 f'a fetch zone\'s volume is at most 1Gi (the zone\'s LimitRange), not {size or "unset"}',
+                                 'fetch'))
+    return found
+
+
 def app_services(local):
     """deploy/app.yaml's `services:` in the deploy/ directory `local`, or {} when it can't be read."""
     try:
@@ -6320,6 +6342,8 @@ def check_rendered(root, name):
             skipped.append(f'{where}: not rendered ({why}); CI renders and checks it')
             continue
         rendered.append((overlay, docs))
+        if fetch:
+            found += check_fetch_volumes(where, docs)
         found += check_rollout_room(where, overlay, docs,
                                     {'queue': {'type': 'redis'}} if fetch else app_services(local))
         found += check_metrics_exposure(where, docs)
@@ -6335,8 +6359,8 @@ def check_rendered(root, name):
                                      'README "How an app is put together"'))
             if fetch and (group, kind) not in FETCH_ALLOWED_KINDS:
                 found.append(finding('error', label, f'{kind} ({group or "core"}) is not allowed in a fetch zone '
-                                     f'(its workloads, ConfigMaps and PodDisruptionBudgets only; the platform adds '
-                                     f'the queue)', 'fetch'))
+                                     f'(its workloads, ConfigMaps, PodDisruptionBudgets and one volume of a worker\'s '
+                                     f'own only; the platform adds the queue)', 'fetch'))
             elif (group, kind) not in ALLOWED_KINDS:
                 found.append(finding('error', label, f'{kind} ({group or "core"}) is not allowed in an app',
                                      'rules "Not allowed"'))
