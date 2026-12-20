@@ -6212,7 +6212,7 @@ def render_overlay(local, overlay):
 # resource-quota.yaml) and each block's pod (platform/building-blocks/<type>/templates/statefulset.yaml).
 NAMESPACE_MEMORY_MI = {'dev': (1024, 2048), 'prod': (2048, 4096),
                       # a fetch zone's (platform/agent-apps-baseline-fetch/resource-quota.yaml), dev and production
-                      'fetch/dev': (512, 2048), 'fetch/prod': (512, 2048)}
+                      'fetch/dev': (768, 4096), 'fetch/prod': (768, 4096)}
 BLOCK_MEMORY_MI = {'postgres': (128, 512), 'redis': (64, 256)}
 
 
@@ -13355,7 +13355,7 @@ FETCH_BLOCK = ('\n# The fetch zone (magehand guide fetch): its own namespace, re
                '# and this queue; deploy/fetch/ holds the fetcher.\n'
                'fetch:\n  services:\n    queue: {type: redis}\n')
 FETCH_MEMORY = '256Mi'
-FETCH_MAX_MEMORY_MI = 1536  # the zone's LimitRange (a CAD runner, homelab B31) (homelab platform/agent-apps-baseline-fetch/limit-range.yaml)
+FETCH_MAX_MEMORY_MI = 2048  # the zone's LimitRange (a build worker: CAD, homelab B31; Blender, B34) (homelab platform/agent-apps-baseline-fetch/limit-range.yaml)
 FETCH_QUEUE_FILE = 'fetch-queue.yaml'
 FETCH_HEADER = '# Written by `magehand fetch init`. Edit it freely; `magehand check` checks it.\n'
 # The start-up gate (homelab#1358): right after a VM reboot a new pod can reach the Kubernetes API, the node and the

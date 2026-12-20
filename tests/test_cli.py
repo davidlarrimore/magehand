@@ -9406,9 +9406,10 @@ class FetchScaffold(unittest.TestCase):
     def test_init_refuses_bad_input_and_a_second_zone(self):
         code, _, err = self.run_main('fetch', 'init')
         self.assertEqual(code, 2)
-        code, _, err = self.init('--memory', '2Gi')
+        code, _, err = self.init('--memory', '3Gi')
         self.assertEqual(code, 2)
-        self.assertIn('1536Mi', err)
+        self.assertIn('2048Mi', err)
+        self.assertEqual(self.init('--memory', '2049Mi')[0], 2)
         self.assertEqual(self.init()[0], 0)
         self.assertEqual(self.init()[0], 1)
 
@@ -9449,7 +9450,7 @@ class FetchScaffold(unittest.TestCase):
 
     def test_the_fetcher_never_rolls_beside_itself(self):
         # Review of #85: above 256Mi two fetchers and the queue exceed the zone's 768Mi of limits.
-        for memory in ('256Mi', '512Mi', '1536Mi'):
+        for memory in ('256Mi', '512Mi', '1536Mi', '2048Mi'):
             doc = magehand.fetcher_manifest(magehand.try_load_app('demo', self.root), ['x'], memory)
             self.assertEqual(doc['spec']['strategy'], {'type': 'Recreate'})
             self.assertEqual(magehand.check_rollout_room('deploy/fetch/dev', 'fetch/dev', [doc],
