@@ -5126,10 +5126,10 @@ class SpecCommand(unittest.TestCase):
     URL = 'https://github.com/davidlarrimore/demo/issues/12'
 
     def run_spec(self, mode, reads, post=(0, '9001\n', ''), json_=False, timeout=None, body='', graph=None,
-                 graph_err=None):
+                 graph_err=None, answered=(True, None)):
         """cmd_spec with gh faked: `reads` are the successive comment reads ((list, None) or (None, error)); `body`
         is the PR's description and `graph` the repository of `spec verify`'s GraphQL read (default: a PR with no
-        comments). Returns (exit code, stdout, the gh calls)."""
+        comments); `answered` is spec_answered's answer. Returns (exit code, stdout, the gh calls)."""
         calls, left, clock = [], list(reads), [0.0]
         self.timeouts, self.clock, self.err = [], clock, io.StringIO()
 
@@ -5157,8 +5157,13 @@ class SpecCommand(unittest.TestCase):
         def sleep(seconds):
             clock[0] += seconds
         a = argparse.Namespace(spec_action=mode, number=12, timeout=timeout, json=json_)
+        self.asked_where = []
+
+        def where(repo, mode_):
+            self.asked_where.append((repo, mode_))
+            return answered
         with mock.patch.object(magehand, 'gh_query', query), mock.patch.object(magehand, 'gh_cli', cli), \
-                mock.patch.object(magehand.time, 'sleep', sleep), \
+                mock.patch.object(magehand, 'spec_answered', where), mock.patch.object(magehand.time, 'sleep', sleep), \
                 mock.patch.object(magehand.time, 'monotonic', lambda: clock[0]), \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(self.err):
             with self.assertRaises(SystemExit) as end:
@@ -5319,8 +5324,123 @@ class SpecCommand(unittest.TestCase):
         self.assertIn("cannot read PR #12's comments", str(code))  # die(): neither asked nor waited
         self.assertEqual([c for c in calls if '-f' in c and c[1] != 'graphql'], [])
 
+    def test_where_it_is_not_answered_it_stops_at_once_and_posts_nothing(self):
+        # homelab#1506: in a repo OpenClaw doesn't answer, `/spec check` was posted and waited on for 45 minutes.
+        for mode in ('check', 'verify'):
+            with self.subTest(mode=mode):
+                code, out, calls = self.run_spec(mode, [], answered=(False, 'demo is not an app\'s code repo'))
+                self.assertEqual(code, 1)
+                self.assertEqual(self.asked_where, [('davidlarrimore/demo', mode)])
+                self.assertEqual([c for c in calls if '-f' in c], [])  # nothing posted, nothing read after
+                self.assertEqual([c for c in calls if c[0] == 'api'], [])
+                self.assertEqual(self.clock[0], 0.0)  # no wait at all
+                self.assertIn(f'not asked: OpenClaw answers `/spec {mode}` in an app\'s code repo', out)
+                self.assertIn('demo is not an app\'s code repo', out)
+                self.assertIn('nothing was posted', out.splitlines()[-1])
+                self.assertTrue(out.splitlines()[-1].startswith('next: '))
+        _, out, _ = self.run_spec('check', [], answered=(False, 'x'))
+        self.assertIn('in an app\'s code repo and in homelab', out)
+        self.assertIn('`magehand guide development-model`', out)
+        _, out, _ = self.run_spec('verify', [], answered=(False, 'x'))
+        self.assertIn("in an app's code repo only", out)
+        self.assertIn('`magehand pr ready 12`', out)
+        code, out, _ = self.run_spec('check', [], answered=(False, 'x'), json_=True)
+        got = json.loads(out)
+        self.assertEqual((code, got['answered'], got['verdict'], got['mode']), (1, False, None, 'check'))
+        self.assertIn('nothing was posted', got['next'])
+
+    def test_where_it_cannot_tell_it_asks_anyway_and_says_so(self):
+        why = 'could not read homelab platform/prod-apps/apps.yaml: HTTP 502'
+        code, out, calls = self.run_spec('check', [([self.answer()], None)], answered=(None, why))
+        self.assertEqual(code, 0)
+        self.assertEqual(len([c for c in calls if c[0] == 'api' and '-f' in c]), 1)
+        self.assertIn(f'could not confirm OpenClaw answers `/spec check` in davidlarrimore/demo ({why}); asking anyway',
+                      self.err.getvalue())
+        # and if no answer comes, the result says it was never confirmed
+        code, out, _ = self.run_spec('check', [], answered=(None, why), timeout=1)
+        self.assertEqual(code, 1)
+        self.assertIn('could not be confirmed', out)
+        code, out, _ = self.run_spec('check', [], answered=(None, why), timeout=1, json_=True)
+        self.assertEqual(json.loads(out)['unconfirmed'], why)
+        code, out, _ = self.run_spec('check', [], timeout=1, json_=True)  # answered: nothing to say
+        self.assertIsNone(json.loads(out)['unconfirmed'])
+        self.assertNotIn('could not confirm', self.err.getvalue())
+
+    def where(self, repo, mode, apps=None, register=None, register_err=None):
+        """spec_answered with homelab-apps' registrations `apps` ({app: source repo}; None: unreadable) and the
+        production register `register` (YAML text) or its read error. Returns (answer, the reads made)."""
+        reads = []
+
+        def registered():
+            reads.append('apps')
+            return apps
+
+        def file_at(repo_, path, ref):
+            reads.append((repo_, path, ref))
+            return (None, register_err) if register_err or register is None else (register, None)
+        with mock.patch.object(magehand, 'registered_apps', registered), mock.patch.object(magehand, 'file_at', file_at):
+            return magehand.spec_answered(repo, mode), reads
+
+    REGISTER = ('lfg-scout: {host: railway, repo: lfg-scout}\nmover: {host: lab, moving_to: railway}\n'
+                'stays: {host: lab}\nother: {host: railway, repo: Other-Code}\n')
+
+    def test_which_repos_are_answered(self):
+        lab = {'demo': 'demo', 'renamed': 'demo-code', 'kept': None}
+        for repo, mode, want in (
+                ('davidlarrimore/demo', 'check', True), ('davidlarrimore/demo', 'verify', True),
+                ('davidlarrimore/Demo-Code', 'verify', True),  # an app registered under another name; any case
+                ('davidlarrimore/lfg-scout', 'verify', True),  # a Railway app's repo
+                ('davidlarrimore/mover', 'check', True),       # moving to Railway
+                ('davidlarrimore/other-code', 'check', True),  # the register's repo, not the app's name
+                ('davidlarrimore/other', 'check', False),
+                ('davidlarrimore/stays', 'check', False),      # in the register, but on the lab with no source here
+                ('davidlarrimore/kept', 'check', False),       # an app whose code is in homelab-apps: not its repo
+                ('davidlarrimore/magehand', 'check', False), ('davidlarrimore/magehand', 'verify', False)):
+            with self.subTest(repo=repo, mode=mode):
+                (answered, why), _ = self.where(repo, mode, apps=lab, register=self.REGISTER)
+                self.assertIs(answered, want, why)
+                self.assertEqual(why is None, want)
+        (_, why), _ = self.where('davidlarrimore/magehand', 'check', apps=lab, register=self.REGISTER)
+        self.assertIn("magehand is not an app's code repo", why)
+
+    def test_platform_repos_need_no_read(self):
+        # homelab#1505: `/spec check` is answered on homelab; `/spec verify` stays for app repos.
+        for repo, mode, want in (('davidlarrimore/homelab', 'check', True), ('davidlarrimore/homelab', 'verify', False),
+                                 ('davidlarrimore/homelab-apps', 'check', False),
+                                 ('davidlarrimore/homelab-apps', 'verify', False),
+                                 ('davidlarrimore/allspark', 'check', False)):
+            with self.subTest(repo=repo, mode=mode):
+                (answered, why), reads = self.where(repo, mode, apps=None, register_err='HTTP 502')
+                self.assertEqual((answered, reads), (want, []))
+                if not want:
+                    self.assertIn('platform repo', why)
+
+    def test_a_failed_read_is_never_not_answered(self):
+        # each source can't be read: an app found in the other is answered; otherwise it can't tell
+        (answered, why), reads = self.where('davidlarrimore/lfg-scout', 'check', apps=None, register=self.REGISTER)
+        self.assertIs(answered, True)
+        (answered, why), _ = self.where('davidlarrimore/demo', 'check', apps={'demo': 'demo'}, register_err='HTTP 502')
+        self.assertIs(answered, True)
+        (answered, why), reads = self.where('davidlarrimore/demo', 'check', apps={'demo': 'demo'}, register_err='x')
+        self.assertEqual(reads, ['apps'])  # found in the registrations: the register isn't read
+        (answered, why), _ = self.where('davidlarrimore/other', 'check', apps={}, register_err='HTTP 502')
+        self.assertIsNone(answered)
+        self.assertIn('HTTP 502', why)
+        (answered, why), _ = self.where('davidlarrimore/other', 'check', apps=None, register=self.REGISTER)
+        self.assertIsNone(answered)
+        self.assertIn("homelab-apps' app registrations", why)
+        for text in ('- a list\n', ':\n  bad: [', None):  # absent (a private repo's 404), not a map, not YAML
+            with self.subTest(text=text):
+                (answered, why), _ = self.where('davidlarrimore/other', 'check', apps={}, register=text)
+                self.assertIsNone(answered)
+                self.assertIn('prod-apps/apps.yaml', why)
+
     def test_help_and_parsing(self):
         parser = magehand.build_parser()
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()) as out:
+            parser.parse_args(['spec', '--help'])
+        self.assertIn("`spec check` in an app's code repo and in homelab", ' '.join(out.getvalue().split()))
+        self.assertIn("`spec verify` in an app's code repo only", ' '.join(out.getvalue().split()))
         got = parser.parse_args(['spec', 'verify', '7', '--timeout', '5', '--json'])
         self.assertEqual((got.spec_action, got.number, got.timeout, got.json), ('verify', 7, 5, True))
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
