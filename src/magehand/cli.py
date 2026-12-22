@@ -12340,10 +12340,11 @@ def spec_next(mode, number, verdict):
             f'a spec_defect with nothing to push, `magehand spec verify {number}` again once the spec is fixed')
 
 
-def spec_verify_ready(a, number, repo, pr, since):
+def spec_verify_ready(a, number, repo, pr, since, where=None):
     """Before `/spec verify` on PR `number`: (the id of an earlier `/spec verify` still unanswered, and the time to
     read its answer from), or (None, since) to ask. It stops, without asking, when an issue the PR closes was edited
-    after its last `ready` check: verify would judge the old text (davidlarrimore-dot-com#74 and #76)."""
+    after its last `ready` check: verify would judge the old text (davidlarrimore-dot-com#74 and #76). `where` is
+    put in its --json (whether the command is answered in this repo: cmd_spec)."""
     closes = sorted({int(n) for n in CLOSING.findall(pr.get('body') or '')})
     owner, name = repo.split('/', 1)
     found, err = gh_query('api', 'graphql', '-f', f'query={spec_verify_query(number, closes)}', '-f', f'owner={owner}',
@@ -12362,7 +12363,7 @@ def spec_verify_ready(a, number, repo, pr, since):
         step = f'{checks} (until it says `ready`), then `magehand spec verify {number}` again'
         if a.json:
             print(json.dumps({'number': number, 'mode': 'verify', 'verdict': None, 'answer': None, 'url': pr['url'],
-                              'why': why, 'check': [n for n, _ in edited], 'next': step}))
+                              'why': why, 'check': [n for n, _ in edited], **(where or {}), 'next': step}))
         else:
             print(f'#{number}: {why}')
             print(next_line(step))
@@ -12377,6 +12378,99 @@ def spec_verify_ready(a, number, repo, pr, since):
     return asked, (datetime.datetime.strptime(at, fmt) - datetime.timedelta(seconds=60)).strftime(fmt)
 
 
+# Where OpenClaw answers a spec command (allspark's hint_comment; homelab#1505, #1506): `/spec check` and
+# `/spec verify` in an app's code repo (allspark's is_app_repo: homelab-apps' apps/*/app.yaml names it as an app's
+# `source: {repo:}`, or it is the repo of an app the production register has on Railway, or moving there), and
+# `/spec check` in homelab too. Anywhere else nothing answers, and a run would wait its whole --timeout for nothing.
+SPEC_ALSO = {'check': ('homelab',), 'verify': ()}  # platform repos answered besides the app repos
+SPEC_NEVER = ('homelab', 'homelab-apps', 'allspark')  # allspark's NOT_APP_REPOS: never an app's code repo
+SPEC_REGISTER = 'platform/prod-apps/apps.yaml'  # the production register, in homelab
+
+
+def spec_railway_repos():
+    """({repo name, lowercased} of every app the production register has on Railway or moving there, None), or
+    (None, why) when the register can't be read. GitHub answers 404 for a private repo the token can't see, so an
+    absent register is a failed read (as read_register_live), never "no Railway apps"; so is an empty one (the
+    contents API gives a file over 1 MB with no content)."""
+    text, err = file_at(f'{OWNER}/homelab', SPEC_REGISTER, 'main')
+    if err or not (text or '').strip():
+        return None, f'homelab {SPEC_REGISTER}: {err or "not found or empty (can gh read homelab? `gh auth status`)"}'
+    try:
+        register = yaml.safe_load(text)
+    except yaml.YAMLError:
+        register = None
+    if not isinstance(register, dict):
+        return None, f'homelab {SPEC_REGISTER} is not a map of apps'
+    return {str(e.get('repo') or app).lower() for app, e in register.items() if isinstance(e, dict) and
+            (e.get('host') == 'railway' or e.get('moving_to') == 'railway')}, None
+
+
+def spec_source(spec):
+    """The `source: {repo:}` of an app.yaml's parsed text, lowercased, or None."""
+    src = spec.get('source') if isinstance(spec, dict) else None
+    repo = src.get('repo') if isinstance(src, dict) else None
+    return repo.lower() if isinstance(repo, str) else None
+
+
+def spec_answered(repo, mode):
+    """(answered, why) for `/spec MODE` in `repo` (owner/name): (True, None) where OpenClaw answers it, (False, why)
+    where it never will, and (None, why) when that couldn't be read (the caller asks anyway and says so: a failed
+    read never stops a check that may be answered). Reads what allspark's is_app_repo does, from GitHub's main,
+    cheapest first: the app.yaml named after the repo (most apps), the production register (one file), then every
+    registration (an app registered under another name; 2 calls and one per app)."""
+    global APPS_DIR
+    owner, _, name = repo.partition('/')
+    name = name.lower()
+    if owner.lower() != OWNER.lower():  # the registrations name repos of OWNER's; whether OpenClaw hears another's
+        return None, f'{repo} is not one of {OWNER}\'s repos, which the registrations name'  # isn't known here
+    if name in SPEC_ALSO[mode]:
+        return True, None
+    if name in SPEC_NEVER:
+        return False, f'{name} is a platform repo, not an app\'s code repo'
+    text, _ = file_at(APPS_REPO, f'apps/{name}/app.yaml', 'main')
+    try:
+        if text and spec_source(yaml.safe_load(text)) == name:
+            return True, None
+    except yaml.YAMLError:
+        pass  # the full read below decides
+    unread = []
+    railway, err = spec_railway_repos()
+    if railway is None:
+        unread.append(err)
+    elif name in railway:
+        return True, None
+    # GitHub's main, never a local homelab-apps checkout (--apps-dir): one behind main would make a new app's repo a
+    # firm "not answered", which skips its spec check instead of only waiting for it.
+    saved, APPS_DIR = APPS_DIR, None
+    try:
+        apps = registered_apps()
+    finally:
+        APPS_DIR = saved
+    if apps is None:
+        unread.append("homelab-apps' app registrations (apps/*/app.yaml)")
+    elif any(isinstance(src, str) and src.lower() == name for src in apps.values()):
+        return True, None
+    if unread:
+        return None, 'could not read ' + '; '.join(unread)
+    return False, (f'{name} is not an app\'s code repo: no homelab-apps apps/*/app.yaml names it as its source, '
+                   'and the production register has no Railway app there')
+
+
+def spec_where(mode):
+    """Where OpenClaw answers `/spec MODE`, in words."""
+    also = SPEC_ALSO[mode]
+    return "an app's code repo" + (' and in ' + ', '.join(also) if also else ' only')
+
+
+def spec_unanswered_step(mode, number):
+    """What to do instead, where `/spec MODE` isn't answered."""
+    if mode == 'check':
+        return ("judge the spec yourself against the development model's Check (`magehand guide development-model`): "
+                'buildable as written, by one PR, now; nothing was posted')
+    return (f"check each requirement against its change and test in PR #{number}'s `## Requirements` yourself; "
+            f"OpenClaw's code review (`magehand pr ready {number}`) still reads the PR; nothing was posted")
+
+
 def cmd_spec(a):
     mode, number = a.spec_action, a.number
     if a.timeout is not None and a.timeout <= 0:
@@ -12388,10 +12482,25 @@ def cmd_spec(a):
                                                        if 'Could not resolve' in err or 'not found' in err else
                                                        ' (`gh auth status`; is it in this repo?)'))
     repo = '/'.join(item['url'].split('/')[3:5])
+    answered, unsure = spec_answered(repo, mode)
+    where = {'answered': answered, 'unconfirmed': unsure if answered is None else None}  # in every --json result
+    if answered is False:  # nothing would answer: say so now, post nothing (homelab#1506)
+        why = f'not asked: OpenClaw answers `/spec {mode}` in {spec_where(mode)}, and {unsure}'
+        step = spec_unanswered_step(mode, number)
+        if a.json:
+            print(json.dumps({'number': number, 'mode': mode, 'verdict': None, 'answer': None, 'url': item['url'],
+                              **where, 'why': why, 'next': step}))
+        else:
+            print(f'#{number} ({repo}): {why}')
+            print(next_line(step))
+        sys.exit(1)
+    if answered is None:
+        print(f'{time.strftime("%H:%M")} could not confirm OpenClaw answers `/spec {mode}` in {repo} ({unsure}); '
+              'asking anyway', file=sys.stderr, flush=True)
     since = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60))
     asked = None
     if mode == 'verify':
-        asked, since = spec_verify_ready(a, number, repo, item, since)
+        asked, since = spec_verify_ready(a, number, repo, item, since, where)
     if asked is None:
         try:
             code, out, err = gh_cli('api', f'repos/{repo}/issues/{number}/comments', '-f', f'body=/spec {mode}', '--jq',
@@ -12428,9 +12537,11 @@ def cmd_spec(a):
                  'asking again starts another run, so wait for it there'))
         if a.json:
             print(json.dumps({'number': number, 'mode': mode, 'verdict': None, 'answer': None, 'url': item['url'],
-                              'next': step}))
+                              **where, 'next': step}))
         else:
-            print(f'#{number}: no answer yet after {a.timeout or SPEC_TIMEOUT} minutes')
+            print(f'#{number}: no answer yet after {a.timeout or SPEC_TIMEOUT} minutes'
+                  + (f' (whether OpenClaw answers `/spec {mode}` in {repo} could not be confirmed: {unsure})'
+                     if answered is None else ''))
             print(next_line(step))
         sys.exit(1)
     body = answer['body'].split('\n', 1)[1] if '\n' in answer['body'] else ''
@@ -12439,7 +12550,7 @@ def cmd_spec(a):
     step = spec_next(mode, number, verdict)
     if a.json:
         print(json.dumps({'number': number, 'mode': mode, 'verdict': verdict, 'answer': body,
-                          'url': answer.get('html_url') or item['url'], 'next': step}))
+                          'url': answer.get('html_url') or item['url'], **where, 'next': step}))
     else:
         print(body.strip())
         print('\n' + next_line(step))
@@ -14082,6 +14193,11 @@ def build_parser():
                 "was edited after its last `ready` check (verify holds the PR to the checked text): it names the\n"
                 '`magehand spec check N` to run first. While an earlier `/spec verify` on the PR has no answer\n'
                 f'(for up to {SPEC_PENDING} minutes), it waits for that one instead of asking again.\n\n'
+                "Where they work: OpenClaw answers `spec check` in an app's code repo and in homelab, and\n"
+                "`spec verify` in an app's code repo only (an app's code repo: homelab-apps apps/*/app.yaml\n"
+                "names it as the app's source, or the production register has a Railway app there).\n"
+                'Anywhere else it posts nothing and exits 1 at once, saying what to do instead. When those\n'
+                "can't be read, it asks anyway and says it couldn't confirm.\n\n"
                 'examples:\n  magehand spec check 183\n  magehand spec verify 189\n  magehand spec verify 189 --json')
     ssub = p.add_subparsers(dest='spec_action', metavar='ACTION', required=True, parser_class=Parser)
     for name, short, what in (('check', "check an issue's spec: can it be built as written?", 'the issue'),
