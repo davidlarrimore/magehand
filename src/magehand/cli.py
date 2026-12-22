@@ -3597,7 +3597,8 @@ APP_NAME = re.compile(r'^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$')  # homelab-apps v
 RESERVED = {'argocd', 'authentik', 'cloudflared', 'external-secrets', 'ingress', 'kyverno', 'litellm', 'outbound-mail',
             'monitoring', 'openbao', 'openclaw', 'trivy-system', 'default', 'agent-app-groups', 'auth', 'llm', 'www',
             'tunnel-test', 'mail', 'api', 'status', 'object-storage', 'files', 'files-dev', 'github-hooks', 'lab-facts',
-            'sablier', 'grafana', 'prometheus', 'alertmanager', 'hooks', 'staging',
+            'sablier', 'grafana', 'prometheus', 'alertmanager', 'hooks', 'staging', 'db-access', 'hindsight',
+            'mcp-clients', 'mcp-jwks', 'outage-test',
             'homelab', 'homelab-apps', 'homelab-app-template', 'homelab-events', 'magehand'}
 
 
@@ -4723,7 +4724,7 @@ def cmd_new(a):
             usage('new', f"bad {label} name '{value}': lowercase letters, digits and dashes, at most 40, "
                          'starting and ending with a letter or digit')
         if value in RESERVED or (label == 'app' and (value.endswith(('-dev', '-prod', '-fetch'))
-                                                     or value.startswith('kube-'))):
+                                                     or value.startswith(('kube-', 'db-')))):
             usage('new', f"'{value}' is reserved for the platform; choose another")
     repo = f'{OWNER}/{name}'
     dest = pathlib.Path(a.dir or name)
@@ -5943,7 +5944,7 @@ def check_app_name(app):
                 or value.startswith('kube-'):
             return [finding('error', at, f'app: {value!r} is not an app name (lowercase letters, digits and dashes, '
                             'at most 40, not ending in -dev, -prod or -fetch)', guide)]
-        if value in RESERVED:
+        if value in RESERVED or value.startswith('db-'):  # db-<app>.davidlarrimore.com: <app>'s database tunnel
             return [finding('error', at, f'app: {value} is reserved for the platform', guide)]
     if not repo:
         return found
