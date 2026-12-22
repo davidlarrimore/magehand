@@ -3099,6 +3099,7 @@ class AppNameOverride(unittest.TestCase):
         for app_yaml, why in (('app: Lab\nservices: {}\n', 'not an app name'),
                               ('app: litellm\nservices: {}\n', 'reserved'),
                               ('app: auth\nservices: {}\n', 'reserved'),
+                              ('app: db-lab\nservices: {}\n', 'reserved'),  # lab's database tunnel (homelab#1494)
                               ('app: lab-dev\nservices: {}\n', 'not an app name'),
                               ('app: lab-fetch\nservices: {}\n', 'not an app name'),
                               ('app: [x\n', 'not valid YAML')):
@@ -4105,7 +4106,9 @@ class New(unittest.TestCase):
         for name in ('Elvis', '-x', 'a' * 41, 'litellm', 'homelab-apps', 'crawl-fetch',
                      'auth', 'object-storage', 'files', 'files-dev',  # homelab-apps' list too (homelab#790)
                      'sablier', 'outbound-mail', 'github-hooks', 'lab-facts',  # platform namespaces (#156)
-                     'grafana', 'prometheus', 'alertmanager', 'llm', 'hooks'):  # platform hosts (#156)
+                     'grafana', 'prometheus', 'alertmanager', 'llm', 'hooks',  # platform hosts (#156)
+                     'hindsight', 'mcp-clients', 'mcp-jwks', 'outage-test',
+                     'db-access', 'db-elvis'):  # the databases' tunnels (homelab#1494)
             with self.assertRaises(SystemExit) as ctx:
                 self.run_new(name)
             self.assertEqual(ctx.exception.code, 2, name)
