@@ -12340,10 +12340,11 @@ def spec_next(mode, number, verdict):
             f'a spec_defect with nothing to push, `magehand spec verify {number}` again once the spec is fixed')
 
 
-def spec_verify_ready(a, number, repo, pr, since):
+def spec_verify_ready(a, number, repo, pr, since, where=None):
     """Before `/spec verify` on PR `number`: (the id of an earlier `/spec verify` still unanswered, and the time to
     read its answer from), or (None, since) to ask. It stops, without asking, when an issue the PR closes was edited
-    after its last `ready` check: verify would judge the old text (davidlarrimore-dot-com#74 and #76)."""
+    after its last `ready` check: verify would judge the old text (davidlarrimore-dot-com#74 and #76). `where` is
+    put in its --json (whether the command is answered in this repo: cmd_spec)."""
     closes = sorted({int(n) for n in CLOSING.findall(pr.get('body') or '')})
     owner, name = repo.split('/', 1)
     found, err = gh_query('api', 'graphql', '-f', f'query={spec_verify_query(number, closes)}', '-f', f'owner={owner}',
@@ -12362,7 +12363,7 @@ def spec_verify_ready(a, number, repo, pr, since):
         step = f'{checks} (until it says `ready`), then `magehand spec verify {number}` again'
         if a.json:
             print(json.dumps({'number': number, 'mode': 'verify', 'verdict': None, 'answer': None, 'url': pr['url'],
-                              'why': why, 'check': [n for n, _ in edited], 'next': step}))
+                              'why': why, 'check': [n for n, _ in edited], **(where or {}), 'next': step}))
         else:
             print(f'#{number}: {why}')
             print(next_line(step))
@@ -12389,40 +12390,65 @@ SPEC_REGISTER = 'platform/prod-apps/apps.yaml'  # the production register, in ho
 def spec_railway_repos():
     """({repo name, lowercased} of every app the production register has on Railway or moving there, None), or
     (None, why) when the register can't be read. GitHub answers 404 for a private repo the token can't see, so an
-    absent register is a failed read (as read_register_live), never "no Railway apps"."""
+    absent register is a failed read (as read_register_live), never "no Railway apps"; so is an empty one (the
+    contents API gives a file over 1 MB with no content)."""
     text, err = file_at(f'{OWNER}/homelab', SPEC_REGISTER, 'main')
-    if err or text is None:
-        return None, f'homelab {SPEC_REGISTER}: {err or "not found (can gh read homelab? `gh auth status`)"}'
+    if err or not (text or '').strip():
+        return None, f'homelab {SPEC_REGISTER}: {err or "not found or empty (can gh read homelab? `gh auth status`)"}'
     try:
-        register = yaml.safe_load(text) or {}
+        register = yaml.safe_load(text)
     except yaml.YAMLError:
         register = None
     if not isinstance(register, dict):
         return None, f'homelab {SPEC_REGISTER} is not a map of apps'
-    return {str((e.get('repo') or app)).lower() for app, e in register.items() if isinstance(e, dict) and
+    return {str(e.get('repo') or app).lower() for app, e in register.items() if isinstance(e, dict) and
             (e.get('host') == 'railway' or e.get('moving_to') == 'railway')}, None
+
+
+def spec_source(spec):
+    """The `source: {repo:}` of an app.yaml's parsed text, lowercased, or None."""
+    src = spec.get('source') if isinstance(spec, dict) else None
+    repo = src.get('repo') if isinstance(src, dict) else None
+    return repo.lower() if isinstance(repo, str) else None
 
 
 def spec_answered(repo, mode):
     """(answered, why) for `/spec MODE` in `repo` (owner/name): (True, None) where OpenClaw answers it, (False, why)
     where it never will, and (None, why) when that couldn't be read (the caller asks anyway and says so: a failed
-    read never stops a check that may be answered). Reads homelab-apps' registrations and the production register
-    as allspark's is_app_repo does, cheapest first."""
-    name = repo.split('/', 1)[-1].lower()
+    read never stops a check that may be answered). Reads what allspark's is_app_repo does, from GitHub's main,
+    cheapest first: the app.yaml named after the repo (most apps), the production register (one file), then every
+    registration (an app registered under another name; 2 calls and one per app)."""
+    global APPS_DIR
+    owner, _, name = repo.partition('/')
+    name = name.lower()
+    if owner.lower() != OWNER.lower():  # OpenClaw watches only the owner's repos: a fork is never answered
+        return False, f'{repo} is not one of {OWNER}\'s repos'
     if name in SPEC_ALSO[mode]:
         return True, None
     if name in SPEC_NEVER:
         return False, f'{name} is a platform repo, not an app\'s code repo'
+    text, _ = file_at(APPS_REPO, f'apps/{name}/app.yaml', 'main')
+    try:
+        if text and spec_source(yaml.safe_load(text)) == name:
+            return True, None
+    except yaml.YAMLError:
+        pass  # the full read below decides
     unread = []
-    apps = registered_apps()
-    if apps is None:
-        unread.append("homelab-apps' app registrations (apps/*/app.yaml)")
-    elif any((src or '').lower() == name for src in apps.values()):
-        return True, None
     railway, err = spec_railway_repos()
     if railway is None:
         unread.append(err)
     elif name in railway:
+        return True, None
+    # GitHub's main, never a local homelab-apps checkout (--apps-dir): one behind main would make a new app's repo a
+    # firm "not answered", which skips its spec check instead of only waiting for it.
+    saved, APPS_DIR = APPS_DIR, None
+    try:
+        apps = registered_apps()
+    finally:
+        APPS_DIR = saved
+    if apps is None:
+        unread.append("homelab-apps' app registrations (apps/*/app.yaml)")
+    elif any(isinstance(src, str) and src.lower() == name for src in apps.values()):
         return True, None
     if unread:
         return None, 'could not read ' + '; '.join(unread)
@@ -12457,12 +12483,13 @@ def cmd_spec(a):
                                                        ' (`gh auth status`; is it in this repo?)'))
     repo = '/'.join(item['url'].split('/')[3:5])
     answered, unsure = spec_answered(repo, mode)
+    where = {'answered': answered, 'unconfirmed': unsure if answered is None else None}  # in every --json result
     if answered is False:  # nothing would answer: say so now, post nothing (homelab#1506)
         why = f'not asked: OpenClaw answers `/spec {mode}` in {spec_where(mode)}, and {unsure}'
         step = spec_unanswered_step(mode, number)
         if a.json:
             print(json.dumps({'number': number, 'mode': mode, 'verdict': None, 'answer': None, 'url': item['url'],
-                              'answered': False, 'why': why, 'next': step}))
+                              **where, 'why': why, 'next': step}))
         else:
             print(f'#{number} ({repo}): {why}')
             print(next_line(step))
@@ -12473,7 +12500,7 @@ def cmd_spec(a):
     since = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60))
     asked = None
     if mode == 'verify':
-        asked, since = spec_verify_ready(a, number, repo, item, since)
+        asked, since = spec_verify_ready(a, number, repo, item, since, where)
     if asked is None:
         try:
             code, out, err = gh_cli('api', f'repos/{repo}/issues/{number}/comments', '-f', f'body=/spec {mode}', '--jq',
@@ -12510,7 +12537,7 @@ def cmd_spec(a):
                  'asking again starts another run, so wait for it there'))
         if a.json:
             print(json.dumps({'number': number, 'mode': mode, 'verdict': None, 'answer': None, 'url': item['url'],
-                              'unconfirmed': unsure if answered is None else None, 'next': step}))
+                              **where, 'next': step}))
         else:
             print(f'#{number}: no answer yet after {a.timeout or SPEC_TIMEOUT} minutes'
                   + (f' (whether OpenClaw answers `/spec {mode}` in {repo} could not be confirmed: {unsure})'
@@ -12523,7 +12550,7 @@ def cmd_spec(a):
     step = spec_next(mode, number, verdict)
     if a.json:
         print(json.dumps({'number': number, 'mode': mode, 'verdict': verdict, 'answer': body,
-                          'url': answer.get('html_url') or item['url'], 'next': step}))
+                          'url': answer.get('html_url') or item['url'], **where, 'next': step}))
     else:
         print(body.strip())
         print('\n' + next_line(step))

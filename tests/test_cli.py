@@ -5250,7 +5250,7 @@ class SpecCommand(unittest.TestCase):
         self.assertIn('next: `magehand spec check 5` (until it says `ready`), then `magehand spec verify 12` again', out)
         code, out, _ = self.run_spec('verify', [], body='Closes #5', graph=graph, json_=True)
         got = json.loads(out)
-        self.assertEqual((code, got['verdict'], got['check']), (1, None, [5]))
+        self.assertEqual((code, got['verdict'], got['check'], got['answered']), (1, None, [5], True))
         self.assertIn('`magehand spec check 5`', got['next'])
 
     def test_what_counts_as_edited_after_the_ready_check(self):
@@ -5346,7 +5346,8 @@ class SpecCommand(unittest.TestCase):
         self.assertIn('`magehand pr ready 12`', out)
         code, out, _ = self.run_spec('check', [], answered=(False, 'x'), json_=True)
         got = json.loads(out)
-        self.assertEqual((code, got['answered'], got['verdict'], got['mode']), (1, False, None, 'check'))
+        self.assertEqual((code, got['answered'], got['unconfirmed'], got['verdict'], got['mode']),
+                         (1, False, None, None, 'check'))
         self.assertIn('nothing was posted', got['next'])
 
     def test_where_it_cannot_tell_it_asks_anyway_and_says_so(self):
@@ -5363,20 +5364,26 @@ class SpecCommand(unittest.TestCase):
         code, out, _ = self.run_spec('check', [], answered=(None, why), timeout=1, json_=True)
         self.assertEqual(json.loads(out)['unconfirmed'], why)
         code, out, _ = self.run_spec('check', [], timeout=1, json_=True)  # answered: nothing to say
-        self.assertIsNone(json.loads(out)['unconfirmed'])
+        self.assertEqual((json.loads(out)['answered'], json.loads(out)['unconfirmed']), (True, None))
         self.assertNotIn('could not confirm', self.err.getvalue())
+        # #207's review: every --json result says both, a verdict too
+        code, out, _ = self.run_spec('check', [([self.answer()], None)], answered=(None, why), json_=True)
+        self.assertEqual((json.loads(out)['answered'], json.loads(out)['unconfirmed']), (None, why))
 
-    def where(self, repo, mode, apps=None, register=None, register_err=None):
-        """spec_answered with homelab-apps' registrations `apps` ({app: source repo}; None: unreadable) and the
-        production register `register` (YAML text) or its read error. Returns (answer, the reads made)."""
+    def where(self, repo, mode, apps=None, register=None, register_err=None, own=None):
+        """spec_answered with homelab-apps' registrations `apps` ({app: source repo}; None: unreadable), the app.yaml
+        named after the repo `own` (text; None: absent) and the production register `register` (YAML text) or its
+        read error. Returns (answer, the reads made)."""
         reads = []
 
         def registered():
-            reads.append('apps')
+            reads.append(('apps', magehand.APPS_DIR))
             return apps
 
         def file_at(repo_, path, ref):
             reads.append((repo_, path, ref))
+            if repo_ == magehand.APPS_REPO:
+                return own, None
             return (None, register_err) if register_err or register is None else (register, None)
         with mock.patch.object(magehand, 'registered_apps', registered), mock.patch.object(magehand, 'file_at', file_at):
             return magehand.spec_answered(repo, mode), reads
@@ -5385,7 +5392,7 @@ class SpecCommand(unittest.TestCase):
                 'stays: {host: lab}\nother: {host: railway, repo: Other-Code}\n')
 
     def test_which_repos_are_answered(self):
-        lab = {'demo': 'demo', 'renamed': 'demo-code', 'kept': None}
+        lab = {'demo': 'demo', 'renamed': 'demo-code', 'kept': None, 'odd': 2048, 'list': ['x']}
         for repo, mode, want in (
                 ('davidlarrimore/demo', 'check', True), ('davidlarrimore/demo', 'verify', True),
                 ('davidlarrimore/Demo-Code', 'verify', True),  # an app registered under another name; any case
@@ -5395,13 +5402,44 @@ class SpecCommand(unittest.TestCase):
                 ('davidlarrimore/other', 'check', False),
                 ('davidlarrimore/stays', 'check', False),      # in the register, but on the lab with no source here
                 ('davidlarrimore/kept', 'check', False),       # an app whose code is in homelab-apps: not its repo
-                ('davidlarrimore/magehand', 'check', False), ('davidlarrimore/magehand', 'verify', False)):
+                ('davidlarrimore/odd', 'check', False),        # a source that isn't a name is skipped, not a crash
+                ('davidlarrimore/magehand', 'check', False), ('davidlarrimore/magehand', 'verify', False),
+                ('someone/lfg-scout', 'check', False), ('someone/homelab', 'check', False)):  # forks: never answered
             with self.subTest(repo=repo, mode=mode):
                 (answered, why), _ = self.where(repo, mode, apps=lab, register=self.REGISTER)
                 self.assertIs(answered, want, why)
                 self.assertEqual(why is None, want)
         (_, why), _ = self.where('davidlarrimore/magehand', 'check', apps=lab, register=self.REGISTER)
         self.assertIn("magehand is not an app's code repo", why)
+        (_, why), reads = self.where('someone/demo', 'check', apps=lab, register=self.REGISTER)
+        self.assertIn("not one of davidlarrimore's repos", why)
+        self.assertEqual(reads, [])
+
+    def test_the_cheapest_read_that_answers_is_the_last(self):
+        # most apps: their own app.yaml names their repo, one read
+        (answered, _), reads = self.where('davidlarrimore/demo', 'check', own='app: demo\nsource: {repo: demo}\n')
+        self.assertIs(answered, True)
+        self.assertEqual(reads, [(magehand.APPS_REPO, 'apps/demo/app.yaml', 'main')])
+        # a Railway app: its app.yaml (absent) and the register, never every registration
+        (answered, _), reads = self.where('davidlarrimore/lfg-scout', 'check', register=self.REGISTER)
+        self.assertIs(answered, True)
+        self.assertEqual(len(reads), 2)
+        # an app.yaml naming another repo, or not YAML, falls through to the full read
+        for own in ('source: {repo: elsewhere}\n', ':\n  bad: ['):
+            with self.subTest(own=own):
+                (answered, _), reads = self.where('davidlarrimore/demo', 'check', own=own, apps={'x': 'demo'},
+                                                  register=self.REGISTER)
+                self.assertIs(answered, True)
+                self.assertIn(('apps', None), reads)
+
+    def test_a_local_homelab_apps_checkout_is_never_the_answer(self):
+        # #207's review: --apps-dir behind main (or gone) reads as no registration, which would skip a spec check
+        with mock.patch.object(magehand, 'APPS_DIR', '/nonexistent/homelab-apps'):
+            (answered, _), reads = self.where('davidlarrimore/renamed-code', 'check', apps={'r': 'renamed-code'},
+                                              register=self.REGISTER)
+            self.assertIs(answered, True)
+            self.assertIn(('apps', None), reads)  # read from GitHub
+            self.assertEqual(magehand.APPS_DIR, '/nonexistent/homelab-apps')  # and put back
 
     def test_platform_repos_need_no_read(self):
         # homelab#1505: `/spec check` is answered on homelab; `/spec verify` stays for app repos.
@@ -5421,15 +5459,14 @@ class SpecCommand(unittest.TestCase):
         self.assertIs(answered, True)
         (answered, why), _ = self.where('davidlarrimore/demo', 'check', apps={'demo': 'demo'}, register_err='HTTP 502')
         self.assertIs(answered, True)
-        (answered, why), reads = self.where('davidlarrimore/demo', 'check', apps={'demo': 'demo'}, register_err='x')
-        self.assertEqual(reads, ['apps'])  # found in the registrations: the register isn't read
         (answered, why), _ = self.where('davidlarrimore/other', 'check', apps={}, register_err='HTTP 502')
         self.assertIsNone(answered)
         self.assertIn('HTTP 502', why)
         (answered, why), _ = self.where('davidlarrimore/other', 'check', apps=None, register=self.REGISTER)
         self.assertIsNone(answered)
         self.assertIn("homelab-apps' app registrations", why)
-        for text in ('- a list\n', ':\n  bad: [', None):  # absent (a private repo's 404), not a map, not YAML
+        # absent (a private repo's 404), empty (over 1 MB, the contents API has no content), not a map, not YAML
+        for text in (None, '', '- a list\n', ':\n  bad: ['):
             with self.subTest(text=text):
                 (answered, why), _ = self.where('davidlarrimore/other', 'check', apps={}, register=text)
                 self.assertIsNone(answered)
