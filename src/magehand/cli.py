@@ -12421,8 +12421,8 @@ def spec_answered(repo, mode):
     global APPS_DIR
     owner, _, name = repo.partition('/')
     name = name.lower()
-    if owner.lower() != OWNER.lower():  # OpenClaw watches only the owner's repos: a fork is never answered
-        return False, f'{repo} is not one of {OWNER}\'s repos'
+    if owner.lower() != OWNER.lower():  # the registrations name repos of OWNER's; whether OpenClaw hears another's
+        return None, f'{repo} is not one of {OWNER}\'s repos, which the registrations name'  # isn't known here
     if name in SPEC_ALSO[mode]:
         return True, None
     if name in SPEC_NEVER:

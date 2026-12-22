@@ -5404,11 +5404,11 @@ class SpecCommand(unittest.TestCase):
                 ('davidlarrimore/kept', 'check', False),       # an app whose code is in homelab-apps: not its repo
                 ('davidlarrimore/odd', 'check', False),        # a source that isn't a name is skipped, not a crash
                 ('davidlarrimore/magehand', 'check', False), ('davidlarrimore/magehand', 'verify', False),
-                ('someone/lfg-scout', 'check', False), ('someone/homelab', 'check', False)):  # forks: never answered
+                ('someone/lfg-scout', 'check', None), ('someone/homelab', 'check', None)):  # another owner's: unknown
             with self.subTest(repo=repo, mode=mode):
                 (answered, why), _ = self.where(repo, mode, apps=lab, register=self.REGISTER)
                 self.assertIs(answered, want, why)
-                self.assertEqual(why is None, want)
+                self.assertEqual(why is None, want is True)
         (_, why), _ = self.where('davidlarrimore/magehand', 'check', apps=lab, register=self.REGISTER)
         self.assertIn("magehand is not an app's code repo", why)
         (_, why), reads = self.where('someone/demo', 'check', apps=lab, register=self.REGISTER)
