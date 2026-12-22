@@ -5938,14 +5938,17 @@ def check_app_name(app):
         return found
     at, guide = f'{DEPLOY}/app.yaml', 'README "How an app is put together"'
     name, repo = app['name'], remote_repo(root)
-    if 'app' in app['spec']:
-        value = app['spec']['app']
+    given = 'app' in app['spec']
+    if given or name != 'homelab-app-template':  # the template: no app of its own, never deployed
+        value = app['spec']['app'] if given else name
+        # Without `app:` the repo's name is the app's, held to the same rules.
+        said, fix = (f'app: {value!r}', '') if given else (f"the repo's name {value!r}", ': set another `app:`')
         if not isinstance(value, str) or not APP_NAME.match(value) or value.endswith(('-dev', '-prod', '-fetch')) \
                 or value.startswith('kube-'):
-            return [finding('error', at, f'app: {value!r} is not an app name (lowercase letters, digits and dashes, '
-                            'at most 40, not ending in -dev, -prod or -fetch)', guide)]
+            return [finding('error', at, f'{said} is not an app name (lowercase letters, digits and dashes, '
+                            f'at most 40, not ending in -dev, -prod or -fetch){fix}', guide)]
         if value in RESERVED or value.startswith('db-'):  # db-<app>.davidlarrimore.com: <app>'s database tunnel
-            return [finding('error', at, f'app: {value} is reserved for the platform', guide)]
+            return [finding('error', at, f'{said} is reserved for the platform{fix}', guide)]
     if not repo:
         return found
     registered = registration(name)
