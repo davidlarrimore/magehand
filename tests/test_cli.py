@@ -3109,6 +3109,19 @@ class AppNameOverride(unittest.TestCase):
             self.assertEqual(code, 1, app_yaml)
             self.assertTrue(any(why in e for e in errors), (app_yaml, errors))
 
+    def test_without_app_the_repo_name_is_held_to_the_same_rules(self):
+        for name, why in (('db-lab', 'reserved'), ('grafana', 'reserved'), ('lab-dev', 'not an app name'),
+                          ('Lab', 'not an app name'), ('kube-lab', 'not an app name'), ('lab-website', None),
+                          ('homelab-app-template', None)):  # the template has no app of its own
+            with tempfile.TemporaryDirectory() as tmp:
+                errors = texts(magehand.check_app_name(self.load(tmp, 'services: {}\n', name=name)), 'error')
+            if why:
+                self.assertEqual(len(errors), 1, (name, errors))
+                self.assertIn(why, errors[0])
+                self.assertIn('set another `app:`', errors[0])
+            else:
+                self.assertEqual(errors, [], name)
+
     def test_seeded_checkout_registered_to_another_repo_fails(self):
         self.register('lab', 'source: {repo: lab}\nservices: {}\n')
         with tempfile.TemporaryDirectory() as tmp:
