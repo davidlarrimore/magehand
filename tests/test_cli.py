@@ -13977,8 +13977,8 @@ class Db(unittest.TestCase):
                             ('repo_root', lambda name: None)):
             self.patch(magehand, name, value)
         self.patch(os, 'environ', dict(os.environ, PATH=str(self.tmp), PGHOST='elsewhere', PGHOSTADDR='192.0.2.1'))
-        before = signal.getsignal(signal.SIGTERM)
-        self.addCleanup(signal.signal, signal.SIGTERM, before)
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
 
     def patch(self, where, name, value):
         patch = mock.patch.object(where, name, value)
@@ -14213,6 +14213,22 @@ class Db(unittest.TestCase):
     def hold(real, sleep, *args):
         with mock.patch.object(magehand.time, 'sleep', sleep):
             real(*args)
+
+    def test_closing_the_terminal_or_a_kill_ends_the_login_and_the_tunnel(self):
+        for number in (signal.SIGHUP, signal.SIGTERM):
+            self.asked.clear()
+            hold = functools.partial(self.hold, magehand.db_hold, lambda _s, n=number: signal.raise_signal(n))
+            with mock.patch.object(magehand, 'db_hold', hold):
+                self.assertEqual(self.run_main('db', 'connect', '--port')[0], 128 + number)
+            self.assertEqual(self.asked[-1][1], 'sys/leases/revoke')
+
+    def test_an_agent_is_never_sent_to_a_sign_in_it_cannot_use(self):
+        self.patch(magehand, 'AGENT_TOKEN', '/run/agent.json')
+        for path in ('apps/data/db-access/dev-demo', 'database/creds/dev-demo-read'):
+            self.replies = {'auth/agents/login': (200, {'auth': {'client_token': 'agent-bao'}}), path: (403, None)}
+            err = self.fails('tables')
+            self.assertIn('tell the owner', err)
+            self.assertNotIn('magehand login', err)
 
     def test_connect_opens_psql_on_the_same_login(self):
         self.psql({'code': 0})

@@ -1622,7 +1622,7 @@ DB_TABLES_SQL = f"""select {DB_NAME_SQL} as name,
   case when c.relkind in ('v', 'f') then null when c.reltuples >= 0 then c.reltuples::bigint
     else nullif(pg_stat_get_live_tuples(c.oid), 0) end as estimated_rows
 from pg_class c join pg_namespace n on n.oid = c.relnamespace
-where c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition and {DB_SKIP} order by 1"""
+where c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition and {DB_SKIP} order by 1"""  # nosec B608  # built from the constants above alone
 DB_DESCRIBE_SQL = f"""select a.attname as column, format_type(a.atttypid, a.atttypmod) as type,
   not a.attnotnull as nullable, pg_get_expr(d.adbin, d.adrelid) as default,
   coalesce((select true from pg_index i where i.indrelid = c.oid and i.indisprimary
@@ -1631,7 +1631,7 @@ from pg_class c join pg_namespace n on n.oid = c.relnamespace
 join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
 left join pg_attrdef d on d.adrelid = c.oid and d.adnum = a.attnum
 where c.relkind in ('r', 'p', 'v', 'm', 'f') and {DB_SKIP}
-  and {{name}} in ({DB_NAME_SQL}, n.nspname || '.' || c.relname) order by a.attnum"""
+  and {{name}} in ({DB_NAME_SQL}, n.nspname || '.' || c.relname) order by a.attnum"""  # nosec B608  # constants; {name} is filled as a quoted literal
 SQL_TOKEN = re.compile(r"""(?P<skip>\s+|--[^\n]*)|(?P<comment>/\*)|(?P<text>
     \b[eE]'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'|"(?:[^"]|"")*"|(?P<dollar>\$(?:[^\W\d]\w*)?\$).*?(?P=dollar)|\w+)
     |(?P<end>;)|(?P<other>.)""", re.VERBOSE | re.DOTALL)
@@ -1716,8 +1716,9 @@ def db_login(token, name, env, railway, wait):
         if status == 200 and data.get('username') and data.get('password'):
             return body
         if status == 403:
-            die(f"your sign-in may not read {name}'s {env} database: `magehand login` picks up new rights; if it "
-                'stays refused, the owner grants it (homelab platform/db-access/README.md)')
+            die(f"your sign-in may not read {name}'s {env} database: " + (
+                'tell the owner' if AGENT_TOKEN else '`magehand login` picks up new rights; if it stays refused, see')
+                + ' (homelab platform/db-access/README.md)')
         if status in (400, 404):
             die(f'OpenBao has no login for {name}\'s {env} database yet: the platform makes a new one within about '
                 '10 minutes; if it stays that way, tell the owner (homelab platform/db-access/README.md)')
@@ -1790,7 +1791,8 @@ def db_open(name, env, wait, port=0):
                 f'{name}\'s {env} database is not open to `magehand db`: the owner adds it (homelab '
                 'platform/db-access/README.md, "Adding a database")')
         if status != 200:
-            die(f"cannot read the way to {name}'s {env} database (HTTP {status}): `magehand login` and try again")
+            die(f"cannot read the way to {name}'s {env} database (HTTP {status}): "
+                + ('tell the owner' if AGENT_TOKEN else '`magehand login` and try again'))
         keys = body['data']['data']
         if not HOSTNAME.match(str(keys.get('hostname'))) or not keys.get('client_id') or not keys.get('client_secret'):
             die(f"OpenBao's entry for the tunnel to {name}'s {env} database is incomplete: tell the owner")
@@ -2003,9 +2005,10 @@ def cmd_db(a):
         usage('db', f'{name!r} is not an app name (lowercase letters, digits and -)')
     env = 'production' if a.prod else 'dev'
 
-    def stop(*_):  # `kill`: end the login and the tunnel first
-        sys.exit(143)
+    def stop(number, _frame):  # `kill`, or the terminal's window closed: end the login and the tunnel first
+        sys.exit(128 + number)
     signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
     with db_open(name, env, a.wait, a.port or 0) as way:
         if action == 'connect':
             if a.port is not None:
