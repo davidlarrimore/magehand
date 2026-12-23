@@ -14070,10 +14070,27 @@ class Db(unittest.TestCase):
         self.assertEqual(code, 0, err)
         got = json.loads(out)
         self.assertEqual(got['rows'], [
-            {'n': 1, 'n_2': 2.5, 'ok': True, 'doc': '{"a": 1}', 'big': '0.12345678901234567', 'x': 'NaN'},
+            {'n': 1, 'n_2': 2.5, 'ok': True, 'doc': '{"a": 1}', 'big': 0.12345678901234567, 'x': 'NaN'},
             {'n': None, 'n_2': None, 'ok': False, 'doc': '', 'big': 1, 'x': 1.5}])
         self.assertEqual((got['app'], got['env'], got['row_count'], got['truncated']), ('demo', 'dev', 2, False))
         self.assertEqual(got['columns'][1], {'name': 'n_2', 'type': 'numeric(6,2)'})
+
+    def test_json_numbers_are_numbers_all_down_a_column(self):
+        for kind in ('double precision', 'real', 'numeric', 'numeric(30,20)'):
+            self.assertEqual([magehand.db_value(v, kind) for v in ('0.3333333333333333', '2.5', '1e-07', '-3', '12345678901234567890')],
+                             [0.3333333333333333, 2.5, 1e-07, -3, 12345678901234567890])
+            self.assertEqual([magehand.db_value(v, kind) for v in ('NaN', '-Infinity', 'Infinity')],
+                             ['NaN', '-Infinity', 'Infinity'])
+
+    def test_a_single_column_keeps_its_empty_texts(self):
+        self.psql({'out': 'email\n\nb@x\n<null>\n'}, {'out': 'Column,Type\nemail,text\n'})
+        self.assertEqual(self.run_main('db', 'query', 'select email')[1], 'email\n-----\n\nb@x\nNULL\n')
+        got = json.loads(self.run_main('db', 'query', 'select email', '--json')[1])
+        self.assertEqual(got['rows'], [{'email': ''}, {'email': 'b@x'}, {'email': None}])
+
+    def test_a_carriage_return_stays_one(self):
+        self.psql({'out': 'v\n"a\r\nb\rc"\n'})
+        self.assertIn('a\\r\\nb\\rc', self.run_main('db', 'query', 'select v')[1])
 
     def test_json_without_types_keeps_the_text(self):
         self.psql({'out': 'QUERY PLAN\nResult\n'})
@@ -14190,6 +14207,7 @@ class Db(unittest.TestCase):
         for argv, words in ((['query'], 'needs a statement'), (['query', ' ; -- x'], 'needs a statement'),
                             (['query', 'select 1; select 2'], 'one statement'), (['query', '\\! ls'], 'backslash'),
                             (['query', 'select 1 /* x'], 'never ends'), (['describe'], 'needs a table'),
+                            (['query', '/* x */ COPY people to stdout'], 'not COPY'),
                             (['tables', 'x'], 'takes no argument'), (['tables', '--port'], '--port is for connect'),
                             (['query', 'select 1', '--limit', '0'], '1 or more'),
                             (['tables', '-a', '../x'], 'not an app name'), (['connect', '--json'], 'no --json')):

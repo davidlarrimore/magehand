@@ -35,6 +35,7 @@ import http.server
 import io
 import itertools
 import json
+import math
 import os
 import pathlib
 import re
@@ -1657,6 +1658,8 @@ def one_statement(sql):
         elif not token['skip']:
             if ended:
                 usage('db', 'query runs one statement at a time (`magehand db connect` opens psql)')
+            if not last and token[0].lower() == 'copy':
+                usage('db', 'query prints what a select returns, not COPY: use `select ...` (--json or --limit N for scripts)')
             if token['other'] == '\\' and not last:
                 usage('db', "query takes SQL, not psql's backslash commands (`magehand db tables` and "
                             '`describe NAME` list what is there; `connect` opens psql)')
@@ -1748,7 +1751,7 @@ def db_tunnel(host, keys, port):
                TUNNEL_SERVICE_TOKEN_ID=keys['client_id'], TUNNEL_SERVICE_TOKEN_SECRET=keys['client_secret'])
     with tempfile.TemporaryFile() as out:
         # A session of its own: Ctrl+C in psql cancels a query and must not close the tunnel under it.
-        proc = subprocess.Popen([db_tool('cloudflared'), 'access', 'tcp', '--hostname', host,  # nosec B603
+        proc = subprocess.Popen([db_tool('cloudflared'), 'access', 'tcp', '--hostname', host,  # nosec B603  # fixed argv, no shell
                                  '--url', f'127.0.0.1:{port}'], env=env, stdin=subprocess.DEVNULL, stdout=out,
                                 stderr=out, start_new_session=True)
 
@@ -1825,7 +1828,7 @@ def psql_rows(way, args, limit, text=None):
     None. It reads no further than the rows it keeps: the rest stay in the database."""
     null = f'null-{secrets.token_hex(8)}'
     with tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen([db_tool('psql'), '-Xq', '--csv', '-P', f'null={null}', '-v', 'ON_ERROR_STOP=1',  # nosec B603
+        proc = subprocess.Popen([db_tool('psql'), '-Xq', '--csv', '-P', f'null={null}', '-v', 'ON_ERROR_STOP=1',  # nosec B603  # fixed argv, no shell
                                  '-v', 'VERBOSITY=verbose', '-v', 'FETCH_COUNT=500', *args], env=psql_env(way),
                                 stdin=subprocess.PIPE if text else subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=err, encoding='utf-8', errors='replace', start_new_session=True)
@@ -1837,9 +1840,12 @@ def psql_rows(way, args, limit, text=None):
                     proc.stdin.write(text)
                     proc.stdin.close()
             csv.field_size_limit(2 ** 31 - 1)  # a cell may hold a whole document; the default stops at 128 KB
+            proc.stdout.reconfigure(newline='')  # a carriage return in a value stays one
             reader = csv.reader(proc.stdout)
             header = next(reader, None)
-            rows = [[None if cell == null else cell for cell in row] for row in itertools.islice(reader, limit + 1)]
+            # One column holding an empty text is a blank line, which csv reads as a row of no cells.
+            rows = [[None if cell == null else cell for cell in row or ['']]
+                    for row in itertools.islice(reader, limit + 1)]
             more = len(rows) > limit
             if more:
                 proc.terminate()
@@ -1903,14 +1909,15 @@ def db_value(text, kind):
         if kind in DB_INTS:
             return int(text)
         if kind in DB_FLOATS or kind.startswith('numeric'):
-            number = float(text) if '.' in text or 'e' in text else int(text)
-            exact = isinstance(number, int) or len(text.strip('-').replace('.', '')) <= 15
-            return number if exact else text  # more digits than a JSON number keeps: as text
+            # Always a number, so a column never mixes numbers and text. A numeric keeps the 17 digits a JSON number
+            # does (cast it to text in the query for all of them); a whole one keeps every digit.
+            number = float(text) if '.' in text or 'e' in text or not text[-1].isdigit() else int(text)
+            return number if math.isfinite(number) else text  # JSON has no NaN or Infinity
         if kind == 'boolean':
             return text == 't'
         if kind in ('json', 'jsonb'):
             return json.loads(text)
-    except ValueError:  # NaN, Infinity
+    except ValueError:
         pass
     return text
 
@@ -1971,7 +1978,7 @@ def db_psql(way):
     """psql in this terminal. Ctrl+C there cancels a query, so it is psql's alone until psql ends."""
     before = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
-        proc = subprocess.Popen([db_tool('psql')], env=psql_env(way),  # nosec B603
+        proc = subprocess.Popen([db_tool('psql')], env=psql_env(way),  # nosec B603  # fixed argv, no shell
                                 preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         return proc.wait()
     finally:
