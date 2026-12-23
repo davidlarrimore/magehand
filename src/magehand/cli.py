@@ -1933,10 +1933,10 @@ def db_cell(text):
 
 def db_print(columns, rows):
     table = [[db_cell(cell) for cell in row] for row in [columns, *rows]]
-    widths = [max(map(len, column)) for column in zip(*table)]
+    widths = [max(map(len, column)) for column in zip(*table)]  # noqa: B905  # zip(strict=) needs Python 3.10; magehand supports 3.9
     table.insert(1, ['-' * width for width in widths])
     for row in table:
-        print('  '.join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+        print('  '.join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())  # noqa: B905  # zip(strict=) needs Python 3.10; magehand supports 3.9
 
 
 def db_hold(way, name, env, as_json):
@@ -2021,9 +2021,9 @@ def cmd_db(a):
         die(f"{name}'s {env} database has no table or view {target}: `magehand db tables` lists them")
     if a.json:
         names = db_unique(columns)
-        print(json.dumps({'app': name, 'env': env,
-                          'columns': [{'name': n, 'type': t or None} for n, t in zip(names, types)],
-                          'rows': [{n: db_value(c, t) for n, c, t in zip(names, row, types)} for row in rows],
+        shape = list(zip(names, types))  # noqa: B905  # zip(strict=) needs Python 3.10; magehand supports 3.9
+        print(json.dumps({'app': name, 'env': env, 'columns': [{'name': n, 'type': t or None} for n, t in shape],
+                          'rows': [{n: db_value(cell, t) for (n, t), cell in zip(shape, row)} for row in rows],  # noqa: B905  # zip(strict=) needs Python 3.10; magehand supports 3.9
                           'row_count': len(rows), 'truncated': more}, indent=1))
     elif columns:
         db_print(columns, rows)
