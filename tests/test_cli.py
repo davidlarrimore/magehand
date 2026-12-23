@@ -14090,6 +14090,10 @@ class Db(unittest.TestCase):
         self.psql({'out': 'n\n1\n2\n'})
         self.assertNotIn('stopped', self.run_main('db', 'query', 'select n', '--limit', '2')[2])
 
+    def test_a_cell_can_hold_a_whole_document(self):
+        self.psql({'out': 'doc\n' + 'x' * 300000 + '\n'})
+        self.assertIn('x' * 300000, self.run_main('db', 'query', 'select doc')[1])
+
     def test_failures_are_named(self):
         for text, words in (
                 ('ERROR:  25006: cannot execute DELETE in a read-only transaction\nLOCATION:  x\n', 'can only read'),

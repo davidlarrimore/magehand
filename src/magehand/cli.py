@@ -1833,6 +1833,7 @@ def psql_rows(way, args, limit, text=None):
                 with contextlib.suppress(BrokenPipeError):
                     proc.stdin.write(text)
                     proc.stdin.close()
+            csv.field_size_limit(2 ** 31 - 1)  # a cell may hold a whole document; the default stops at 128 KB
             reader = csv.reader(proc.stdout)
             header = next(reader, None)
             rows = [[None if cell == null else cell for cell in row] for row in itertools.islice(reader, limit + 1)]
@@ -1873,7 +1874,7 @@ def db_run(way, sql, limit, dev=False):
     """(columns, rows, whether there were more) of one statement, or exit saying why it failed."""
     for attempt in range(3):
         code, header, rows, more, err = psql_rows(way, ['-c', sql], limit)
-        # psql exits 2 when it never connected: nothing ran, so it is safe to ask again (dev may still be starting).
+        # psql exits 2 when it has no connection (dev may still be starting). It only reads, so asking again is safe.
         if code != 2 or attempt == 2 or way['proc'].poll() is not None:
             break
         time.sleep(DB_PAUSE if dev else 1)
