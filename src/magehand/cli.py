@@ -1615,11 +1615,12 @@ DB_INTS = ('smallint', 'integer', 'bigint', 'oid')
 DB_FLOATS = ('real', 'double precision')
 DB_SKIP = "n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_%'"
 DB_NAME_SQL = "case when n.nspname = 'public' then c.relname else n.nspname || '.' || c.relname end"
+# No estimate is NULL, never 0: Postgres has none for a view, nor for a table it has not counted yet.
 DB_TABLES_SQL = f"""select {DB_NAME_SQL} as name,
   case c.relkind when 'v' then 'view' when 'm' then 'materialized view' when 'f' then 'foreign table'
     else 'table' end as kind,
   case when c.relkind in ('v', 'f') then null when c.reltuples >= 0 then c.reltuples::bigint
-    else pg_stat_get_live_tuples(c.oid) end as estimated_rows
+    else nullif(pg_stat_get_live_tuples(c.oid), 0) end as estimated_rows
 from pg_class c join pg_namespace n on n.oid = c.relnamespace
 where c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition and {DB_SKIP} order by 1"""
 DB_DESCRIBE_SQL = f"""select a.attname as column, format_type(a.atttypid, a.atttypmod) as type,
