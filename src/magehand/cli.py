@@ -9,10 +9,12 @@ app's repo), both as the owner, and `magehand pr ready` (a PR marked ready and i
 whoever gh is signed in as.
 
 Private by design: it talks only to GitHub and the private *.lab network,
-never to a public homelab endpoint. Everyday commands assume they can
+never to a public homelab endpoint (`db` goes through the databases' Cloudflare
+tunnels). Everyday commands assume they can
 connect; `magehand setup` checks that once per machine and, if needed, points
 this Mac's *.lab lookups at the homelab's DNS. Its OpenBao role `dev` can
-only read the LiteLLM keys of agent apps (homelab
+only read the LiteLLM keys and bucket keys of agent apps and get read-only,
+one-hour logins to their databases (homelab
 platform/openbao/policies/dev-read.hcl).
 """
 import argparse
@@ -20,6 +22,7 @@ import ast
 import base64
 import colorsys
 import contextlib
+import csv
 import datetime
 import difflib
 import errno
@@ -30,6 +33,7 @@ import hmac
 import http.client
 import http.server
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -1592,6 +1596,445 @@ def cmd_api(a):
                 sys.stdout.buffer.write(b'\n')
             sys.stdout.flush()
     sys.exit(0 if ok else 1)
+
+
+# --- db: read an app's database (homelab platform/db-access, homelab#1486) -------------
+# Three things put together, all from the sign-in magehand already has: OpenBao makes a login that can only read and
+# ends within an hour (homelab#1495), OpenBao keeps the token of the database's Cloudflare tunnel (homelab#1494), and
+# cloudflared opens a port on this machine to it. psql is the client. What refuses a write is Postgres (the login has
+# no right to one), never a reading of the SQL here.
+DB_ROWS = 1000        # rows a query prints unless --limit says otherwise
+DB_WAIT = 120         # seconds to wait for a sleeping dev database
+DB_PAUSE = 5          # seconds between two tries
+DB_GUARD = 90         # seconds a query's psql may take in all; the database stops a statement at 30
+DB_NAMES = {'lab': 'app', 'railway': 'railway'}  # what each host's postgres block calls its database
+DB_TOOLS = {'psql': 'brew install libpq', 'cloudflared': 'brew install cloudflared'}
+DB_BREW = tuple(pathlib.Path(p) for p in ('/opt/homebrew/opt/libpq/bin', '/usr/local/opt/libpq/bin',
+                                          '/opt/homebrew/bin', '/usr/local/bin'))
+DB_INTS = ('smallint', 'integer', 'bigint', 'oid')
+DB_FLOATS = ('real', 'double precision')
+DB_SKIP = "n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_%'"
+DB_NAME_SQL = "case when n.nspname = 'public' then c.relname else n.nspname || '.' || c.relname end"
+DB_TABLES_SQL = f"""select {DB_NAME_SQL} as name,
+  case c.relkind when 'v' then 'view' when 'm' then 'materialized view' when 'f' then 'foreign table'
+    else 'table' end as kind,
+  case when c.relkind in ('v', 'f') then null when c.reltuples >= 0 then c.reltuples::bigint
+    else pg_stat_get_live_tuples(c.oid) end as estimated_rows
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+where c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition and {DB_SKIP} order by 1"""
+DB_DESCRIBE_SQL = f"""select a.attname as column, format_type(a.atttypid, a.atttypmod) as type,
+  not a.attnotnull as nullable, pg_get_expr(d.adbin, d.adrelid) as default,
+  coalesce((select true from pg_index i where i.indrelid = c.oid and i.indisprimary
+    and a.attnum = any(i.indkey)), false) as primary_key
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
+left join pg_attrdef d on d.adrelid = c.oid and d.adnum = a.attnum
+where c.relkind in ('r', 'p', 'v', 'm', 'f') and {DB_SKIP}
+  and {{name}} in ({DB_NAME_SQL}, n.nspname || '.' || c.relname) order by a.attnum"""
+SQL_TOKEN = re.compile(r"""(?P<skip>\s+|--[^\n]*)|(?P<comment>/\*)|(?P<text>
+    \b[eE]'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'|"(?:[^"]|"")*"|(?P<dollar>\$(?:[^\W\d]\w*)?\$).*?(?P=dollar)|\w+)
+    |(?P<end>;)|(?P<other>.)""", re.VERBOSE | re.DOTALL)
+SQL_COMMENT = re.compile(r'/\*|\*/')
+
+
+def one_statement(sql):
+    """`sql` without what follows its one statement (semicolons, comments), or a usage error. psql would run several,
+    printing one result after another, and takes a leading backslash for a command of its own."""
+    at, last, ended = 0, 0, False
+    while at < len(sql):
+        token = SQL_TOKEN.match(sql, at)
+        at = token.end()
+        if token['comment']:  # comments nest in Postgres
+            depth = 1
+            while depth:
+                mark = SQL_COMMENT.search(sql, at)
+                if not mark:
+                    usage('db', 'the SQL has a /* comment that never ends')
+                depth, at = depth + (1 if mark[0] == '/*' else -1), mark.end()
+        elif token['end']:
+            ended = True
+        elif not token['skip']:
+            if ended:
+                usage('db', 'query runs one statement at a time (`magehand db connect` opens psql)')
+            if token['other'] == '\\' and not last:
+                usage('db', "query takes SQL, not psql's backslash commands (`magehand db tables` and "
+                            '`describe NAME` list what is there; `connect` opens psql)')
+            last = at
+    if not last:
+        usage('db', 'query needs a statement: magehand db query "select ..."')
+    return sql[:last]
+
+
+def db_tool(name):
+    """Where `name` is on this machine, or exit saying how to install it."""
+    found = shutil.which(name) or next((str(d / name) for d in DB_BREW if (d / name).is_file()), None)
+    if not found:
+        die(f"{name} is not installed on this machine: " + (
+            "tell the owner (the platform installs it in the agents' VM)" if AGENT_TOKEN else f'`{DB_TOOLS[name]}`'))
+    return found
+
+
+def db_has_postgres(name):
+    """Whether app `name` has a postgres block; None when its app.yaml can't be read."""
+    try:
+        services = load_app(name, repo_root(name))['services']
+    except (SystemExit, PinnedApp, OSError, KeyError, yaml.YAMLError):
+        return None
+    return any((svc or {}).get('type') == 'postgres' for svc in services.values())
+
+
+def db_token():
+    """(an OpenBao token, whether it is this command's own): the owner's session, or for a lab agent one it gets for
+    its dev token, which can read dev databases only and is given back afterwards."""
+    if not AGENT_TOKEN:
+        return valid_token(), False
+    status, body = bao('POST', 'auth/agents/login', body={'role': 'db-dev', 'jwt': api_session_token()[0]})
+    token = ((body or {}).get('auth') or {}).get('client_token')
+    if status != 200 or not token:
+        die(f"OpenBao did not accept the agent's dev token (HTTP {status}): the agent may be out of homelab-agents; "
+            'tell the owner')
+    return token, True
+
+
+def db_wake(name):
+    """Ask a lab app's sleeping dev to start, as opening it in a browser would: its database sleeps with it."""
+    try:
+        api_call(f'https://{name}-dev.{LAB}/', 'GET',
+                 {'User-Agent': 'magehand', 'Authorization': f'Bearer {api_session_token()[0]}'}, None)
+    except OSError:
+        pass  # the database is asked again either way
+
+
+def db_login(token, name, env, railway, wait):
+    """A read-only login OpenBao makes in the database: its lease. A sleeping dev database can't make one, so dev is
+    woken and asked again for `wait` seconds."""
+    deadline, told = time.monotonic() + (wait if env == 'dev' else 0), False
+    while True:
+        status, body = bao('GET', f'database/creds/{env}-{name}-read', token, soft=True)
+        data = (body or {}).get('data') or {}
+        if status == 200 and data.get('username') and data.get('password'):
+            return body
+        if status == 403:
+            die(f"your sign-in may not read {name}'s {env} database: `magehand login` picks up new rights; if it "
+                'stays refused, the owner grants it (homelab platform/db-access/README.md)')
+        if status in (400, 404):
+            die(f'OpenBao has no login for {name}\'s {env} database yet: the platform makes a new one within about '
+                '10 minutes; if it stays that way, tell the owner (homelab platform/db-access/README.md)')
+        if time.monotonic() >= deadline:
+            why = f'HTTP {status}' if status else 'no answer in time'
+            die(f"{name}'s {env} database gave no login ({why}): " + (
+                f'dev is still asleep after {wait}s, or its database is down; open the app and try again '
+                '(or --wait more)' if env == 'dev' else 'it is down or can\'t be reached; nothing was read'))
+        if not told:
+            print(f"magehand: {name}'s dev database is not answering; waking it...", file=sys.stderr)
+            told = True
+        if not railway:  # on Railway the attempt itself wakes it
+            db_wake(name)
+        time.sleep(DB_PAUSE)
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+@contextlib.contextmanager
+def db_tunnel(host, keys, port):
+    """cloudflared holding 127.0.0.1:`port` open to the database behind `host`; gives (process, its log's text)."""
+    env = dict({k: v for k, v in os.environ.items() if not k.startswith('TUNNEL_')},
+               TUNNEL_SERVICE_TOKEN_ID=keys['client_id'], TUNNEL_SERVICE_TOKEN_SECRET=keys['client_secret'])
+    with tempfile.TemporaryFile() as out:
+        # A session of its own: Ctrl+C in psql cancels a query and must not close the tunnel under it.
+        proc = subprocess.Popen([db_tool('cloudflared'), 'access', 'tcp', '--hostname', host,  # nosec B603
+                                 '--url', f'127.0.0.1:{port}'], env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                stderr=out, start_new_session=True)
+
+        def log():
+            return os.pread(out.fileno(), 65536, 0).decode('utf-8', 'replace')
+        try:
+            deadline = time.monotonic() + 5
+            while 'listener' not in log() and time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.05)
+            if proc.poll() is not None:
+                last = (log().strip().splitlines() or ['no message'])[-1]
+                die(f'cloudflared could not open 127.0.0.1:{port}: {last}'
+                    + ('; choose another --port' if 'in use' in last else ''))
+            yield proc, log
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+@contextlib.contextmanager
+def db_open(name, env, wait, port=0):
+    """The way to one database for as long as the block runs: {port, user, password, database, sslmode, until, proc,
+    log}. The login and the tunnel both end with it."""
+    for tool in DB_TOOLS:
+        db_tool(tool)  # before a login is made
+    entry = host_entry(name)
+    if entry.get('problem'):
+        die(f'cannot tell where {name} runs: {entry["problem"]}')
+    railway = entry['host'] == 'railway'
+    token, own = db_token()
+    lease = None
+    try:
+        status, body = bao('GET', f'apps/data/db-access/{env}-{name}', token)
+        if status == 404:
+            die(f'{name} has no postgres block, so no database to read' if db_has_postgres(name) is False else
+                f'{name}\'s {env} database is not open to `magehand db`: the owner adds it (homelab '
+                'platform/db-access/README.md, "Adding a database")')
+        if status != 200:
+            die(f"cannot read the way to {name}'s {env} database (HTTP {status}): `magehand login` and try again")
+        keys = body['data']['data']
+        if not HOSTNAME.match(str(keys.get('hostname'))) or not keys.get('client_id') or not keys.get('client_secret'):
+            die(f"OpenBao's entry for the tunnel to {name}'s {env} database is incomplete: tell the owner")
+        lease = db_login(token, name, env, railway, wait)
+        port = port or free_port()
+        with db_tunnel(keys['hostname'], keys, port) as (proc, log):
+            yield {'port': port, 'user': lease['data']['username'], 'password': lease['data']['password'],
+                   'database': DB_NAMES[entry['host']], 'sslmode': 'require' if railway else 'prefer',
+                   'until': time.time() + int(lease.get('lease_duration') or 3600), 'proc': proc, 'log': log}
+    finally:
+        if lease and lease.get('lease_id'):
+            status, _ = bao('POST', 'sys/leases/revoke', token, {'lease_id': lease['lease_id']}, soft=True)
+            if status not in (200, 204) and not own:
+                print('magehand: the login could not be ended early; it ends by itself within the hour',
+                      file=sys.stderr)
+        if own:  # and every login it asked for
+            bao('POST', 'auth/token/revoke-self', token, {}, soft=True)
+
+
+def psql_env(way):
+    """psql's settings, the password among them, in its environment: never in its arguments. None of the caller's own
+    PG* settings, which could point it at another database."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith('PG')}
+    return dict(env, PGHOST='127.0.0.1', PGPORT=str(way['port']), PGUSER=way['user'], PGPASSWORD=way['password'],
+                PGDATABASE=way['database'], PGSSLMODE=way['sslmode'], PGCONNECT_TIMEOUT='20', PGAPPNAME='magehand')
+
+
+def psql_rows(way, args, limit, text=None):
+    """(exit code, header, up to `limit` rows, whether there were more, stderr) of one psql run printing CSV. NULL is
+    None. It reads no further than the rows it keeps: the rest stay in the database."""
+    null = f'null-{secrets.token_hex(8)}'
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen([db_tool('psql'), '-Xq', '--csv', '-P', f'null={null}', '-v', 'ON_ERROR_STOP=1',  # nosec B603
+                                 '-v', 'VERBOSITY=verbose', '-v', 'FETCH_COUNT=500', *args], env=psql_env(way),
+                                stdin=subprocess.PIPE if text else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=err, encoding='utf-8', errors='replace', start_new_session=True)
+        guard = threading.Timer(DB_GUARD, proc.kill)
+        guard.start()
+        try:
+            if text:
+                with contextlib.suppress(BrokenPipeError):
+                    proc.stdin.write(text)
+                    proc.stdin.close()
+            reader = csv.reader(proc.stdout)
+            header = next(reader, None)
+            rows = [[None if cell == null else cell for cell in row] for row in itertools.islice(reader, limit + 1)]
+            more = len(rows) > limit
+            if more:
+                proc.terminate()
+            code = proc.wait()
+        finally:
+            guard.cancel()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+        return 0 if more else code, header, rows[:limit], more, os.pread(err.fileno(), 65536, 0).decode('utf-8', 'replace')
+
+
+def db_error(text, code, way):
+    """Why a statement failed, in words that say what to do. psql's text never has the password in it."""
+    found = re.search(r'^(?:psql: error: )?(?:.*?: )?(?:ERROR|FATAL):  (?:(\w{5}): )?(.*)', text, re.MULTILINE)
+    state, message = (found[1], found[2]) if found else (None, None)
+    if state in ('25006', '42501'):
+        return f'refused: this login can only read ({message})'
+    if state == '57014':
+        return 'the statement timed out: the database stops one after 30 seconds. Narrow it (a WHERE, a LIMIT)'
+    if code < 0:
+        return f'no answer in {DB_GUARD} seconds; stopped'
+    if state and state[:2] not in ('57', '08', '28'):
+        lines = [line for line in text.splitlines() if line.strip() and not line.startswith(('LOCATION:', 'ERROR:'))]
+        return '\n'.join([f'the database says: {message}'] + lines)
+    if 'bad handshake' in way['log']():
+        return ("the database's tunnel did not let the connection through: its connector is down, or its token was "
+                'just replaced. Try again in a minute; if it stays that way, tell the owner '
+                '(homelab docs/cloudflare.md)')
+    return 'the connection to the database failed' + (f': {message}' if message else '; try again shortly')
+
+
+def db_run(way, sql, limit, dev=False):
+    """(columns, rows, whether there were more) of one statement, or exit saying why it failed."""
+    for attempt in range(3):
+        code, header, rows, more, err = psql_rows(way, ['-c', sql], limit)
+        # psql exits 2 when it never connected: nothing ran, so it is safe to ask again (dev may still be starting).
+        if code != 2 or attempt == 2 or way['proc'].poll() is not None:
+            break
+        time.sleep(DB_PAUSE if dev else 1)
+    if code != 0:
+        die(db_error(err, code, way))
+    for line in err.splitlines():  # a NOTICE or WARNING
+        if not line.startswith('LOCATION:'):
+            print(line, file=sys.stderr)
+    return header or [], rows, more
+
+
+def db_types(way, sql, count):
+    """The columns' types, from Postgres without running the statement; empty when it can't say (EXPLAIN, SHOW)."""
+    code, _, rows, _, _ = psql_rows(way, ['-f', '-'], 5000, text=f'{sql}\n\\gdesc\n')
+    return [row[1] for row in rows] if code == 0 and len(rows) == count else [''] * count
+
+
+def db_value(text, kind):
+    """One cell for --json: a number, boolean or JSON value where the column is one, else its text."""
+    if text is None:
+        return None
+    try:
+        if kind in DB_INTS:
+            return int(text)
+        if kind in DB_FLOATS or kind.startswith('numeric'):
+            number = float(text) if '.' in text or 'e' in text else int(text)
+            exact = isinstance(number, int) or len(text.strip('-').replace('.', '')) <= 15
+            return number if exact else text  # more digits than a JSON number keeps: as text
+        if kind == 'boolean':
+            return text == 't'
+        if kind in ('json', 'jsonb'):
+            return json.loads(text)
+    except ValueError:  # NaN, Infinity
+        pass
+    return text
+
+
+def db_unique(columns):
+    """Column names for JSON objects: a second `id` becomes `id_2`, so no value is lost."""
+    names = []
+    for column in columns:
+        name, n = column, 1
+        while name in names:
+            n += 1
+            name = f'{column}_{n}'
+        names.append(name)
+    return names
+
+
+def db_cell(text):
+    """A cell on one line. Control characters are shown, not sent: the text is whatever an app's users typed, and a
+    terminal would act on it."""
+    if text is None:
+        return 'NULL'
+    return ''.join(c if c.isprintable() else c.encode('unicode_escape').decode() for c in text)
+
+
+def db_print(columns, rows):
+    table = [[db_cell(cell) for cell in row] for row in [columns, *rows]]
+    widths = [max(map(len, column)) for column in zip(*table)]
+    table.insert(1, ['-' * width for width in widths])
+    for row in table:
+        print('  '.join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+
+
+def db_hold(way, name, env, as_json):
+    """Keep the port open for another client until Ctrl+C, or until the login ends."""
+    ends = datetime.datetime.fromtimestamp(way['until']).astimezone()
+    shown = {'host': '127.0.0.1', 'port': way['port'], 'user': way['user'], 'password': way['password'],
+             'database': way['database'], 'sslmode': way['sslmode'], 'ends': ends.isoformat(timespec='seconds')}
+    if as_json:
+        print(json.dumps({'app': name, 'env': env, **shown}), flush=True)
+    else:
+        for key, value in shown.items():
+            print(f'{key + ":":10} {ends:%H:%M} (the login stops working then)' if key == 'ends'
+                  else f'{key + ":":10} {value}')
+        sys.stdout.flush()
+    print(f"magehand: {name}'s {env} database, read-only. Ctrl+C closes it", file=sys.stderr)
+    try:
+        while time.time() < way['until']:
+            if way['proc'].poll() is not None:
+                die('the tunnel closed; run it again')
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print('\nmagehand: closed', file=sys.stderr)
+        return
+    print('magehand: the login has ended; run it again for a new one', file=sys.stderr)
+
+
+def db_psql(way):
+    """psql in this terminal. Ctrl+C there cancels a query, so it is psql's alone until psql ends."""
+    before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        proc = subprocess.Popen([db_tool('psql')], env=psql_env(way),  # nosec B603
+                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        return proc.wait()
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+def cmd_db(a):
+    action, target = a.action, a.target
+    if action == 'query':
+        if target is None:
+            usage('db', 'query needs a statement: magehand db query "select ..."')
+        sql = one_statement(api_body(target, 'db').decode('utf-8', 'replace'))
+    elif action == 'describe':
+        if not target:
+            usage('db', 'describe needs a table or view: magehand db describe NAME (`magehand db tables` lists them)')
+        sql = DB_DESCRIBE_SQL.format(name="'" + target.replace("'", "''") + "'")
+    elif target is not None:
+        usage('db', f'{action} takes no argument ({target!r})')
+    else:
+        sql = DB_TABLES_SQL
+    if a.port is not None and (action != 'connect' or not 0 <= a.port <= 65535):
+        usage('db', '--port is for connect, with a port up to 65535 (or none, for any free one)')
+    if a.limit < 1:
+        usage('db', '--limit is 1 or more')
+    if a.json and action == 'connect' and a.port is None:
+        usage('db', "connect opens psql, which has no --json; `connect --port --json` prints the port and login")
+    if a.prod:
+        agent_refuses('db', 'production (--prod)')
+    name = scoped_app('db', a.app_flag, why="it would read that app's data")
+    if not APP_NAME.fullmatch(name or ''):  # the name becomes a path in OpenBao
+        usage('db', f'{name!r} is not an app name (lowercase letters, digits and -)')
+    env = 'production' if a.prod else 'dev'
+
+    def stop(*_):  # `kill`: end the login and the tunnel first
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, stop)
+    with db_open(name, env, a.wait, a.port or 0) as way:
+        if action == 'connect':
+            if a.port is not None:
+                db_hold(way, name, env, a.json)
+                return
+            print(f"magehand: {name}'s {env} database, read-only, until "
+                  f'{datetime.datetime.fromtimestamp(way["until"]):%H:%M}', file=sys.stderr)
+            if db_psql(way) != 0:
+                sys.exit(1)
+            return
+        # The app's own schema is never cut short: --limit is for a query's rows.
+        columns, rows, more = db_run(way, sql, a.limit if action == 'query' else 5000, dev=not a.prod)
+        types = db_types(way, sql, len(columns)) if a.json and columns else []
+    if action == 'describe' and not rows:
+        die(f"{name}'s {env} database has no table or view {target}: `magehand db tables` lists them")
+    if a.json:
+        names = db_unique(columns)
+        print(json.dumps({'app': name, 'env': env,
+                          'columns': [{'name': n, 'type': t or None} for n, t in zip(names, types)],
+                          'rows': [{n: db_value(c, t) for n, c, t in zip(names, row, types)} for row in rows],
+                          'row_count': len(rows), 'truncated': more}, indent=1))
+    elif columns:
+        db_print(columns, rows)
+        sys.stdout.flush()  # before the count, also when both go to one file
+        print(f'({len(rows)} row{"" if len(rows) == 1 else "s"})', file=sys.stderr)
+    else:
+        print('magehand: done; the statement returns no rows', file=sys.stderr)
+    if action == 'tables' and not rows:
+        print(f"magehand: {name}'s {env} database has no tables yet", file=sys.stderr)
+    if more:
+        print(f'magehand: stopped at {len(rows)} rows; there are more (--limit N prints more)', file=sys.stderr)
 
 
 # --- mcp: call a dev app's MCP server as a lab agent ------------------------------------
@@ -14011,7 +14454,7 @@ def cmd_host(a):
 # The root help groups commands by task, most used first (each line from the
 # command's short help).
 GROUPS = (('start an app', ('new', 'init', 'icon', 'host')),
-          ('learn the platform and check an app', ('guide', 'app', 'status', 'check', 'verify', 'api', 'mcp', 'llm')),
+          ('learn the platform and check an app', ('guide', 'app', 'status', 'check', 'verify', 'api', 'db', 'mcp', 'llm')),
           ('ship an app', ('spec', 'pr', 'release', 'job', 'fetch')),
           ('run an app locally', ('run', 'dev', 'bucket', 'runtime', 'login')),
           ('this machine', ('setup', 'doctor', 'hooks', 'agents', 'upgrade')))
@@ -14020,7 +14463,7 @@ GROUPS = (('start an app', ('new', 'init', 'icon', 'host')),
 PLUMBING = ('update-agents', 'rules', 'skill', 'version', 'help')
 # Commands whose output is the result itself (data, or your own command's output): no `next:` line. Every
 # other command ends its human output with next_line() and puts "next" in its --json.
-NO_NEXT = ('guide', 'run', 'bucket', 'runtime', 'login', 'api', 'mcp', 'skill', 'version', 'help')
+NO_NEXT = ('guide', 'run', 'bucket', 'runtime', 'login', 'api', 'db', 'mcp', 'skill', 'version', 'help')
 SHORT = {}
 
 
@@ -14507,6 +14950,37 @@ def build_parser():
     p.add_argument('-H', '--header', action='append', metavar='"NAME: VALUE"', help='an extra header (repeatable)')
     p.add_argument('--wait', type=int, default=120, metavar='SECONDS',
                    help='how long to wait for a sleeping dev app (default: %(default)s)')
+    json_option(p)
+    p = command('db', cmd_db, "read the app's database on dev or production, read-only",
+                "read the app's postgres block on dev (or --prod production): run a query, list its tables,\n"
+                "open psql or a port for another client. It can't write",
+                'Uses your sign-in (`magehand login`): OpenBao makes a login that can only read and ends within\n'
+                'the hour, and the connection goes through Cloudflare. Both are closed when the command ends. It\n'
+                'is the same for a lab app and a Railway app. It needs the home network (or its VPN).\n'
+                'A sleeping dev is woken first. The database stops a statement after 30 seconds. Needs psql and\n'
+                'cloudflared (brew install libpq cloudflared).\n\n'
+                'Results go to stdout, everything else to stderr; exit 1 on any failure, a refused write\n'
+                'included. A lab agent reads dev only. Production is real people\'s data: --prod only when the\n'
+                'owner asks for it.\n\n'
+                'examples:\n  magehand db tables                          tables and views, with estimated rows\n'
+                '  magehand db describe waitlist               its columns\n'
+                '  magehand db query "select * from waitlist_summary"\n'
+                '  magehand db query @report.sql --json        from a file (@- for stdin)\n'
+                '  magehand db query -a career-scout "select count(*) from jobs" --prod\n'
+                '  magehand db connect                         psql\n'
+                '  magehand db connect --port                  a port and login for TablePlus, until Ctrl+C')
+    p.add_argument('action', choices=('query', 'tables', 'describe', 'connect'),
+                   metavar='query|tables|describe|connect', help='what to do (see the examples)')
+    p.add_argument('target', nargs='?', metavar='SQL|NAME',
+                   help='with query: one statement, @FILE or @- for stdin; with describe: a table or view')
+    app_option(p, positional=False)
+    p.add_argument('--prod', action='store_true', help='read production (default: dev)')
+    p.add_argument('--limit', type=int, default=DB_ROWS, metavar='N',
+                   help='with query: stop after N rows (default: %(default)s)')
+    p.add_argument('--port', type=int, nargs='?', const=0, default=None, metavar='N',
+                   help='with connect: hold local port N (default: a free one) open for another client')
+    p.add_argument('--wait', type=int, default=DB_WAIT, metavar='SECONDS',
+                   help='how long to wait for a sleeping dev database (default: %(default)s)')
     json_option(p)
     p = command('mcp', cmd_mcp, "list or call a dev app's MCP tools, as a lab agent",
                 "list or call the tools of the app's dev MCP server (`magehand guide mcp`) on the official MCP\n"
