@@ -15,6 +15,12 @@
   once `live`; the lab's token goes to dev only). And one more: `magehand bucket` talks to the S3 endpoint the platform
   hands the app for *its own* bucket (R2 for dev and prod, the local
   Garage for `--env local`), because that is where the app's data is.
+  `magehand db` runs the machine's own `cloudflared` and `psql`: the first
+  opens a local port to the app's database through its Cloudflare tunnel
+  (`db-APP[-dev].davidlarrimore.com`), the second reads it with a login
+  OpenBao makes for that one command (homelab#1486). The login can only read,
+  because Postgres gives it no right to write; magehand never judges the SQL
+  for that. Both end with the command. A lab agent gets dev only.
   On a laptop nothing is installed for coding agents machine-wide
   (homelab#1422 step 5): `setup`, `upgrade` (only when it installs a new
   version, or the approvals were written by another one), `skill --install`
@@ -115,9 +121,11 @@
 - Secrets never touch argv (`-e NAME` for docker; the token goes to the
   Keychain on stdin, `security -i`) and never touch disk, except the token's
   0600 file off macOS, where the standard library has no credential store.
-  The one secret magehand prints is the 1-hour app-API access token, on an
-  explicit `magehand api token` (like `gh auth token`); never the refresh
-  token or the OpenBao token.
+  The only secrets magehand prints are the 1-hour app-API access token, on an
+  explicit `magehand api token` (like `gh auth token`), and on an explicit
+  `magehand db connect --port` that session's own database login, which can
+  only read and ends with the command; never the refresh token, the OpenBao
+  token or a tunnel's token.
 - `check` rules: each is a mistake an app can make about the platform, with a
   guide section to point at (`see`) and a unit test. Errors only for what
   certainly breaks; anything heuristic is a warning. When the platform changes

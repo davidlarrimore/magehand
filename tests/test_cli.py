@@ -5,6 +5,7 @@ import contextlib
 import datetime
 import errno
 import fcntl
+import functools
 import http.client
 import http.server
 import io
@@ -14,6 +15,7 @@ import pathlib
 import re
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -13923,3 +13925,331 @@ class Init(unittest.TestCase):
                 mock.patch.object(magehand, 'plugin_skills', lambda *a: self.fail('read a plugin')):
             result = magehand.sync_agents(top, write=True, quiet=True)
         self.assertEqual((result['kind'], result['problems']), ('basic', []))
+
+
+FAKE_TOOL = """import json, os, pathlib, sys, time
+here = pathlib.Path({folder!r})
+name = sys.argv.pop(1)
+seen = {{k: v for k, v in os.environ.items() if k.startswith(('PG', 'TUNNEL_'))}}
+with (here / 'ran.jsonl').open('a') as log:
+    log.write(json.dumps([name, sys.argv[1:], seen]) + chr(10))
+if name == 'cloudflared':
+    print((here / 'tunnel').read_text(), flush=True)
+    if 'listener' not in (here / 'tunnel').read_text():
+        sys.exit(1)
+    time.sleep(60)
+replies = json.loads((here / 'replies').read_text())
+reply = replies['types' if '-f' in sys.argv else 'run']
+if isinstance(reply, list):
+    count = here / 'count'
+    n = int(count.read_text()) if count.exists() else 0
+    count.write_text(str(n + 1))
+    reply = reply[n]
+null = next((a[5:] for a in sys.argv if a.startswith('null=')), '')
+sys.stderr.write(reply.get('err', ''))
+sys.stdout.write(reply.get('out', '').replace('<null>', null))
+sys.exit(reply.get('code', 0))
+"""
+
+
+class Db(unittest.TestCase):
+    """magehand db: a login and a tunnel for one command, psql's answer as a table or JSON, failures named."""
+
+    KEYS = {'client_id': 'id.access', 'client_secret': 'tunnel-secret', 'hostname': 'db-demo-dev.example.com'}
+    LEASE = {'lease_id': 'database/creds/dev-demo-read/abc', 'lease_duration': 3600,
+             'data': {'username': 'v-read-1', 'password': 'db-secret'}}
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        (self.tmp / 'tool.py').write_text(FAKE_TOOL.format(folder=str(self.tmp)))
+        for name in ('psql', 'cloudflared'):
+            tool = self.tmp / name
+            tool.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(self.tmp / "tool.py"))} {name} "$@"\n')
+            tool.chmod(0o755)
+        (self.tmp / 'tunnel').write_text('INF Start Websocket listener host=127.0.0.1')
+        self.psql({'out': 'id,name\n1,ann\n2,<null>\n'})
+        self.asked, self.replies, self.waits = [], {}, []
+        for name, value in (('bao', self.bao), ('valid_token', lambda: 'owner-token'), ('AGENT_TOKEN', None),
+                            ('app_checkout', lambda root=None: None), ('current_app', lambda root=None: 'demo'),
+                            ('api_session_token', lambda *a, **k: ('app-token', 3000)),
+                            ('api_call', self.api_call), ('DB_PAUSE', 0),
+                            ('repo_root', lambda name: None)):
+            self.patch(magehand, name, value)
+        self.patch(os, 'environ', dict(os.environ, PATH=str(self.tmp), PGHOST='elsewhere', PGHOSTADDR='192.0.2.1'))
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+
+    def patch(self, where, name, value):
+        patch = mock.patch.object(where, name, value)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def psql(self, run, types=None):
+        (self.tmp / 'replies').write_text(json.dumps({'run': run, 'types': types or {'code': 3}}))
+
+    def bao(self, method, path, token=None, body=None, soft=False):
+        self.asked.append((method, path, token, body))
+        reply = self.replies.get(path)
+        if isinstance(reply, list):
+            return reply.pop(0)
+        if reply:
+            return reply
+        if path.startswith('apps/data/db-access/'):
+            return 200, {'data': {'data': self.KEYS}}
+        return (200, self.LEASE) if path.startswith('database/creds/') else (204, {})
+
+    def api_call(self, url, method, headers, body):
+        self.waits.append((url, method))
+        return 200, {}, b''
+
+    def ran(self, tool):
+        log = self.tmp / 'ran.jsonl'
+        lines = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return [(args, env) for name, args, env in lines if name == tool]
+
+    run_main = AppApi.run_main
+
+    def fails(self, *argv, code=1):
+        got, out, err = self.run_main('db', *argv)
+        self.assertEqual((got, out), (code, ''), err)
+        self.assertNotIn('secret', err)
+        return err
+
+    def test_a_query_prints_a_table_and_closes_what_it_opened(self):
+        code, out, err = self.run_main('db', 'query', 'select * from people;')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, 'id  name\n--  ----\n1   ann\n2   NULL\n')
+        self.assertIn('(2 rows)', err)
+        self.assertEqual([(m, p, t) for m, p, t, _ in self.asked],
+                         [('GET', 'apps/data/db-access/dev-demo', 'owner-token'),
+                          ('GET', 'database/creds/dev-demo-read', 'owner-token'),
+                          ('POST', 'sys/leases/revoke', 'owner-token')])
+        self.assertEqual(self.asked[-1][3], {'lease_id': self.LEASE['lease_id']})
+        (args, env), = self.ran('psql')
+        self.assertEqual(args[-2:], ['-c', 'select * from people'])
+        self.assertEqual((env['PGHOST'], env['PGUSER'], env['PGDATABASE'], env['PGPASSWORD']),
+                         ('127.0.0.1', 'v-read-1', 'app', 'db-secret'))
+        self.assertNotIn('PGHOSTADDR', env)  # the caller's own settings can't point it elsewhere
+        (tunnel, keys), = self.ran('cloudflared')
+        self.assertIn(self.KEYS['hostname'], tunnel)
+        self.assertEqual(keys['TUNNEL_SERVICE_TOKEN_SECRET'], 'tunnel-secret')
+        self.assertNotIn('secret', ' '.join(args + tunnel) + out + err)
+
+    def test_production_reads_productions_own_and_is_never_woken(self):
+        self.replies['database/creds/production-demo-read'] = (500, None)
+        err = self.fails('query', 'select 1', '--prod')
+        self.assertIn("demo's production database gave no login (HTTP 500)", err)
+        self.assertEqual(self.waits, [])
+        self.assertEqual([p for _, p, _, _ in self.asked],
+                         ['apps/data/db-access/production-demo', 'database/creds/production-demo-read'])
+
+    def test_a_railway_apps_database_and_tls(self):
+        self.patch(magehand, 'host_entry', lambda name: dict(LAB_ENTRY, host='railway', listed=True))
+        self.replies['database/creds/dev-demo-read'] = [(500, None), (0, None), (200, self.LEASE)]
+        code, _, err = self.run_main('db', 'query', 'select 1')
+        self.assertEqual(code, 0, err)
+        self.assertEqual((err.count('waking it'), self.waits), (1, []))  # the attempt itself wakes Railway's
+        env = self.ran('psql')[0][1]
+        self.assertEqual((env['PGDATABASE'], env['PGSSLMODE']), ('railway', 'require'))
+
+    def test_a_sleeping_lab_dev_is_opened_like_a_browser_would(self):
+        self.replies['database/creds/dev-demo-read'] = [(500, None), (200, self.LEASE)]
+        code, _, err = self.run_main('db', 'query', 'select 1')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.waits, [('https://demo-dev.lab.davidlarrimore.com/', 'GET')])
+
+    def test_a_dev_that_stays_asleep_says_so(self):
+        self.replies['database/creds/dev-demo-read'] = (500, None)
+        self.assertIn('dev is still asleep after 0s', self.fails('query', 'select 1', '--wait', '0'))
+
+    def test_json_has_types_nulls_and_every_column(self):
+        self.psql({'out': 'n,n,ok,doc,big,x\n1,2.50,t,"{""a"": 1}",0.12345678901234567,NaN\n<null>,<null>,f,,1,1.5\n'},
+                  {'out': 'Column,Type\nn,integer\nn,"numeric(6,2)"\nok,boolean\ndoc,text\nbig,numeric\nx,real\n'})
+        code, out, err = self.run_main('db', 'query', 'select 1', '--json')
+        self.assertEqual(code, 0, err)
+        got = json.loads(out)
+        self.assertEqual(got['rows'], [
+            {'n': 1, 'n_2': 2.5, 'ok': True, 'doc': '{"a": 1}', 'big': 0.12345678901234567, 'x': 'NaN'},
+            {'n': None, 'n_2': None, 'ok': False, 'doc': '', 'big': 1, 'x': 1.5}])
+        self.assertEqual((got['app'], got['env'], got['row_count'], got['truncated']), ('demo', 'dev', 2, False))
+        self.assertEqual(got['columns'][1], {'name': 'n_2', 'type': 'numeric(6,2)'})
+
+    def test_json_numbers_are_numbers_all_down_a_column(self):
+        for kind in ('double precision', 'real', 'numeric', 'numeric(30,20)'):
+            self.assertEqual([magehand.db_value(v, kind) for v in ('0.3333333333333333', '2.5', '1e-07', '-3', '12345678901234567890')],
+                             [0.3333333333333333, 2.5, 1e-07, -3, 12345678901234567890])
+            self.assertEqual([magehand.db_value(v, kind) for v in ('NaN', '-Infinity', 'Infinity')],
+                             ['NaN', '-Infinity', 'Infinity'])
+
+    def test_a_single_column_keeps_its_empty_texts(self):
+        self.psql({'out': 'email\n\nb@x\n<null>\n'}, {'out': 'Column,Type\nemail,text\n'})
+        self.assertEqual(self.run_main('db', 'query', 'select email')[1], 'email\n-----\n\nb@x\nNULL\n')
+        got = json.loads(self.run_main('db', 'query', 'select email', '--json')[1])
+        self.assertEqual(got['rows'], [{'email': ''}, {'email': 'b@x'}, {'email': None}])
+
+    def test_a_carriage_return_stays_one(self):
+        self.psql({'out': 'v\n"a\r\nb\rc"\n'})
+        self.assertIn('a\\r\\nb\\rc', self.run_main('db', 'query', 'select v')[1])
+
+    def test_json_without_types_keeps_the_text(self):
+        self.psql({'out': 'QUERY PLAN\nResult\n'})
+        got = json.loads(self.run_main('db', 'query', 'explain select 1', '--json')[1])
+        self.assertEqual((got['rows'], got['columns'][0]['type']), ([{'QUERY PLAN': 'Result'}], None))
+
+    def test_it_stops_at_the_limit_and_says_so(self):
+        self.psql({'out': 'n\n' + '\n'.join(map(str, range(5000))) + '\n'})
+        code, out, err = self.run_main('db', 'query', 'select n')
+        self.assertEqual((code, len(out.splitlines())), (0, 1002))
+        self.assertIn('stopped at 1000 rows', err)
+        code, out, err = self.run_main('db', 'query', 'select n', '--limit', '2', '--json')
+        self.assertEqual((code, json.loads(out)['truncated'], json.loads(out)['row_count']), (0, True, 2))
+        self.psql({'out': 'n\n1\n2\n'})
+        self.assertNotIn('stopped', self.run_main('db', 'query', 'select n', '--limit', '2')[2])
+
+    def test_a_cell_can_hold_a_whole_document(self):
+        self.psql({'out': 'doc\n' + 'x' * 300000 + '\n'})
+        self.assertIn('x' * 300000, self.run_main('db', 'query', 'select doc')[1])
+
+    def test_failures_are_named(self):
+        for text, words in (
+                ('ERROR:  25006: cannot execute DELETE in a read-only transaction\nLOCATION:  x\n', 'can only read'),
+                ('ERROR:  42501: permission denied for schema public\n', 'can only read'),
+                ('ERROR:  57014: canceling statement due to statement timeout\n', 'after 30 seconds'),
+                ('ERROR:  42P01: relation "nope" does not exist\nLINE 1: select\n        ^\nLOCATION:  y\n',
+                 'relation "nope" does not exist\nLINE 1: select'),
+                ('FATAL:  57P01: terminating connection due to administrator command\n', 'connection')):
+            self.psql({'err': text, 'code': 1})
+            err = self.fails('query', 'delete from people')
+            self.assertIn(words, err)
+            self.assertNotIn('LOCATION', err)
+            self.assertEqual(self.asked[-1][1], 'sys/leases/revoke')  # closed on a failure too
+
+    def test_a_failure_after_some_rows_prints_none_of_them(self):
+        self.psql({'out': 'n\n1\n', 'err': 'ERROR:  57014: canceling statement\n', 'code': 1})
+        self.assertIn('timed out', self.fails('query', 'select n'))
+
+    def test_a_connection_that_never_opened_is_tried_again(self):
+        refused = {'err': 'psql: error: connection to server failed: server closed the connection\n', 'code': 2}
+        self.psql([refused, {'out': 'n\n1\n'}])
+        self.assertEqual(self.run_main('db', 'query', 'select n')[0], 0)
+        (self.tmp / 'count').unlink()
+        (self.tmp / 'tunnel').write_text('INF Start Websocket listener\nERR error="websocket: bad handshake"')
+        self.psql(refused)
+        self.assertIn('its connector is down', self.fails('query', 'select n'))
+
+    def test_a_tunnel_that_cannot_open_says_why(self):
+        (self.tmp / 'tunnel').write_text('ERR listen tcp 127.0.0.1:9: bind: address already in use')
+        err = self.fails('connect', '--port', '9')
+        self.assertIn('address already in use; choose another --port', err)
+        self.assertEqual(self.asked[-1][1], 'sys/leases/revoke')
+
+    def test_what_openbao_refuses_is_named(self):
+        way, creds = 'apps/data/db-access/dev-demo', 'database/creds/dev-demo-read'
+        for path, status, services, words in (
+                (way, 404, {'ai': {'type': 'llm'}}, 'demo has no postgres block'),
+                (way, 404, {'db': {'type': 'postgres'}}, 'the owner adds it'),
+                (way, 403, {}, '`magehand login`'), (creds, 403, {}, 'may not read'), (creds, 400, {}, 'no login for')):
+            self.replies = {path: (status, None)}
+            with mock.patch.object(magehand, 'load_app', lambda *a, services=services: {'services': services}):
+                self.assertIn(words, self.fails('tables'))
+        self.assertEqual(self.ran('cloudflared'), [])
+
+    def test_signed_out_says_to_sign_in(self):
+        def signed_out():
+            magehand.die('not signed in, or the token expired: run `magehand login`')
+        self.patch(magehand, 'valid_token', signed_out)
+        self.assertIn('run `magehand login`', self.fails('tables'))
+
+    def test_a_missing_tool_says_how_to_install_it_before_a_login_is_made(self):
+        self.patch(magehand, 'DB_BREW', ())
+        (self.tmp / 'cloudflared').unlink()
+        self.assertIn('brew install cloudflared', self.fails('tables'))
+        self.assertEqual(self.asked, [])
+
+    def test_an_agent_signs_in_as_itself_for_dev_only(self):
+        self.patch(magehand, 'AGENT_TOKEN', '/run/agent.json')
+        self.replies['auth/agents/login'] = (200, {'auth': {'client_token': 'agent-bao'}})
+        code, _, err = self.run_main('db', 'query', 'select 1')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.asked[0], ('POST', 'auth/agents/login', None, {'role': 'db-dev', 'jwt': 'app-token'}))
+        self.assertEqual({t for _, _, t, _ in self.asked[1:]}, {'agent-bao'})
+        self.assertEqual(self.asked[-1][1], 'auth/token/revoke-self')
+        self.asked.clear()
+        self.assertIn("the owner's", self.fails('tables', '--prod'))
+        self.assertEqual(self.asked, [])
+        self.replies['auth/agents/login'] = (400, None)
+        self.assertIn('tell the owner', self.fails('tables'))
+
+    def test_tables_and_describe(self):
+        self.psql({'out': 'name,kind,estimated_rows\nwaitlist,table,3\n'})
+        self.assertIn('waitlist  table  3', self.run_main('db', 'tables')[1])
+        self.psql({'out': 'column,type\nid,integer\n'})
+        self.assertEqual(self.run_main('db', 'describe', "o'dd")[0], 0)
+        self.assertIn("'o''dd' in (", self.ran('psql')[-1][0][-1])
+        self.psql({'out': 'column,type\n'})
+        self.assertIn('has no table or view nope', self.fails('describe', 'nope'))
+        self.psql({'out': 'name,kind,estimated_rows\n'})
+        self.assertIn('has no tables yet', self.run_main('db', 'tables')[2])
+
+    def test_what_users_typed_never_reaches_the_terminal_raw(self):
+        self.assertEqual(magehand.db_cell('a\x1b[31mb\nc'), 'a\\x1b[31mb\\nc')
+        self.assertEqual(magehand.db_cell('caf\u00e9'), 'caf\u00e9')
+
+    def test_one_statement(self):
+        for sql, kept in (('select 1;', 'select 1'), (' select 1 ; -- done; really\n', ' select 1'),
+                          ("select ';', E'\\';', \";\", $a$;$a$ /* ; /* ; */ */;",
+                           "select ';', E'\\';', \";\", $a$;$a$"),
+                          ("select 'a\\' ;", "select 'a\\'"), ('select a[1:2], b::int', 'select a[1:2], b::int')):
+            self.assertEqual(magehand.one_statement(sql), kept)
+
+    def test_usage(self):
+        for argv, words in ((['query'], 'needs a statement'), (['query', ' ; -- x'], 'needs a statement'),
+                            (['query', 'select 1; select 2'], 'one statement'), (['query', '\\! ls'], 'backslash'),
+                            (['query', 'select 1 /* x'], 'never ends'), (['describe'], 'needs a table'),
+                            (['query', '/* x */ COPY people to stdout'], 'not COPY'),
+                            (['tables', 'x'], 'takes no argument'), (['tables', '--port'], '--port is for connect'),
+                            (['query', 'select 1', '--limit', '0'], '1 or more'),
+                            (['tables', '-a', '../x'], 'not an app name'), (['connect', '--json'], 'no --json')):
+            self.assertIn(words, self.fails(*argv, code=2))
+        self.assertEqual(self.asked, [])
+
+    def test_connect_holds_a_port_until_ctrl_c(self):
+        def ctrl_c(_seconds):
+            raise KeyboardInterrupt
+        self.patch(magehand, 'db_hold', functools.partial(self.hold, magehand.db_hold, ctrl_c))
+        code, out, err = self.run_main('db', 'connect', '--port', '--json')
+        self.assertEqual(code, 0, err)
+        got = json.loads(out)
+        self.assertEqual((got['host'], got['user'], got['password'], got['database']),
+                         ('127.0.0.1', 'v-read-1', 'db-secret', 'app'))
+        self.assertIn(f"127.0.0.1:{got['port']}", self.ran('cloudflared')[0][0])
+        self.assertIn('closed', err)
+        self.assertEqual(self.asked[-1][1], 'sys/leases/revoke')
+
+    @staticmethod
+    def hold(real, sleep, *args):
+        with mock.patch.object(magehand.time, 'sleep', sleep):
+            real(*args)
+
+    def test_closing_the_terminal_or_a_kill_ends_the_login_and_the_tunnel(self):
+        for number in (signal.SIGHUP, signal.SIGTERM):
+            self.asked.clear()
+            hold = functools.partial(self.hold, magehand.db_hold, lambda _s, n=number: signal.raise_signal(n))
+            with mock.patch.object(magehand, 'db_hold', hold):
+                self.assertEqual(self.run_main('db', 'connect', '--port')[0], 128 + number)
+            self.assertEqual(self.asked[-1][1], 'sys/leases/revoke')
+
+    def test_an_agent_is_never_sent_to_a_sign_in_it_cannot_use(self):
+        self.patch(magehand, 'AGENT_TOKEN', '/run/agent.json')
+        for path in ('apps/data/db-access/dev-demo', 'database/creds/dev-demo-read'):
+            self.replies = {'auth/agents/login': (200, {'auth': {'client_token': 'agent-bao'}}), path: (403, None)}
+            err = self.fails('tables')
+            self.assertIn('tell the owner', err)
+            self.assertNotIn('magehand login', err)
+
+    def test_connect_opens_psql_on_the_same_login(self):
+        self.psql({'code': 0})
+        self.assertEqual(self.run_main('db', 'connect')[0], 0)
+        (args, env), = self.ran('psql')
+        self.assertEqual((args, env['PGUSER']), ([], 'v-read-1'))
