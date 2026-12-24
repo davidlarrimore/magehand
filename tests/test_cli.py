@@ -5195,6 +5195,13 @@ class SpecCommand(unittest.TestCase):
         return {'user': {'login': who}, 'body': f'{magehand.SPEC_REPLY_MARK}{asked} -->\n{head}\n\n| R1 | `ok` |',
                 'html_url': self.URL + '#c'}
 
+    def test_an_unreadable_bot_name_posts_nothing(self):
+        with mock.patch.object(magehand, 'BOT_NAME', []), \
+                mock.patch.object(magehand, 'gh_probe', return_value=(1, '', 'HTTP 502')):
+            code, _, calls = self.run_spec('check', [])
+        self.assertIn("the name of OpenClaw's bot (HTTP 502)", str(code))
+        self.assertFalse([c for c in calls if '-f' in c])
+
     def test_check_posts_one_command_and_prints_the_answer_to_it(self):
         code, out, calls = self.run_spec('check', [([], None), ([self.answer(asked=1), self.answer(who='someone'),
                                                                 self.answer()], None)])
