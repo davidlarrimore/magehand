@@ -13140,8 +13140,8 @@ def cmd_pr(a):
             finish(False, f'could not mark it ready: {err or "gh failed"}', f'`magehand pr ready {number}` again')
         changed.append('marked ready for review')
         if repo.split('/', 1)[0].lower() == OWNER.lower() and not NAMES_ISSUE.search(pr.get('body') or ''):
-            note = (f'its description names no issue, so it reports in a Slack thread of its own. If it is part of one, add '
-                    f'`Part of #N` now (another repo\'s: `Part of {OWNER}/REPO#N`; `gh pr edit {number} --body-file FILE`)')
+            note = ("its description names no issue, so its reports can't join that issue's Slack thread. If it is "
+                    f'part of one, add `Part of #N` now (another repo\'s: `Part of {OWNER}/REPO#N`; `gh pr edit {number} --body-file FILE`)')
     if own:
         finish(True, None if changed else "already ready; OpenClaw's own PR, so no review is requested",
                'the owner reviews and merges it (OpenClaw does not review its own PRs)')
@@ -14695,7 +14695,8 @@ def build_parser():
                 "marks a draft ready, requests OpenClaw's bot and reads the PR back: if the request did not stick it\n"
                 'says why (the bot is not a collaborator, can only read, or has not accepted yet) and exits 1.\n'
                 "On OpenClaw's own PRs it requests nobody: the owner reviews those. Open the PR with\n"
-                '`gh pr create --draft`; after a push to a reviewed PR, run it again.\n\n'
+                '`gh pr create --draft`; after a push to a reviewed PR, run it again. A PR of the lab\'s that names no\n'
+                'issue (`Closes #N`, `Part of #N`) is readied with a note saying so (`note` with --json).\n\n'
                 '`pr answer` lists the findings of OpenClaw\'s latest review, or answers finding K with a PR comment:\n'
                 'fix a finding, or answer it (which of the review\'s conditions it fails and the fact that shows it,\n'
                 'or the issue it is parked in). Then `pr ready` again: OpenClaw judges the answers on the same head,\n'
