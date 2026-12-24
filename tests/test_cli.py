@@ -5721,7 +5721,8 @@ class PrWatch(unittest.TestCase):
         self.assertIn('`not_met`', what)
         self.assertIn('magehand spec verify 12', step)
         self.assertEqual(self.step(said((H, 'spec_defect')))[0], 'findings')
-        self.assertEqual(self.step(said((H, 'not_met'), author='homelab-builder', body='Fixes #5'))[0], 'findings')
+        for builder in ('app/dkl-agent-obiwan', 'homelab-builder'):   # its App, as gh names it, and its old account
+            self.assertEqual(self.step(said((H, 'not_met'), author=builder, body='Fixes #5'))[0], 'findings')
         # homelab#742's review: a verdict names the issues it judged; a description closing another one needs a new one.
         self.assertIsNone(self.step(said((H, 'not_met'), body='Closes #5, closes #6'))[0])
         for name, pr in (('met', said((H, 'met'))), ('met after a not_met', said((H, 'not_met'), (H, 'met'))),
@@ -5799,8 +5800,9 @@ class PrWatch(unittest.TestCase):
         self.assertIn('checks still running', self.step(running, memory)[1])
         self.assertNotIn('approved', memory)  # the stall clock starts only once the checks are done
         # The builder's PR without the line is its findings, never "the owner decides the merge".
-        got, what, step = self.step(self.pr(review=[('COMMENTED', H)], author='homelab-builder'))
-        self.assertEqual(got, 'findings', what)
+        for builder in ('app/dkl-agent-obiwan', 'homelab-builder'):
+            got, what, step = self.step(self.pr(review=[('COMMENTED', H)], author=builder))
+            self.assertEqual(got, 'findings', what)
 
     def test_live_test_holds_the_owners_homelab_pr_that_changes_openclaws_runtime(self):
         H, url = self.HEAD, 'https://github.com/davidlarrimore/homelab/pull/12'

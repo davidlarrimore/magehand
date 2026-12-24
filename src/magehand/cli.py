@@ -13145,7 +13145,8 @@ WATCH_FIELDS = PR_FIELDS + ',reviews,assignees,labels,files,comments'
 # The Requirements Owner's verdict on a head (homelab#742): OpenClaw's comment carries this mark, and a PR that closes
 # an issue merges only once its head's latest verdict is `met`.
 VERDICT_MARK = re.compile(r'<!-- spec-verdict sha=([0-9a-f]{40}) issues=([0-9,]+) decision=([a-z_]+) -->')
-GATED_AUTHORS = (OWNER.lower(), 'homelab-builder')  # whose PRs the gate holds: the owner's and the builder's
+# Whose PRs the gate holds: the owner's and the builder's (its App, as gh names one, and the account it had before).
+GATED_AUTHORS = (OWNER.lower(), 'app/dkl-agent-obiwan', 'homelab-builder')
 CLOSING = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+#(\d+)\b', re.IGNORECASE)  # homelab's CLOSES
 
 
