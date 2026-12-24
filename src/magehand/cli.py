@@ -13044,7 +13044,7 @@ def cmd_pr(a):
             + (' (open one with `gh pr create --draft`, or pass its number)' if 'no pull requests found' in err
                else ' (`gh auth status`; is the PR in this repo?)'))
     number, repo, head = pr['number'], '/'.join(pr['url'].split('/')[3:5]), pr.get('headRefOid')
-    changed = []
+    changed, note = [], None
 
     def finish(ok, why, step, recorded=None, extra=None):
         """The result: what changed, why it stopped (if it did) and the next step; exit 1 unless ok."""
@@ -13053,10 +13053,12 @@ def cmd_pr(a):
                               # null when the review requests weren't read (`pr answer`: ANSWER_FIELDS), never false
                               'requested': recorded if recorded is not None else
                               requested(pr) if 'reviewRequests' in pr else None, 'why': why, 'next': step,
-                              **(extra or {})}))
+                              **({'note': note} if note else {}), **(extra or {})}))
         else:
             print(f'PR #{number}: ' + '; '.join(changed + ([why] if why else [])) if changed or why else
                   f'PR #{number}: nothing to do')
+            if note:
+                print(f'note: {note}')
             print(next_line(step))
         sys.exit(0 if ok else 1)
 
@@ -13137,6 +13139,9 @@ def cmd_pr(a):
         if code != 0:
             finish(False, f'could not mark it ready: {err or "gh failed"}', f'`magehand pr ready {number}` again')
         changed.append('marked ready for review')
+        if repo.split('/', 1)[0].lower() == OWNER.lower() and not NAMES_ISSUE.search(pr.get('body') or ''):
+            note = (f'its description names no issue, so it reports in a Slack thread of its own. If it is part of one, add '
+                    f'`Part of #N` now (another repo\'s: `Part of {OWNER}/REPO#N`; `gh pr edit {number} --body-file FILE`)')
     if own:
         finish(True, None if changed else "already ready; OpenClaw's own PR, so no review is requested",
                'the owner reviews and merges it (OpenClaw does not review its own PRs)')
@@ -13160,6 +13165,12 @@ VERDICT_MARK = re.compile(r'<!-- spec-verdict sha=([0-9a-f]{40}) issues=([0-9,]+
 # Whose PRs the gate holds: the owner's and the builder's (its App, as gh names one, and the account it had before).
 GATED_AUTHORS = (OWNER.lower(), 'app/dkl-agent-obiwan', 'homelab-builder')
 CLOSING = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+#(\d+)\b', re.IGNORECASE)  # homelab's CLOSES
+
+
+# A PR that closes an issue or is part of one reports in that issue's thread (homelab#1613): homelab's own reading of it
+# (allspark's homelab_posts.issues_of), a number, a link or an address.
+NAMES_ISSUE = re.compile(rf'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part of):?\s+\[?(?:(?:(?:{re.escape(OWNER)}/)?[\w.-]+)?#[0-9]'
+                         rf'|https://github\.com/{re.escape(OWNER)}/[\w.-]+/(?:issues|pull)/[0-9])', re.IGNORECASE)
 
 
 def gated_issues(pr):
