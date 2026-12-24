@@ -12416,7 +12416,7 @@ class ProductionRuleset(unittest.TestCase):
         {'actor_id': magehand.BOT_ID, 'actor_type': 'User', 'bypass_mode': 'always'}])
 
     def test_problems(self):
-        self.assertEqual(magehand.production_ruleset_problems(self.GOOD, magehand.BOT_ID), [])
+        self.assertEqual(magehand.production_ruleset_problems(self.GOOD), [])
         cases = ((dict(self.GOOD, enforcement='evaluate'), 'enforcement'),
                  (dict(self.GOOD, conditions={'ref_name': {'include': ['~DEFAULT_BRANCH']}}), 'production branch'),
                  (dict(self.GOOD, rules=[{'type': 'deletion'}]), 'creation, update'),
@@ -12424,9 +12424,9 @@ class ProductionRuleset(unittest.TestCase):
                      {'actor_id': 4, 'actor_type': 'RepositoryRole'}]), 'lets others'),
                  (dict(self.GOOD, bypass_actors=magehand.PRODUCTION_RULESET['bypass_actors']), 'not on its bypass'))
         for ruleset, why in cases:
-            self.assertIn(why, '; '.join(magehand.production_ruleset_problems(ruleset, magehand.BOT_ID)), why)
+            self.assertIn(why, '; '.join(magehand.production_ruleset_problems(ruleset)), why)
         unread = {k: v for k, v in self.GOOD.items() if k != 'bypass_actors'}
-        self.assertIsNone(magehand.production_ruleset_problems(unread, magehand.BOT_ID))
+        self.assertIsNone(magehand.production_ruleset_problems(unread))
 
     def fake(self, existing=None):
         self.posted = []
@@ -12473,14 +12473,34 @@ class ProductionRuleset(unittest.TestCase):
 
 
 class BotLogin(unittest.TestCase):
-    def test_its_name_is_asked_by_number_once_and_a_renamed_bot_is_still_the_bot(self):
-        for answer, name in (((0, 'dkl-bot-homelab\n', ''), 'dkl-bot-homelab'), ((1, '', 'HTTP 403'), 'davidlarrimore-bot'),
-                             ((0, 'two names\n', ''), 'davidlarrimore-bot'), ((None, '', 'no gh'), 'davidlarrimore-bot')):
-            with self.subTest(answer), mock.patch.object(magehand, 'BOT_NAME', []), \
-                    mock.patch.object(magehand, 'gh_probe', return_value=answer) as asked:
-                self.assertEqual([magehand.bot_login(), magehand.bot_login()], [name] * 2)
-                self.assertTrue(magehand.requested({'reviewRequests': [{'login': name}]}))
-                asked.assert_called_once_with('api', f'user/{magehand.BOT_ID}', '--jq', '.login')
+    """OpenClaw's bot by its account number: a rename changes nothing, and its old name is never used again."""
+
+    def setUp(self):
+        patch = mock.patch.object(magehand, 'BOT_NAME', [])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_its_name_is_asked_by_number_once(self):
+        with mock.patch.object(magehand, 'gh_probe', return_value=(0, 'new-bot\n', '')) as asked:
+            self.assertEqual([magehand.bot_login(), magehand.bot_login()], ['new-bot'] * 2)
+            self.assertTrue(magehand.requested({'reviewRequests': [{'login': 'new-bot'}]}))
+            self.assertFalse(magehand.requested({'reviewRequests': [{'login': 'davidlarrimore-bot'}]}))
+        asked.assert_called_once_with('api', f'user/{magehand.BOT_ID}', '--jq', '.login')
+
+    def test_a_failed_lookup_is_said_never_guessed_and_asked_again(self):
+        repo, asked = 'davidlarrimore/demo', []
+        for answer in ((1, '', 'HTTP 502'), (0, 'two names\n', ''), (None, '', 'no gh')):
+            def gh(*args, answer=answer, **kw):
+                asked.append(args)
+                return answer if args[1] == f'user/{magehand.BOT_ID}' else (0, '[]', '')
+            with self.subTest(answer), mock.patch.object(magehand, 'gh_cli', gh):
+                self.assertIsNone(magehand.bot_access(repo)[0])        # status and doctor: unknown, never "missing"
+                self.assertIsNone(magehand.platform_status(repo)[0])
+                with self.assertRaisesRegex(SystemExit, "the name of OpenClaw's bot"):
+                    magehand.ensure_bot(repo)                          # `new`: nobody is invited
+        self.assertEqual({args[1] for args in asked}, {f'user/{magehand.BOT_ID}'})
+        with mock.patch.object(magehand, 'gh_probe', return_value=(0, 'new-bot\n', '')):
+            self.assertEqual(magehand.bot_login(), 'new-bot')
 
 
 class NewRailway(unittest.TestCase):

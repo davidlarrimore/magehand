@@ -2807,7 +2807,10 @@ def shaped(value, shape):
 def platform_status(repo):
     """(the published status {'as_of', 'envs': {env: items}}, None) from the app repo's Platform status issue,
     or (None, why not). Read through gh, as the rest of magehand reads GitHub."""
-    code, out, err = gh_probe('api', f'repos/{repo}/issues?state=all&creator={bot_login()}&per_page=100')
+    bot, err = bot_lookup()
+    if not bot:
+        return None, err
+    code, out, err = gh_probe('api', f'repos/{repo}/issues?state=all&creator={bot}&per_page=100')
     if code != 0:
         return None, f'cannot read {repo}\'s issues ({err or "gh failed"})'
     try:
@@ -3396,8 +3399,8 @@ def repo_setup_stage(repo):
     short = repo.split('/', 1)[1]
     state = repo_state(repo)
     problems = [text for bad, text in (
-        (state['bot'] == 'missing', f'{bot_login()} is not a collaborator, so its review can\'t be requested'),
-        (state['bot'] == 'read', f'{bot_login()} can only read'),
+        (state['bot'] == 'missing', "OpenClaw's bot is not a collaborator, so its review can't be requested"),
+        (state['bot'] == 'read', "OpenClaw's bot can only read"),
         (state['ruleset'] == 'missing', f"no ruleset '{RULESET['name']}'"),
         (state['checks'] == 'missing', f"no ruleset '{CHECKS_RULESET['name']}' (failing checks don't stop a merge)"),
         (state['private'] is False, 'it is public'),
@@ -3417,13 +3420,13 @@ def repo_setup_stage(repo):
         repo_stage = {'state': 'failed', 'text': f"failing checks could still be merged ({state['checks_detail']})",
                       'next': "ask the owner to fix the required checks in the repo's Settings > Rules"}
     elif state['bot'] == 'invited':
-        repo_stage = {'state': 'pending', 'text': f'{bot_login()} is invited; OpenClaw accepts within about 5 minutes',
+        repo_stage = {'state': 'pending', 'text': "OpenClaw's bot is invited; it accepts within about 5 minutes",
                       'next': 'wait, then `magehand pr ready N` on open PRs'}
     elif None in (state['bot'], state['ruleset'], state['checks'], state['private'], state.get('alerts')):
         repo_stage = {'state': 'unknown', 'text': 'setup not fully readable from this account (the rulesets, '
                       'invitations and security alerts need admin)'}
     else:
-        repo_stage = {'state': 'ok', 'text': f'set up: private, {bot_login()} can write, main needs an approval and '
+        repo_stage = {'state': 'ok', 'text': "set up: private, OpenClaw's bot can write, main needs an approval and "
                       'green checks'}
     return {'stage': 'repo', **repo_stage}
 
@@ -4371,10 +4374,13 @@ def bot_access(repo):
     that can't push), 'invited' (an invitation is pending), 'missing', or None when it could not be read (no gh,
     no admin, rate limit, network: detail has the reason). A request for the bot's review only works on 'write':
     on the others `gh pr edit --add-reviewer` exits 0 and adds nobody."""
-    code, _, err = gh_probe('api', f'repos/{repo}/collaborators/{bot_login()}')
+    bot, err = bot_lookup()
+    if not bot:
+        return None, err
+    code, _, err = gh_probe('api', f'repos/{repo}/collaborators/{bot}')
     if code == 0:
         # permission is the legacy level (maintain reads as write, triage as read); role_name is the role itself.
-        code, out, err = gh_probe('api', f'repos/{repo}/collaborators/{bot_login()}/permission', '--jq',
+        code, out, err = gh_probe('api', f'repos/{repo}/collaborators/{bot}/permission', '--jq',
                                   '.permission, .role_name')
         if code != 0:
             return None, err or 'gh api failed'
@@ -4385,7 +4391,7 @@ def bot_access(repo):
     invitations, err = gh_json_pages(f'repos/{repo}/invitations')
     if invitations is None:
         return None, err
-    pending = [i for i in invitations if (i.get('invitee') or {}).get('login', '').lower() == bot_login().lower()]
+    pending = [i for i in invitations if (i.get('invitee') or {}).get('login', '').lower() == bot.lower()]
     if pending:
         return 'invited', pending[0].get('permissions') or ''
     return 'missing', ''
@@ -4493,10 +4499,10 @@ PRODUCTION_RULESET = {
 PRODUCTION_RULES = ('creation', 'update', 'deletion')
 
 
-def production_ruleset_problems(ruleset, bot_id):
+def production_ruleset_problems(ruleset):
     """Why a ruleset named like PRODUCTION_RULESET would not keep `production` to the owner and the deploy step
-    (a list, empty when it would): not active, not on refs/heads/production, a rule missing, or a bypass for
-    anyone else (or, when `bot_id` is known, none for the bot). None when its bypass list can't be read (GitHub
+    (a list, empty when it would): not active, not on refs/heads/production, a rule missing, a bypass for
+    anyone else, or none for the bot. None when its bypass list can't be read (GitHub
     sends it only to an admin)."""
     found = []
     if ruleset.get('enforcement') != 'active':
@@ -4510,15 +4516,11 @@ def production_ruleset_problems(ruleset, bot_id):
         found.append(f'it does not restrict {", ".join(missing)}')
     if 'bypass_actors' not in ruleset:
         return None
-    allowed = [(5, 'RepositoryRole')] + ([(bot_id, 'User')] if bot_id else [])
-    others = [actor for actor in ruleset['bypass_actors'] or []
-              if (actor.get('actor_id'), actor.get('actor_type')) not in allowed
-              and not (bot_id is None and actor.get('actor_type') == 'User')]
-    if others:
+    actors = {(actor.get('actor_id'), actor.get('actor_type')) for actor in ruleset['bypass_actors'] or []}
+    if actors - {(5, 'RepositoryRole'), (BOT_ID, 'User')}:
         found.append('its bypass list lets others than the owner and the deploy step through')
-    if bot_id and not any((a.get('actor_id'), a.get('actor_type')) == (bot_id, 'User')
-                          for a in ruleset['bypass_actors'] or []):
-        found.append(f'{bot_login()} (the deploy step) is not on its bypass list, so a release never reaches production')
+    if (BOT_ID, 'User') not in actors:
+        found.append("OpenClaw's bot (the deploy step) is not on its bypass list, so a release never reaches production")
     return found
 
 
@@ -4538,7 +4540,7 @@ def production_ruleset_status(repo):
         ruleset = json.loads(out)
     except ValueError:
         return None, 'unreadable answer from GitHub'
-    problems = production_ruleset_problems(ruleset, BOT_ID)
+    problems = production_ruleset_problems(ruleset)
     if problems is None:
         return None, 'its bypass list needs admin to read'
     return ('weak', '; '.join(problems)) if problems else ('ok', '')
@@ -4566,7 +4568,7 @@ def ensure_production_ruleset(repo):
             {'actor_id': BOT_ID, 'actor_type': 'User', 'bypass_mode': 'always'}])
         code, _, detail = gh_cli('api', '-X', 'POST', f'repos/{repo}/rulesets', '--input', '-', stdin=json.dumps(body))
         if code == 0:
-            print(f"{repo}: ruleset '{name}' added (only you and the deploy step, as {bot_login()}, may create, move or "
+            print(f"{repo}: ruleset '{name}' added (only you and the deploy step, OpenClaw's bot, may create, move or "
                   f'delete {PRODUCTION_BRANCH})', file=sys.stderr)
             return 'created'
     print(f"{repo}: could not add the ruleset '{name}' ({detail or 'gh api failed'}); anyone who can push may "
@@ -4578,7 +4580,7 @@ def production_steps(repo, production):
     """What the production ruleset leaves you, from ensure_production_ruleset's result."""
     name = PRODUCTION_RULESET['name']
     if production == 'weak':
-        return [f"do:    fix the ruleset '{name}' in the repo's Settings > Rules: only the admin role and {bot_login()} may "
+        return [f"do:    fix the ruleset '{name}' in the repo's Settings > Rules: only the admin role and OpenClaw's bot may "
                 f'create, move or remove the {PRODUCTION_BRANCH} branch (magehand leaves an existing ruleset alone)']
     if production == 'failed':
         # --host railway: until the register lists the app, a rerun without it would resolve to the lab and skip this.
@@ -5413,7 +5415,7 @@ def repair_summary(repo, private, bot, ruleset, cloned, dest, app=None, named=No
     if steps is None:
         steps = repair_steps(repo, private, bot, ruleset, cloned, dest, app, named, wrote, checks)
     if not steps:
-        return (f'{repo}: set up (private, {bot_login()} can write, main needs an approval and green checks); nothing '
+        return (f'{repo}: set up (private, OpenClaw\'s bot can write, main needs an approval and green checks); nothing '
                 'left for you\n'
                 + next_line(None))
     return '\n'.join(['You:'] + [f'  {i}. {step}' for i, step in enumerate(steps, 1)]
@@ -6138,14 +6140,22 @@ def current_repo(path='.'):
     return f'{OWNER}/{m.group(1)}' if m else None
 
 
-def bot_login():
-    """The automation's GitHub login as it is now, asked once a run. GitHub unreadable: the name it had when this was
-    written (whatever needs the name then fails for the same reason)."""
+def bot_lookup():
+    """(the automation's GitHub login as it is now, None), asked once a run, or (None, why not). Never a remembered
+    name instead: after a rename the old one is free, and whoever takes it would be asked, or invited with write."""
     if not BOT_NAME:
-        code, out, _ = gh_probe('api', f'user/{BOT_ID}', '--jq', '.login')
+        code, out, err = gh_probe('api', f'user/{BOT_ID}', '--jq', '.login')
         name = (out or '').strip()
-        BOT_NAME.append(name if code == 0 and re.fullmatch(r'[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}', name) else 'davidlarrimore-bot')
-    return BOT_NAME[0]
+        if code != 0 or not re.fullmatch(r'[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}', name):
+            return None, f"could not read the name of OpenClaw's bot ({err or 'an unexpected answer from GitHub'})"
+        BOT_NAME.append(name)
+    return BOT_NAME[0], None
+
+
+def bot_login():
+    """bot_lookup's login, for a command that can't go on without it."""
+    name, err = bot_lookup()
+    return name or die(f'{err}; try again')
 
 
 def gh_probe(*args):
@@ -6242,7 +6252,7 @@ def cmd_doctor(a):
         bot = state['bot']
         for label, value, hint, note in (
                 (f"{repo}: OpenClaw's bot can write", None if bot in (None, 'invited') else bot == 'write',
-                 f'{bot_login()} can only read: {fix}' if bot == 'read' else
+                 f'it can only read: {fix}' if bot == 'read' else
                  f'not a collaborator and not invited, so a review request adds nobody: {fix}',
                  'invited; OpenClaw accepts it within about 5 minutes, then request its review again'
                  if bot == 'invited' else unread),
