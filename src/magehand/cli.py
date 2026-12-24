@@ -12968,6 +12968,7 @@ def cmd_spec(a):
         print(f'{time.strftime("%H:%M")} could not confirm OpenClaw answers `/spec {mode}` in {repo} ({unsure}); '
               'asking anyway', file=sys.stderr, flush=True)
     since = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60))
+    bot_login()  # known before anything is posted: the wait reads its answers by it
     asked = None
     if mode == 'verify':
         asked, since = spec_verify_ready(a, number, repo, item, since, where)
