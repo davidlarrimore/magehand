@@ -2807,7 +2807,10 @@ def shaped(value, shape):
 def platform_status(repo):
     """(the published status {'as_of', 'envs': {env: items}}, None) from the app repo's Platform status issue,
     or (None, why not). Read through gh, as the rest of magehand reads GitHub."""
-    code, out, err = gh_probe('api', f'repos/{repo}/issues?state=all&creator={BOT}&per_page=100')
+    bot, err = bot_lookup()
+    if not bot:
+        return None, err
+    code, out, err = gh_probe('api', f'repos/{repo}/issues?state=all&creator={bot}&per_page=100')
     if code != 0:
         return None, f'cannot read {repo}\'s issues ({err or "gh failed"})'
     try:
@@ -3396,8 +3399,8 @@ def repo_setup_stage(repo):
     short = repo.split('/', 1)[1]
     state = repo_state(repo)
     problems = [text for bad, text in (
-        (state['bot'] == 'missing', f'{BOT} is not a collaborator, so its review can\'t be requested'),
-        (state['bot'] == 'read', f'{BOT} can only read'),
+        (state['bot'] == 'missing', "OpenClaw's bot is not a collaborator, so its review can't be requested"),
+        (state['bot'] == 'read', "OpenClaw's bot can only read"),
         (state['ruleset'] == 'missing', f"no ruleset '{RULESET['name']}'"),
         (state['checks'] == 'missing', f"no ruleset '{CHECKS_RULESET['name']}' (failing checks don't stop a merge)"),
         (state['private'] is False, 'it is public'),
@@ -3417,13 +3420,13 @@ def repo_setup_stage(repo):
         repo_stage = {'state': 'failed', 'text': f"failing checks could still be merged ({state['checks_detail']})",
                       'next': "ask the owner to fix the required checks in the repo's Settings > Rules"}
     elif state['bot'] == 'invited':
-        repo_stage = {'state': 'pending', 'text': f'{BOT} is invited; OpenClaw accepts within about 5 minutes',
+        repo_stage = {'state': 'pending', 'text': "OpenClaw's bot is invited; it accepts within about 5 minutes",
                       'next': 'wait, then `magehand pr ready N` on open PRs'}
     elif None in (state['bot'], state['ruleset'], state['checks'], state['private'], state.get('alerts')):
         repo_stage = {'state': 'unknown', 'text': 'setup not fully readable from this account (the rulesets, '
                       'invitations and security alerts need admin)'}
     else:
-        repo_stage = {'state': 'ok', 'text': f'set up: private, {BOT} can write, main needs an approval and '
+        repo_stage = {'state': 'ok', 'text': "set up: private, OpenClaw's bot can write, main needs an approval and "
                       'green checks'}
     return {'stage': 'repo', **repo_stage}
 
@@ -4044,7 +4047,9 @@ def cmd_release(a):
 OWNER = APPS_REPO.split('/')[0]
 TEMPLATE_REPO = f'{OWNER}/homelab-app-template'
 DESIGNER_TEMPLATE = f'{OWNER}/designer-project-template'
-BOT = 'davidlarrimore-bot'
+# The automation's GitHub account, by its number: its name can change (homelab#1320), and a freed name can be anyone's.
+BOT_ID = 334040262
+BOT_NAME = []  # its login, once this run has asked
 APP_NAME = re.compile(r'^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$')  # homelab-apps validate.yaml
 # The platform's names (homelab scripts/sync-prod-apps.py RESERVED, homelab-apps validate.yaml: an app's name is
 # its namespace and its host, so these would collide; a homelab test checks every platform host is there) and the
@@ -4369,10 +4374,13 @@ def bot_access(repo):
     that can't push), 'invited' (an invitation is pending), 'missing', or None when it could not be read (no gh,
     no admin, rate limit, network: detail has the reason). A request for the bot's review only works on 'write':
     on the others `gh pr edit --add-reviewer` exits 0 and adds nobody."""
-    code, _, err = gh_probe('api', f'repos/{repo}/collaborators/{BOT}')
+    bot, err = bot_lookup()
+    if not bot:
+        return None, err
+    code, _, err = gh_probe('api', f'repos/{repo}/collaborators/{bot}')
     if code == 0:
         # permission is the legacy level (maintain reads as write, triage as read); role_name is the role itself.
-        code, out, err = gh_probe('api', f'repos/{repo}/collaborators/{BOT}/permission', '--jq',
+        code, out, err = gh_probe('api', f'repos/{repo}/collaborators/{bot}/permission', '--jq',
                                   '.permission, .role_name')
         if code != 0:
             return None, err or 'gh api failed'
@@ -4383,7 +4391,7 @@ def bot_access(repo):
     invitations, err = gh_json_pages(f'repos/{repo}/invitations')
     if invitations is None:
         return None, err
-    pending = [i for i in invitations if (i.get('invitee') or {}).get('login', '').lower() == BOT.lower()]
+    pending = [i for i in invitations if (i.get('invitee') or {}).get('login', '').lower() == bot.lower()]
     if pending:
         return 'invited', pending[0].get('permissions') or ''
     return 'missing', ''
@@ -4394,16 +4402,16 @@ def ensure_bot(repo):
     is pending: new, renewed, or raised from read to write). Dies when GitHub refuses the invitation."""
     state, _ = bot_access(repo)
     if state == 'write':
-        print(f'{BOT}: already a collaborator with write', file=sys.stderr)
+        print(f'{bot_login()}: already a collaborator with write', file=sys.stderr)
         return 'collaborator'
     # PUT invites a missing bot, raises a read-only one to write and renews a pending invitation.
-    code, _, err = gh_cli('api', '-X', 'PUT', f'repos/{repo}/collaborators/{BOT}', '-f', 'permission=push')
+    code, _, err = gh_cli('api', '-X', 'PUT', f'repos/{repo}/collaborators/{bot_login()}', '-f', 'permission=push')
     if code != 0:
-        die(f'cannot invite {BOT} to {repo}: {err or "gh api failed"}')
+        die(f'cannot invite {bot_login()} to {repo}: {err or "gh api failed"}')
     if state == 'read':
-        print(f'{BOT}: raised from read to write', file=sys.stderr)
+        print(f'{bot_login()}: raised from read to write', file=sys.stderr)
         return 'collaborator'
-    print(f'{BOT}: {"invitation renewed" if state == "invited" else "invited"} with write; OpenClaw accepts it '
+    print(f'{bot_login()}: {"invitation renewed" if state == "invited" else "invited"} with write; OpenClaw accepts it '
           'within about 5 minutes', file=sys.stderr)
     return 'invited'
 
@@ -4491,17 +4499,10 @@ PRODUCTION_RULESET = {
 PRODUCTION_RULES = ('creation', 'update', 'deletion')
 
 
-def bot_account_id():
-    """(OpenClaw's bot's GitHub account id, None), or (None, why) when it can't be read."""
-    code, out, err = gh_probe('api', f'users/{BOT}', '--jq', '.id')
-    out = (out or '').strip()
-    return (int(out), None) if code == 0 and out.isdigit() else (None, err or f'could not read {BOT}\'s account id')
-
-
-def production_ruleset_problems(ruleset, bot_id):
+def production_ruleset_problems(ruleset):
     """Why a ruleset named like PRODUCTION_RULESET would not keep `production` to the owner and the deploy step
-    (a list, empty when it would): not active, not on refs/heads/production, a rule missing, or a bypass for
-    anyone else (or, when `bot_id` is known, none for the bot). None when its bypass list can't be read (GitHub
+    (a list, empty when it would): not active, not on refs/heads/production, a rule missing, a bypass for
+    anyone else, or none for the bot. None when its bypass list can't be read (GitHub
     sends it only to an admin)."""
     found = []
     if ruleset.get('enforcement') != 'active':
@@ -4515,15 +4516,11 @@ def production_ruleset_problems(ruleset, bot_id):
         found.append(f'it does not restrict {", ".join(missing)}')
     if 'bypass_actors' not in ruleset:
         return None
-    allowed = [(5, 'RepositoryRole')] + ([(bot_id, 'User')] if bot_id else [])
-    others = [actor for actor in ruleset['bypass_actors'] or []
-              if (actor.get('actor_id'), actor.get('actor_type')) not in allowed
-              and not (bot_id is None and actor.get('actor_type') == 'User')]
-    if others:
+    actors = {(actor.get('actor_id'), actor.get('actor_type')) for actor in ruleset['bypass_actors'] or []}
+    if actors - {(5, 'RepositoryRole'), (BOT_ID, 'User')}:
         found.append('its bypass list lets others than the owner and the deploy step through')
-    if bot_id and not any((a.get('actor_id'), a.get('actor_type')) == (bot_id, 'User')
-                          for a in ruleset['bypass_actors'] or []):
-        found.append(f'{BOT} (the deploy step) is not on its bypass list, so a release never reaches production')
+    if (BOT_ID, 'User') not in actors:
+        found.append("OpenClaw's bot (the deploy step) is not on its bypass list, so a release never reaches production")
     return found
 
 
@@ -4543,8 +4540,7 @@ def production_ruleset_status(repo):
         ruleset = json.loads(out)
     except ValueError:
         return None, 'unreadable answer from GitHub'
-    bot_id, _ = bot_account_id()
-    problems = production_ruleset_problems(ruleset, bot_id)
+    problems = production_ruleset_problems(ruleset)
     if problems is None:
         return None, 'its bypass list needs admin to read'
     return ('weak', '; '.join(problems)) if problems else ('ok', '')
@@ -4568,16 +4564,13 @@ def ensure_production_ruleset(repo):
               "fix it in the repo's Settings > Rules (magehand leaves an existing ruleset alone)", file=sys.stderr)
         return 'weak'
     if state == 'missing':
-        bot_id, detail = bot_account_id()
-        if bot_id:
-            body = dict(PRODUCTION_RULESET, bypass_actors=PRODUCTION_RULESET['bypass_actors'] + [
-                {'actor_id': bot_id, 'actor_type': 'User', 'bypass_mode': 'always'}])
-            code, _, detail = gh_cli('api', '-X', 'POST', f'repos/{repo}/rulesets', '--input', '-',
-                                     stdin=json.dumps(body))
-            if code == 0:
-                print(f"{repo}: ruleset '{name}' added (only you and the deploy step, as {BOT}, may create, move or "
-                      f'delete {PRODUCTION_BRANCH})', file=sys.stderr)
-                return 'created'
+        body = dict(PRODUCTION_RULESET, bypass_actors=PRODUCTION_RULESET['bypass_actors'] + [
+            {'actor_id': BOT_ID, 'actor_type': 'User', 'bypass_mode': 'always'}])
+        code, _, detail = gh_cli('api', '-X', 'POST', f'repos/{repo}/rulesets', '--input', '-', stdin=json.dumps(body))
+        if code == 0:
+            print(f"{repo}: ruleset '{name}' added (only you and the deploy step, OpenClaw's bot, may create, move or "
+                  f'delete {PRODUCTION_BRANCH})', file=sys.stderr)
+            return 'created'
     print(f"{repo}: could not add the ruleset '{name}' ({detail or 'gh api failed'}); anyone who can push may "
           f'deploy production by pushing {PRODUCTION_BRANCH} until it exists', file=sys.stderr)
     return 'failed'
@@ -4587,7 +4580,7 @@ def production_steps(repo, production):
     """What the production ruleset leaves you, from ensure_production_ruleset's result."""
     name = PRODUCTION_RULESET['name']
     if production == 'weak':
-        return [f"do:    fix the ruleset '{name}' in the repo's Settings > Rules: only the admin role and {BOT} may "
+        return [f"do:    fix the ruleset '{name}' in the repo's Settings > Rules: only the admin role and OpenClaw's bot may "
                 f'create, move or remove the {PRODUCTION_BRANCH} branch (magehand leaves an existing ruleset alone)']
     if production == 'failed':
         # --host railway: until the register lists the app, a rerun without it would resolve to the lab and skip this.
@@ -5422,7 +5415,7 @@ def repair_summary(repo, private, bot, ruleset, cloned, dest, app=None, named=No
     if steps is None:
         steps = repair_steps(repo, private, bot, ruleset, cloned, dest, app, named, wrote, checks)
     if not steps:
-        return (f'{repo}: set up (private, {BOT} can write, main needs an approval and green checks); nothing '
+        return (f'{repo}: set up (private, OpenClaw\'s bot can write, main needs an approval and green checks); nothing '
                 'left for you\n'
                 + next_line(None))
     return '\n'.join(['You:'] + [f'  {i}. {step}' for i, step in enumerate(steps, 1)]
@@ -6147,6 +6140,24 @@ def current_repo(path='.'):
     return f'{OWNER}/{m.group(1)}' if m else None
 
 
+def bot_lookup():
+    """(the automation's GitHub login as it is now, None), asked once a run, or (None, why not). Never a remembered
+    name instead: after a rename the old one is free, and whoever takes it would be asked, or invited with write."""
+    if not BOT_NAME:
+        code, out, err = gh_probe('api', f'user/{BOT_ID}', '--jq', '.login')
+        name = (out or '').strip()
+        if code != 0 or not re.fullmatch(r'[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}', name):
+            return None, f"could not read the name of OpenClaw's bot ({err or 'an unexpected answer from GitHub'})"
+        BOT_NAME.append(name)
+    return BOT_NAME[0], None
+
+
+def bot_login():
+    """bot_lookup's login, for a command that can't go on without it."""
+    name, err = bot_lookup()
+    return name or die(f'{err}; try again')
+
+
 def gh_probe(*args):
     """gh_cli for a diagnostic: (None, '', reason) when gh is missing or hangs, instead of exiting, so doctor
     still reports (a machine that signs in with GITHUB_TOKEN has no gh)."""
@@ -6241,7 +6252,7 @@ def cmd_doctor(a):
         bot = state['bot']
         for label, value, hint, note in (
                 (f"{repo}: OpenClaw's bot can write", None if bot in (None, 'invited') else bot == 'write',
-                 f'{BOT} can only read: {fix}' if bot == 'read' else
+                 f'it can only read: {fix}' if bot == 'read' else
                  f'not a collaborator and not invited, so a review request adds nobody: {fix}',
                  'invited; OpenClaw accepts it within about 5 minutes, then request its review again'
                  if bot == 'invited' else unread),
@@ -12721,7 +12732,7 @@ ANSWER_FIELDS = 'number,url,state,headRefOid,author'  # no reviewRequests: it ne
 
 def requested(pr):
     """Whether OpenClaw's bot is among the PR's requested reviewers."""
-    return any((r.get('login') or '').lower() == BOT.lower() for r in pr.get('reviewRequests') or [])
+    return any((r.get('login') or '').lower() == bot_login().lower() for r in pr.get('reviewRequests') or [])
 
 
 # --- spec: the Requirements Owner's check and verify, asked for ----------------
@@ -12759,7 +12770,7 @@ def spec_edited_after_ready(issue):
     holds a PR to the spec as it was when checked ready, so a later edit is judged only after a new check (the
     development model's "A ready spec is frozen"). An issue never checked ready isn't this rule's to stop."""
     ready = [c.get('createdAt') or '' for c in ((issue or {}).get('comments') or {}).get('nodes') or []
-             if login_of((c or {}).get('author')) == BOT.lower() and SPEC_READY.search((c or {}).get('body') or '')]
+             if login_of((c or {}).get('author')) == bot_login().lower() and SPEC_READY.search((c or {}).get('body') or '')]
     edited = (issue or {}).get('lastEditedAt')
     return (edited, max(ready)) if ready and edited and edited > max(ready) else None
 
@@ -12768,11 +12779,11 @@ def spec_unanswered(comments, mode, now):
     """(id, asked at) of the latest `/spec MODE` among a PR's or issue's comments when OpenClaw hasn't answered it and
     it is less than SPEC_PENDING minutes old at `now` (epoch seconds), else None."""
     asked = [c for c in comments or [] if ((c or {}).get('body') or '').strip() == f'/spec {mode}'
-             and login_of(c.get('author')) != BOT.lower() and c.get('databaseId')]
+             and login_of(c.get('author')) != bot_login().lower() and c.get('databaseId')]
     if not asked:
         return None
     last = max(asked, key=lambda c: c.get('createdAt') or '')
-    answered = any(login_of((c or {}).get('author')) == BOT.lower()
+    answered = any(login_of((c or {}).get('author')) == bot_login().lower()
                    and ((c or {}).get('body') or '').startswith(f'{SPEC_REPLY_MARK}{last["databaseId"]} -->')
                    for c in comments)
     cutoff = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now - 60 * SPEC_PENDING))
@@ -12782,7 +12793,7 @@ def spec_unanswered(comments, mode, now):
 def spec_answer(comments, asked):
     """The bot's answer to the command comment `asked` among these comments, or None."""
     for c in comments:
-        if login_of(c.get('user')) == BOT.lower() and (c.get('body') or '').startswith(f'{SPEC_REPLY_MARK}{asked} -->'):
+        if login_of(c.get('user')) == bot_login().lower() and (c.get('body') or '').startswith(f'{SPEC_REPLY_MARK}{asked} -->'):
             return c
     return None
 
@@ -13087,36 +13098,36 @@ def cmd_pr(a):
                    f'`magehand pr ready {number} --force` again, or `magehand verify` first')
         # Only the disclosure so far: whether it gets readied is the steps below (magehand#110's review).
         changed.append('said on the PR that `magehand verify` was skipped (--force)')
-    own = (pr.get('author') or {}).get('login', '').lower() == BOT.lower()  # OpenClaw's own PR: the owner reviews it
+    own = (pr.get('author') or {}).get('login', '').lower() == bot_login().lower()  # OpenClaw's own PR: the owner reviews it
     # The request first, on the draft (OpenClaw ignores drafts), confirmed; only then mark it ready, so a request
     # that didn't stick never leaves a ready PR without its reviewer.
     if not own and not requested(pr):
         # a refusal (HTTP 422 for a bot that isn't a collaborator) is diagnosed from the read-back like a silent one
         code, _, sent = gh_cli('api', '-X', 'POST', f'repos/{repo}/pulls/{number}/requested_reviewers',
-                               '-f', f'reviewers[]={BOT}')
+                               '-f', f'reviewers[]={bot_login()}')
         back, err = gh_query('pr', 'view', str(number), '-R', repo, '--json', PR_FIELDS)
         if err:
-            finish(False, f'requested {BOT}, but could not read the PR back to confirm it ({err})' if code == 0 else
-                   f'could not request {BOT}: {sent or "gh failed"}', f'`magehand pr ready {number}` again',
+            finish(False, f'requested {bot_login()}, but could not read the PR back to confirm it ({err})' if code == 0 else
+                   f'could not request {bot_login()}: {sent or "gh failed"}', f'`magehand pr ready {number}` again',
                    recorded=None)
         pr = back
         if not requested(pr):  # the silent failure: say why, from the bot's access to the repo
             access, unread = bot_access(repo)
             mine = repo.split('/', 1)[0].lower() == OWNER.lower()
             fix = (f'ask the owner to run `magehand new {repo.split("/", 1)[1]}` (it repairs the repo)' if mine else
-                   f"ask {repo.split('/', 1)[0]} to add {BOT} with write")
+                   f"ask {repo.split('/', 1)[0]} to add {bot_login()} with write")
             why, step = {
-                'missing': (f'{BOT} is not a collaborator on {repo}', fix),
-                'read': (f'{BOT} can only read {repo}', fix),
-                'invited': (f'{BOT} has not accepted its invitation to {repo} yet', 'wait about 5 minutes'),
+                'missing': (f'{bot_login()} is not a collaborator on {repo}', fix),
+                'read': (f'{bot_login()} can only read {repo}', fix),
+                'invited': (f'{bot_login()} has not accepted its invitation to {repo} yet', 'wait about 5 minutes'),
                 'write': ('GitHub did not record the request, though the bot can write', 'request it on the PR page')
                 if code == 0 else (f'GitHub refused it, though the bot can write ({sent or "gh failed"})',
                                    'wait a minute'),
-                None: (f"could not check {BOT}'s access to {repo} ({unread or 'gh failed'})",
-                       f"ask the owner to check {BOT} has write on {repo} (`magehand doctor` in its checkout)")}[access]
+                None: (f"could not check {bot_login()}'s access to {repo} ({unread or 'gh failed'})",
+                       f"ask the owner to check {bot_login()} has write on {repo} (`magehand doctor` in its checkout)")}[access]
             finish(False, f'review request NOT recorded: {why}; the PR stays as it was',
                    f'{step}, then `magehand pr ready {number}` again', recorded=False)
-        changed.append(f'requested {BOT} (confirmed)')
+        changed.append(f'requested {bot_login()} (confirmed)')
     if pr.get('headRefOid') != head:  # a push since the checks were read: those checks are for another commit
         finish(False, 'a new commit arrived: its checks have not run', f'`gh pr checks {number} --watch`, then '
                f'`magehand pr ready {number}` again')
@@ -13176,7 +13187,7 @@ def head_verdict(pr, head):
         return None
     want, found = ','.join(map(str, closes)), None  # a verdict for these issues: another list needs a new one
     for c in pr.get('comments') or []:
-        if login_of(c.get('author')) == BOT.lower():
+        if login_of(c.get('author')) == bot_login().lower():
             for sha, issues, decision in VERDICT_MARK.findall(c.get('body') or ''):
                 if sha == head and issues == want:
                     found = decision
@@ -13202,7 +13213,6 @@ LIVE_TESTED = 'live-tested'
 LIVE_TEST_LINE = re.compile(r'^\s*live-tested: ([0-9a-f]{40})\s*$', re.MULTILINE)
 LIVE_TEST_REPO = f'{OWNER}/homelab'
 LIVE_TEST_PATHS = ('platform/openclaw/tools/', 'platform/openclaw/automations/', 'platform/openclaw/vm/')
-LIVE_TESTERS = (OWNER.lower(), BOT.lower())
 THREADS_QUERY = ('query($owner:String!,$repo:String!,$n:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$n)'
                  '{reviewThreads(first:100){nodes{id isResolved path line comments(first:1){nodes{author{login} body url}}}}}}}')
 
@@ -13213,14 +13223,14 @@ def login_of(thing):
 
 def bot_review_of(pr, head):
     """OpenClaw's latest review of `head`, or None."""
-    mine = [r for r in pr.get('reviews') or [] if login_of(r.get('author')) == BOT.lower()
+    mine = [r for r in pr.get('reviews') or [] if login_of(r.get('author')) == bot_login().lower()
             and (r.get('commit') or {}).get('oid') == head]
     return mine[-1] if mine else None
 
 
 def bot_reviews(pr):
     """How many reviews OpenClaw has posted on the PR."""
-    return sum(login_of(r.get('author')) == BOT.lower() for r in pr.get('reviews') or [])
+    return sum(login_of(r.get('author')) == bot_login().lower() for r in pr.get('reviews') or [])
 
 
 def owner_approved_head(pr, head):
@@ -13234,7 +13244,7 @@ def owner_verdict(pr, head):
     """On OpenClaw's own PR: the latest review of `head` by someone other than the bot that decides something
     (APPROVED or CHANGES_REQUESTED), else the latest COMMENTED one (a review of line comments, or a reply in a
     thread: open threads decide whether it asks for anything), or None."""
-    theirs = [r for r in pr.get('reviews') or [] if login_of(r.get('author')) != BOT.lower()
+    theirs = [r for r in pr.get('reviews') or [] if login_of(r.get('author')) != bot_login().lower()
               and (r.get('commit') or {}).get('oid') == head]
     decided = [r for r in theirs if r.get('state') in ('APPROVED', 'CHANGES_REQUESTED')]
     return (decided or theirs or [None])[-1]
@@ -13253,7 +13263,7 @@ def live_tested(pr):
     owner's, or OpenClaw's review's)."""
     head = pr.get('headRefOid') or ''
     return any((label.get('name') or '') == LIVE_TESTED for label in pr.get('labels') or []) and any(
-        login_of(c.get('author')) in LIVE_TESTERS and head in LIVE_TEST_LINE.findall(c.get('body') or '')
+        login_of(c.get('author')) in (OWNER.lower(), bot_login().lower()) and head in LIVE_TEST_LINE.findall(c.get('body') or '')
         for c in pr.get('comments') or [])
 
 
@@ -13290,7 +13300,7 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
             return None, 'draft: checks running' if running else 'draft: no checks yet', None
         return 'green', f'draft: checks green on {head[:7]}', again
     author = login_of(pr.get('author'))
-    if author == BOT.lower():  # OpenClaw's own PR: the owner reviews it and merges it
+    if author == bot_login().lower():  # OpenClaw's own PR: the owner reviews it and merges it
         verdict = owner_verdict(pr, head)
         state = (verdict or {}).get('state')
         if state == 'CHANGES_REQUESTED' or (state == 'COMMENTED' and open_threads()):
@@ -13306,7 +13316,7 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
     # reply in a thread meanwhile changes nothing
     if requested(pr):
         memory.setdefault('before', bot_reviews(pr))
-    if any(login_of(a) == BOT.lower() for a in pr.get('assignees') or []):
+    if any(login_of(a) == bot_login().lower() for a in pr.get('assignees') or []):
         memory.setdefault('taken', memory.get('before', bot_reviews(pr)))
         return None, 'OpenClaw is reviewing it (or has it queued)', None
     if 'taken' in memory and bot_reviews(pr) == memory['taken']:  # handed back without posting (the request
@@ -13369,7 +13379,7 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
             (f'sort each finding (`magehand pr answer {n}` lists them): answer the ones that fail one of the review\'s '
              f'conditions (`magehand pr answer {n} K -m ...`); for the rest, `gh pr ready {n} --undo`{relabel}, fix, push '
              f'until green and answer them too; then {again}')
-    older = any(login_of(r.get('author')) == BOT.lower() for r in pr.get('reviews') or [])
+    older = any(login_of(r.get('author')) == bot_login().lower() for r in pr.get('reviews') or [])
     return 'unrequested', ('pushed after the review: the new head has no review' if older else 'no review requested'), \
         f'{relabel.lstrip(", ").capitalize() + ", then " if relabel else ""}{again} (it requests the review)'
 
@@ -13430,7 +13440,7 @@ def open_threads_of(repo, number, by_bot):
     out = []
     for t in nodes:
         first = ((t.get('comments') or {}).get('nodes') or [{}])[0] or {}
-        if not t.get('isResolved') and (login_of(first.get('author')) == BOT.lower()) == by_bot:
+        if not t.get('isResolved') and (login_of(first.get('author')) == bot_login().lower()) == by_bot:
             out.append({'id': t.get('id'), 'path': t.get('path'), 'line': t.get('line'), 'body': first.get('body') or '',
                         'url': first.get('url')})
     return out
@@ -13459,7 +13469,7 @@ def pr_answer(a, pr, repo, finish):
     full, err = gh_query('pr', 'view', str(number), '--repo', repo, '--json', 'reviews,comments')
     if err:
         die(f"cannot read PR #{number}'s reviews: {err}")
-    reviews = [r for r in full.get('reviews') or [] if login_of(r.get('author')) == BOT.lower()
+    reviews = [r for r in full.get('reviews') or [] if login_of(r.get('author')) == bot_login().lower()
                and 'OpenClaw code review' in (r.get('body') or '')]
     if not reviews:
         return finish(False, 'OpenClaw has not reviewed it yet', f'`magehand pr ready {number}` requests the review')
@@ -13473,7 +13483,7 @@ def pr_answer(a, pr, repo, finish):
     ready = 'nothing more: the PR is closed, and answers stay on it for the record' if closed else \
         (f'request OpenClaw\'s review again: `magehand pr ready {number}`, or with a token without read:org (the '
          f'builder\'s; REST needs only repo) `gh api -X POST repos/{repo}/pulls/{number}/requested_reviewers -f '
-         f'reviewers[]={BOT}`. On this head it judges your answers (no push, so no CI run); after a push it reviews '
+         f'reviewers[]={bot_login()}`. On this head it judges your answers (no push, so no CI run); after a push it reviews '
          'the new head')
     open_ = [f['n'] for f in findings if f['severity'] in ('blocker', 'should fix') and f['n'] not in answered]
     if a.thread is None:
@@ -13534,7 +13544,7 @@ def pr_watch(a):
             pr, misses = found, 0
             repo = '/'.join(pr['url'].split('/')[3:5])
             target = [str(pr['number']), '-R', repo]  # stay on this PR
-            by_bot = login_of(pr.get('author')) != BOT.lower()
+            by_bot = login_of(pr.get('author')) != bot_login().lower()
             result, what, step = watch_step(pr, memory, time.monotonic(),
                                             lambda: open_threads_of(repo, pr['number'], by_bot) or [])  # noqa: B023
             if what != last:
@@ -13550,7 +13560,7 @@ def pr_watch(a):
     review = None
     if result == 'findings':
         review = bot_review_of(pr, pr.get('headRefOid')) or owner_verdict(pr, pr.get('headRefOid'))
-    threads = (open_threads_of(repo, n, login_of(pr.get('author')) != BOT.lower())
+    threads = (open_threads_of(repo, n, login_of(pr.get('author')) != bot_login().lower())
                if result in ('findings', 'merged', 'held', 'reviewed') else [])
     dev = None
     if result == 'merged':
@@ -13576,7 +13586,7 @@ def pr_watch(a):
         print(f'dev deploy: {dev["text"]}')
     if review:
         who = login_of(review.get('author'))
-        print(f"\n{'OpenClaw' if who == BOT.lower() else who or 'the'}'s review ({pr['url']}):\n\n"
+        print(f"\n{'OpenClaw' if who == bot_login().lower() else who or 'the'}'s review ({pr['url']}):\n\n"
               f"{(review.get('body') or '').strip()}\n")
     if threads:
         print(f'open line comments ({len(threads)}):')
@@ -14553,7 +14563,7 @@ def build_parser():
                 'Where the app runs: --host lab (the default) or --host railway. A Railway app gets its own\n'
                 'scaffold (the Dockerfile, deploy/app.yaml with env:, deploy/checks.yaml, ui-check.yaml; no\n'
                 "Kubernetes files) and a third ruleset, 'production: owner's release only' (only the admin role\n"
-                f'and {BOT}, the deploy step, may create, update or delete the production branch). Its entry in\n'
+                'and OpenClaw, the deploy step, may create, update or delete the production branch). Its entry in\n'
                 'the production register (homelab platform/prod-apps/apps.yaml, host: railway) goes in by the\n'
                 "owner's PR. Until it does, --host decides, for an existing repo too (it adds the missing\n"
                 "Railway files and the ruleset, and removes nothing); once it does, the register decides and a\n"
@@ -14670,7 +14680,7 @@ def build_parser():
                 "mark a PR ready for review once its checks are green, request OpenClaw's review, and confirm it",
                 'The step of the review routine that can fail silently: `gh pr edit --add-reviewer` exits 0 even\n'
                 'when GitHub records nobody. `pr ready` refuses while checks are running or failed (say which),\n'
-                f'marks a draft ready, requests {BOT} and reads the PR back: if the request did not stick it\n'
+                "marks a draft ready, requests OpenClaw's bot and reads the PR back: if the request did not stick it\n"
                 'says why (the bot is not a collaborator, can only read, or has not accepted yet) and exits 1.\n'
                 "On OpenClaw's own PRs it requests nobody: the owner reviews those. Open the PR with\n"
                 '`gh pr create --draft`; after a push to a reviewed PR, run it again.\n\n'
