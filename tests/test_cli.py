@@ -5018,7 +5018,7 @@ class PrReady(unittest.TestCase):
 
     def run_pr(self, checks=GREEN, draft=True, author='davidlarrimore', requested_before=False, sticks=True,
                access='write', pushed=False, owner='davidlarrimore', json_out=False, refused=None, extra=(),
-               comment_fails=False):
+               comment_fails=False, body='Closes #5'):
         state = {'requested': requested_before, 'reads': 0}
         writes = []
 
@@ -5027,7 +5027,7 @@ class PrReady(unittest.TestCase):
             head = 'b' * 40 if pushed and state['reads'] > 1 else 'a' * 40
             return {'number': 12, 'url': f'https://github.com/{owner}/demo/pull/12', 'state': 'OPEN',
                     'isDraft': draft, 'headRefOid': head, 'author': {'login': author}, 'statusCheckRollup': checks,
-                    'reviewRequests': [{'login': magehand.bot_login()}] if state['requested'] else []}
+                    'body': body, 'reviewRequests': [{'login': magehand.bot_login()}] if state['requested'] else []}
 
         def gh(*args, **kw):
             writes.append(args)
@@ -5059,6 +5059,25 @@ class PrReady(unittest.TestCase):
             self.assertEqual((code, writes), (1, []), why)
             self.assertIn(why, out)
             self.assertTrue(out.splitlines()[-1].startswith('next: '), why)
+
+    def test_a_pr_that_names_no_issue_is_readied_and_told_how_to(self):
+        # homelab#1613: the pull requests of one issue report in one Slack thread.
+        url = 'https://github.com/davidlarrimore/homelab/issues/5'
+        for body in ('See #5.', 'Part of the plan', 'Part of someone/homelab#5', '', None):
+            with self.subTest(body=body):
+                code, out, writes = self.run_pr(body=body)
+                self.assertEqual((code, writes[-1][:2]), (0, ('pr', 'ready')))
+                self.assertIn('note: its description names no issue', out)
+                self.assertIn('add `Part of #N` now', out)
+                self.assertTrue(out.splitlines()[-1].startswith('next: '))
+        for body in ('Closes #5', 'part of: #5', 'Part of homelab#5', 'Part of davidlarrimore/homelab#5',
+                     f'Part of [#5]({url})', f'Fixes {url}'):
+            with self.subTest(body=body):
+                self.assertNotIn('note:', self.run_pr(body=body)[1])
+        self.assertIn('names no issue', json.loads(self.run_pr(body='', json_out=True)[1])['note'])
+        self.assertNotIn('note', json.loads(self.run_pr(json_out=True)[1]))
+        self.assertNotIn('note:', self.run_pr(body='', owner='someone')[1])   # not one of the lab's
+        self.assertNotIn('note:', self.run_pr(body='', draft=False)[1])       # ready already: said then
 
     def test_cancelled_checks_are_re_run_not_fixed(self):
         # As `pr watch` says (#161): a cancelled run failed nothing; `gh run rerun` repairs it with no push, and
