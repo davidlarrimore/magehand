@@ -36,6 +36,8 @@ from magehand import cli as magehand
 
 APP_BUILD = '.github/workflows/build.yaml'  # the template's Build workflow, as GitHub reports its runs
 
+BOT = 'davidlarrimore-bot'
+magehand.BOT_NAME[:] = [BOT]  # nor for its bot's name; BotLogin tests the asking
 os.environ['MAGEHAND_NO_UPDATE_CHECK'] = '1'  # tests never ask GitHub for the latest version
 # Nor for the agents' rules page, which status, check, verify and new refresh in an app checkout; WorkflowRules
 # tests the real one.
@@ -4676,7 +4678,7 @@ class WorkflowRules(unittest.TestCase):
             self.assertEqual('out of date' in self.session(stale), told, text)
 
 
-BOT_PATH = f"/collaborators/{magehand.BOT}"
+BOT_PATH = f"/collaborators/{magehand.bot_login()}"
 
 
 class RepoConformance(unittest.TestCase):
@@ -4836,7 +4838,7 @@ class RepoConformance(unittest.TestCase):
                               ('admin admin', 'write')):
             got = self.with_gh(dict(self.answers(), **{BOT_PATH + '/permission': (0, answer + '\n', '')}))['bot']
             self.assertEqual(got, state, answer)
-        invited = (0, json.dumps([{'invitee': {'login': 'someone-else'}}, {'invitee': {'login': magehand.BOT},
+        invited = (0, json.dumps([{'invitee': {'login': 'someone-else'}}, {'invitee': {'login': magehand.bot_login()},
                                                                            'permissions': 'write'}]), '')
         self.assertEqual(self.with_gh(dict(self.answers(bot=gone), **{'/invitations': invited}))['bot'], 'invited')
         # Invitations only an admin can list: unknown, not missing.
@@ -5025,7 +5027,7 @@ class PrReady(unittest.TestCase):
             head = 'b' * 40 if pushed and state['reads'] > 1 else 'a' * 40
             return {'number': 12, 'url': f'https://github.com/{owner}/demo/pull/12', 'state': 'OPEN',
                     'isDraft': draft, 'headRefOid': head, 'author': {'login': author}, 'statusCheckRollup': checks,
-                    'reviewRequests': [{'login': magehand.BOT}] if state['requested'] else []}
+                    'reviewRequests': [{'login': magehand.bot_login()}] if state['requested'] else []}
 
         def gh(*args, **kw):
             writes.append(args)
@@ -5087,8 +5089,8 @@ class PrReady(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([w[:2] for w in writes], [('api', '-X'), ('pr', 'ready')])
         self.assertEqual(writes[0][3:], ('repos/davidlarrimore/demo/pulls/12/requested_reviewers',
-                                         '-f', f'reviewers[]={magehand.BOT}'))
-        self.assertIn(f'requested {magehand.BOT} (confirmed)', out)
+                                         '-f', f'reviewers[]={magehand.bot_login()}'))
+        self.assertIn(f'requested {magehand.bot_login()} (confirmed)', out)
         self.assertIn('`magehand pr watch 12`', out.splitlines()[-1])
 
     def test_a_request_that_did_not_stick_says_why_and_leaves_the_draft(self):
@@ -5105,7 +5107,7 @@ class PrReady(unittest.TestCase):
             self.assertIn(step, out.splitlines()[-1])
         # another owner's repo: magehand new can't repair it
         _, out, _ = self.run_pr(sticks=False, access='missing', owner='someone')
-        self.assertIn(f'ask someone to add {magehand.BOT} with write', out)
+        self.assertIn(f'ask someone to add {magehand.bot_login()} with write', out)
         report = json.loads(self.run_pr(sticks=False, access='missing', json_out=True)[1])
         self.assertEqual((report['ok'], report['requested'], report['changed']), (False, False, []))
 
@@ -5131,10 +5133,10 @@ class PrReady(unittest.TestCase):
         code, out, writes = self.run_pr(draft=False, requested_before=True)
         self.assertEqual((code, writes), (0, []))
         self.assertIn('already ready', out)
-        code, out, writes = self.run_pr(author=magehand.BOT)
+        code, out, writes = self.run_pr(author=magehand.bot_login())
         self.assertEqual([w[:2] for w in writes], [('pr', 'ready')])  # never requests the author's own review
         self.assertIn('the owner reviews', out.splitlines()[-1])
-        code, out, writes = self.run_pr(author=magehand.BOT, draft=False)
+        code, out, writes = self.run_pr(author=magehand.bot_login(), draft=False)
         self.assertEqual((code, writes), (0, []))
         self.assertIn('no review is requested', out)
 
@@ -5188,7 +5190,7 @@ class SpecCommand(unittest.TestCase):
                 magehand.cmd_spec(a)
         return end.exception.code, out.getvalue(), calls
 
-    def answer(self, asked=9001, verdict='ready', mode='check', who=magehand.BOT):
+    def answer(self, asked=9001, verdict='ready', mode='check', who=BOT):
         head = f'**Spec {mode}: `{verdict}`** · summary' if verdict else f'**Spec {mode}: could not judge it.** no worker'
         return {'user': {'login': who}, 'body': f'{magehand.SPEC_REPLY_MARK}{asked} -->\n{head}\n\n| R1 | `ok` |',
                 'html_url': self.URL + '#c'}
@@ -5243,7 +5245,7 @@ class SpecCommand(unittest.TestCase):
     def ago(minutes):
         return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60 * minutes))
 
-    def comment(self, body, at, who=magehand.BOT, id_=None):
+    def comment(self, body, at, who=BOT, id_=None):
         return {'databaseId': id_, 'author': {'login': who}, 'body': body, 'createdAt': at}
 
     def issue(self, edited, *checks):
@@ -5521,10 +5523,10 @@ class PrAnswer(unittest.TestCase):
     def run_answer(self, *args, reviews=None, comments=(), state='OPEN', fail=None, timeout=False):
         posted = []
         reviews = reviews if reviews is not None else [
-            {'id': 'PRR_old', 'author': {'login': magehand.BOT},
+            {'id': 'PRR_old', 'author': {'login': magehand.bot_login()},
              'body': '**OpenClaw code review** · old\n1. **should fix** `x`: old', 'commit': {'oid': '9' * 40}},
             {'id': 'PRR_own', 'author': {'login': 'davidlarrimore'}, 'body': 'looks good', 'commit': {'oid': 'a' * 40}},
-            {'id': 'PRR_new', 'author': {'login': magehand.BOT}, 'body': self.REVIEW, 'commit': {'oid': 'a' * 40}}]
+            {'id': 'PRR_new', 'author': {'login': magehand.bot_login()}, 'body': self.REVIEW, 'commit': {'oid': 'a' * 40}}]
 
         def gh_query(*a):
             # The builder's and OpenClaw's tokens can't read reviewRequests (read:org): pr answer never asks for it.
@@ -5573,7 +5575,7 @@ class PrAnswer(unittest.TestCase):
         self.assertIn("answer or fix finding 2, then request OpenClaw's review again: `magehand pr ready 12`", last)
         # #141's review: the builder's repo-only token can't run pr ready; gh can re-request the review.
         self.assertIn('with a token without read:org (the builder\'s; REST needs only repo) `gh api -X POST '
-                      f'repos/davidlarrimore/demo/pulls/12/requested_reviewers -f reviewers[]={magehand.BOT}`', last)
+                      f'repos/davidlarrimore/demo/pulls/12/requested_reviewers -f reviewers[]={magehand.bot_login()}`', last)
 
     def test_answered_findings_are_marked_and_only_for_this_review(self):
         comments = [{'body': '<!-- answer review=PRR_new finding=1 -->\nanswer'},
@@ -5585,8 +5587,8 @@ class PrAnswer(unittest.TestCase):
 
     def test_a_second_review_of_the_same_commit_starts_clean(self):
         # #140's review: a same-head re-review shares the commit, so answers bind to the review's id.
-        reviews = [{'id': 'PRR_first', 'author': {'login': magehand.BOT}, 'body': self.REVIEW, 'commit': {'oid': 'a' * 40}},
-                   {'id': 'PRR_second', 'author': {'login': magehand.BOT}, 'body': self.REVIEW, 'commit': {'oid': 'a' * 40}}]
+        reviews = [{'id': 'PRR_first', 'author': {'login': magehand.bot_login()}, 'body': self.REVIEW, 'commit': {'oid': 'a' * 40}},
+                   {'id': 'PRR_second', 'author': {'login': magehand.bot_login()}, 'body': self.REVIEW, 'commit': {'oid': 'a' * 40}}]
         code, out, _, _ = self.run_answer(reviews=reviews, comments=[{'body': '<!-- answer review=PRR_first finding=1 -->'}])
         self.assertIn('1  should fix', out.splitlines()[0])
         self.assertIn('2 blocker or should-fix not answered', out)
@@ -5640,11 +5642,11 @@ class PrWatch(unittest.TestCase):
     def pr(self, state='OPEN', draft=False, checks=GREEN, review=None, assigned=False, requested=False, labels=(),
            author='davidlarrimore'):
         reviews = [{'author': {'login': who}, 'state': s, 'commit': {'oid': c}, 'body': f'review {s}'}
-                   for who, s, c in ((r if len(r) == 3 else (magehand.BOT, *r)) for r in (review or []))]
+                   for who, s, c in ((r if len(r) == 3 else (magehand.bot_login(), *r)) for r in (review or []))]
         return {'number': 12, 'url': 'https://github.com/davidlarrimore/demo/pull/12', 'state': state,
                 'isDraft': draft, 'headRefOid': self.HEAD, 'author': {'login': author},
-                'statusCheckRollup': checks, 'reviewRequests': [{'login': magehand.BOT}] if requested else [],
-                'reviews': reviews, 'assignees': [{'login': magehand.BOT}] if assigned else [],
+                'statusCheckRollup': checks, 'reviewRequests': [{'login': magehand.bot_login()}] if requested else [],
+                'reviews': reviews, 'assignees': [{'login': magehand.bot_login()}] if assigned else [],
                 'labels': [{'name': n} for n in labels]}
 
     def step(self, pr, memory=None, now=0, threads=()):
@@ -5712,7 +5714,7 @@ class PrWatch(unittest.TestCase):
         # homelab#742: OpenClaw merges a PR that closes an issue only once its head's latest verdict is `met`.
         H = self.HEAD
 
-        def said(*verdicts, who=magehand.BOT, author='davidlarrimore', body='Closes #5'):
+        def said(*verdicts, who=BOT, author='davidlarrimore', body='Closes #5'):
             return {**self.pr(review=[('APPROVED', H)], author=author), 'body': body, 'comments': [
                 {'author': {'login': who}, 'body': f'<!-- spec-verdict sha={sha} issues=5 decision={d} -->\n**Spec verify**'}
                 for sha, d in verdicts]}
@@ -5789,7 +5791,7 @@ class PrWatch(unittest.TestCase):
         builders['reviews'][0]['body'] = pr['reviews'][0]['body']
         self.assertEqual(self.step(builders)[0], 'held')
         builders.update(labels=[], body='Closes #91', comments=[
-            {'author': {'login': magehand.BOT}, 'body': f'<!-- spec-verdict sha={H} issues=91 decision=not_met -->'}])
+            {'author': {'login': magehand.bot_login()}, 'body': f'<!-- spec-verdict sha={H} issues=91 decision=not_met -->'}])
         self.assertEqual(self.step(builders)[0], 'findings')
         builders['comments'] = []
         got, what, _ = self.step(builders)
@@ -5854,7 +5856,7 @@ class PrWatch(unittest.TestCase):
             self.assertIn(what, got)
 
     def test_openclaws_own_pr_follows_the_owners_latest_verdict(self):
-        H, own = self.HEAD, magehand.BOT
+        H, own = self.HEAD, magehand.bot_login()
         self.assertIsNone(self.step(self.pr(author=own))[0])
         changes = self.pr(author=own, review=[('davidlarrimore', 'CHANGES_REQUESTED', H)])
         self.assertEqual(self.step(changes)[0], 'findings')
@@ -5935,7 +5937,7 @@ class PrWatch(unittest.TestCase):
     def test_findings_print_the_review_and_open_threads(self):
         code, out, err = self.run_watch(
             [self.pr(requested=True), self.pr(assigned=True), self.pr(review=[('COMMENTED', self.HEAD)])],
-            [self.thread('T1', magehand.BOT), self.thread('T2', magehand.BOT, resolved=True),
+            [self.thread('T1', magehand.bot_login()), self.thread('T2', magehand.bot_login(), resolved=True),
              self.thread('T3', 'davidlarrimore')])
         self.assertEqual(code, 1)
         self.assertIn('review COMMENTED', out)
@@ -5947,9 +5949,9 @@ class PrWatch(unittest.TestCase):
         self.assertNotIn('reviewing it', out)
 
     def test_on_openclaws_own_pr_the_owners_threads_are_listed(self):
-        own = self.pr(author=magehand.BOT, review=[('davidlarrimore', 'COMMENTED', self.HEAD)])
+        own = self.pr(author=magehand.bot_login(), review=[('davidlarrimore', 'COMMENTED', self.HEAD)])
         own['reviews'][0]['body'] = ''
-        code, out, _ = self.run_watch([own], [self.thread('T1', magehand.BOT), self.thread('T3', 'davidlarrimore')])
+        code, out, _ = self.run_watch([own], [self.thread('T1', magehand.bot_login()), self.thread('T3', 'davidlarrimore')])
         self.assertEqual(code, 1)
         self.assertIn('T3.py:3 (thread T3)', out)
         self.assertNotIn('T1.py', out)
@@ -7168,7 +7170,7 @@ class Release(unittest.TestCase):
         """gh_query/gh_probe/collect_status for plan_release over one app, two merged PRs (#8, #9) since v1.0.0.
         Commits are c8 and c9; a commit's PRs, a PR's reviews and the checks default to a green, approved state."""
         app, head = self.APP, self.HEAD
-        approved = lambda n: [{'user': {'login': magehand.BOT}, 'state': 'APPROVED', 'commit_id': f'h{n}'}]  # noqa: E731
+        approved = lambda n: [{'user': {'login': magehand.bot_login()}, 'state': 'APPROVED', 'commit_id': f'h{n}'}]  # noqa: E731
         data = {
             app + 'commits/main': {'sha': head, 'commit': {'message': 'x'}},
             'user': {'login': magehand.OWNER},
@@ -9940,7 +9942,7 @@ class Jobs(unittest.TestCase):
                 code, out, _ = self.run_main('job', 'ls')
                 data = json.loads(self.run_main('job', 'ls', '--json')[1])
             self.assertEqual(code, 0)
-            self.assertEqual(calls[0], ('api', f'repos/davidlarrimore/demo/issues?state=all&creator={magehand.BOT}&per_page=100'))
+            self.assertEqual(calls[0], ('api', f'repos/davidlarrimore/demo/issues?state=all&creator={magehand.bot_login()}&per_page=100'))
             self.assertIn(f'dev as the platform published it at {as_of[11:16]}Z', out)
             self.assertEqual('OVER 2 HOURS OLD' in out, stale)
             self.assertIn('✗ collect-9 2026-10-28 06:15Z, 60s', out)
@@ -12411,10 +12413,10 @@ class ProductionRuleset(unittest.TestCase):
     """A Railway app's `production` branch: only the owner (admin) and the deploy step (the bot) move it."""
 
     GOOD = dict(magehand.PRODUCTION_RULESET, id=9, bypass_actors=magehand.PRODUCTION_RULESET['bypass_actors'] + [
-        {'actor_id': 42, 'actor_type': 'User', 'bypass_mode': 'always'}])
+        {'actor_id': magehand.BOT_ID, 'actor_type': 'User', 'bypass_mode': 'always'}])
 
     def test_problems(self):
-        self.assertEqual(magehand.production_ruleset_problems(self.GOOD, 42), [])
+        self.assertEqual(magehand.production_ruleset_problems(self.GOOD, magehand.BOT_ID), [])
         cases = ((dict(self.GOOD, enforcement='evaluate'), 'enforcement'),
                  (dict(self.GOOD, conditions={'ref_name': {'include': ['~DEFAULT_BRANCH']}}), 'production branch'),
                  (dict(self.GOOD, rules=[{'type': 'deletion'}]), 'creation, update'),
@@ -12422,9 +12424,9 @@ class ProductionRuleset(unittest.TestCase):
                      {'actor_id': 4, 'actor_type': 'RepositoryRole'}]), 'lets others'),
                  (dict(self.GOOD, bypass_actors=magehand.PRODUCTION_RULESET['bypass_actors']), 'not on its bypass'))
         for ruleset, why in cases:
-            self.assertIn(why, '; '.join(magehand.production_ruleset_problems(ruleset, 42)), why)
+            self.assertIn(why, '; '.join(magehand.production_ruleset_problems(ruleset, magehand.BOT_ID)), why)
         unread = {k: v for k, v in self.GOOD.items() if k != 'bypass_actors'}
-        self.assertIsNone(magehand.production_ruleset_problems(unread, 42))
+        self.assertIsNone(magehand.production_ruleset_problems(unread, magehand.BOT_ID))
 
     def fake(self, existing=None):
         self.posted = []
@@ -12437,8 +12439,6 @@ class ProductionRuleset(unittest.TestCase):
                 return 0, json.dumps([{'id': 9, 'name': existing['name']}] if existing else []), ''
             if args[1] == 'repos/davidlarrimore/shop/rulesets/9':
                 return 0, json.dumps(existing), ''
-            if args[1] == 'users/davidlarrimore-bot':
-                return 0, '42\n', ''
             return 1, '', 'unexpected'
         patch = mock.patch.object(magehand, 'gh_cli', gh)
         patch.start()
@@ -12472,6 +12472,17 @@ class ProductionRuleset(unittest.TestCase):
         self.assertNotIn('add the ruleset', steps[0])
 
 
+class BotLogin(unittest.TestCase):
+    def test_its_name_is_asked_by_number_once_and_a_renamed_bot_is_still_the_bot(self):
+        for answer, name in (((0, 'dkl-bot-homelab\n', ''), 'dkl-bot-homelab'), ((1, '', 'HTTP 403'), 'davidlarrimore-bot'),
+                             ((0, 'two names\n', ''), 'davidlarrimore-bot'), ((None, '', 'no gh'), 'davidlarrimore-bot')):
+            with self.subTest(answer), mock.patch.object(magehand, 'BOT_NAME', []), \
+                    mock.patch.object(magehand, 'gh_probe', return_value=answer) as asked:
+                self.assertEqual([magehand.bot_login(), magehand.bot_login()], [name] * 2)
+                self.assertTrue(magehand.requested({'reviewRequests': [{'login': name}]}))
+                asked.assert_called_once_with('api', f'user/{magehand.BOT_ID}', '--jq', '.login')
+
+
 class NewRailway(unittest.TestCase):
     """`new --host railway`: the Railway scaffold and the production ruleset; the register decides afterwards."""
 
@@ -12489,8 +12500,6 @@ class NewRailway(unittest.TestCase):
             inner = magehand.gh_cli
 
             def gh(*args, **kwargs):
-                if args[:2] == ('api', 'users/davidlarrimore-bot'):
-                    return 0, '42\n', ''
                 if args[:3] == ('api', '-H', 'Accept: application/vnd.github.raw'):  # no deploy/app.yaml yet
                     return 1, '', 'gh: Not Found (HTTP 404)'
                 return inner(*args, **kwargs)
@@ -12508,7 +12517,7 @@ class NewRailway(unittest.TestCase):
         self.assertEqual((report['host'], report['production']), ('railway', 'created'))
         production = [json.loads(body) for body in self.posted if 'production' in body]
         self.assertEqual(production[0]['conditions']['ref_name']['include'], ['refs/heads/production'])
-        self.assertIn({'actor_id': 42, 'actor_type': 'User', 'bypass_mode': 'always'}, production[0]['bypass_actors'])
+        self.assertIn({'actor_id': magehand.BOT_ID, 'actor_type': 'User', 'bypass_mode': 'always'}, production[0]['bypass_actors'])
         self.assertIn('production register', report['next'])
 
     def test_a_failed_production_ruleset_names_the_rerun_with_its_host(self):
