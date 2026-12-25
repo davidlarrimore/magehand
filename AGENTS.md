@@ -79,8 +79,8 @@
   from the template; it never removes anything, edits an existing ruleset or
   changes visibility; and, in the repo's checkout only, the scaffold's missing
   files and AGENTS.md's platform rules, never overwriting another file), `magehand spec check|verify` (one comment,
-  `/spec check` on an issue or `/spec verify` on a PR, which OpenClaw answers there; nothing in a repo where it doesn't answer), `magehand pr ready` (a green PR marked ready and
-  OpenClaw's review requested, then read back; as whoever `gh` is signed in
+  `/spec check` on an issue or `/spec verify` on a PR, which the homelab bot answers there; nothing in a repo where it doesn't answer), `magehand pr ready` (a green PR marked ready and
+  the homelab bot's review requested, then read back; as whoever `gh` is signed in
   as) and `magehand release` (a tag
   and release on an app's repo), both as the owner through `gh`, and
   in a checkout of one of the homelab's repos only, `magehand verify`'s

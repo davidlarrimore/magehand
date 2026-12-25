@@ -3523,7 +3523,7 @@ class Skill(unittest.TestCase):
         self.assertFalse(magehand.old_skill(mine))  # another file in it: not only what magehand wrote
 
     def test_a_managed_copy_installs_no_plugin_and_writes_no_skills(self):
-        # OpenClaw's VM (homelab#1422 step 6): the builder loads the plugin itself; its reviewers and coding workers
+        # The agents' VM (homelab#1422 step 6): the builder loads the plugin itself; its reviewers and coding workers
         # load no platform skills, so nothing is written to Claude Code's or Codex's skills folder, and GitHub isn't read.
         self.codex.mkdir()
         old = self.old_skill(self.claude)
@@ -3587,7 +3587,7 @@ class Skill(unittest.TestCase):
 
 
 class New(unittest.TestCase):
-    """magehand new: the app's private repo from the template, with OpenClaw's bot invited."""
+    """magehand new: the app's private repo from the template, with the homelab bot invited."""
 
     def setUp(self):
         self.saved = magehand.gh_cli
@@ -5161,7 +5161,7 @@ class PrReady(unittest.TestCase):
 
 
 class SpecCommand(unittest.TestCase):
-    """`spec check|verify`: one command comment, then OpenClaw's answer to exactly that comment."""
+    """`spec check|verify`: one command comment, then the homelab bot's answer to exactly that comment."""
     URL = 'https://github.com/davidlarrimore/demo/issues/12'
 
     def run_spec(self, mode, reads, post=(0, '9001\n', ''), json_=False, timeout=None, body='', graph=None,
@@ -5218,7 +5218,7 @@ class SpecCommand(unittest.TestCase):
         with mock.patch.object(magehand, 'BOT_NAME', []), \
                 mock.patch.object(magehand, 'gh_probe', return_value=(1, '', 'HTTP 502')):
             code, _, calls = self.run_spec('check', [])
-        self.assertIn("the name of OpenClaw's bot (HTTP 502)", str(code))
+        self.assertIn("the name of the homelab bot (HTTP 502)", str(code))
         self.assertFalse([c for c in calls if '-f' in c])
 
     def test_check_posts_one_command_and_prints_the_answer_to_it(self):
@@ -5234,7 +5234,7 @@ class SpecCommand(unittest.TestCase):
 
     def test_exit_and_next_follow_the_verdict(self):
         for mode, verdict, code_, step in (
-                ('verify', 'met', 0, '`magehand pr watch 12`'), ('verify', 'not_met', 1, '`magehand pr ready 12` (OpenClaw verifies the new head)'),
+                ('verify', 'met', 0, '`magehand pr watch 12`'), ('verify', 'not_met', 1, '`magehand pr ready 12` (the homelab bot verifies the new head)'),
                 ('check', 'fix_spec', 1, '`magehand spec check 12` again'), ('check', None, 1, 'could not judge')):
             with self.subTest(mode=mode, verdict=verdict):
                 code, out, calls = self.run_spec(mode, [([self.answer(verdict=verdict, mode=mode)], None)], json_=True)
@@ -5275,7 +5275,7 @@ class SpecCommand(unittest.TestCase):
         return {'databaseId': id_, 'author': {'login': who}, 'body': body, 'createdAt': at}
 
     def issue(self, edited, *checks):
-        """An issue last edited at `edited`, with OpenClaw's check answers (verdict, at)."""
+        """An issue last edited at `edited`, with the homelab bot's check answers (verdict, at)."""
         return {'lastEditedAt': edited, 'comments': {'nodes': [
             self.comment(f'{magehand.SPEC_REPLY_MARK}1 -->\n**Spec check: `{v}`** · summary', at) for v, at in checks]}}
 
@@ -5314,7 +5314,7 @@ class SpecCommand(unittest.TestCase):
                                             ('ready', '2026-12-01T13:00:00Z'))))
         someone = self.issue('2026-12-01T12:00:00Z', ('ready', '2026-12-01T13:00:00Z'))
         someone['comments']['nodes'][0]['author'] = {'login': 'someone'}
-        self.assertIsNone(edited(someone))  # only OpenClaw's answer is a check
+        self.assertIsNone(edited(someone))  # only the homelab bot's answer is a check
 
     def test_verify_waits_on_an_earlier_one_with_no_answer_instead_of_asking_again(self):
         at = self.ago(10)
@@ -5371,7 +5371,7 @@ class SpecCommand(unittest.TestCase):
         self.assertEqual([c for c in calls if '-f' in c and c[1] != 'graphql'], [])
 
     def test_where_it_is_not_answered_it_stops_at_once_and_posts_nothing(self):
-        # homelab#1506: in a repo OpenClaw doesn't answer, `/spec check` was posted and waited on for 45 minutes.
+        # homelab#1506: in a repo the homelab bot doesn't answer, `/spec check` was posted and waited on for 45 minutes.
         for mode in ('check', 'verify'):
             with self.subTest(mode=mode):
                 code, out, calls = self.run_spec(mode, [], answered=(False, 'demo is not an app\'s code repo'))
@@ -5380,7 +5380,7 @@ class SpecCommand(unittest.TestCase):
                 self.assertEqual([c for c in calls if '-f' in c], [])  # nothing posted, nothing read after
                 self.assertEqual([c for c in calls if c[0] == 'api'], [])
                 self.assertEqual(self.clock[0], 0.0)  # no wait at all
-                self.assertIn(f'not asked: OpenClaw answers `/spec {mode}` in an app\'s code repo', out)
+                self.assertIn(f'not asked: the homelab bot answers `/spec {mode}` in an app\'s code repo', out)
                 self.assertIn('demo is not an app\'s code repo', out)
                 self.assertIn('nothing was posted', out.splitlines()[-1])
                 self.assertTrue(out.splitlines()[-1].startswith('next: '))
@@ -5401,7 +5401,7 @@ class SpecCommand(unittest.TestCase):
         code, out, calls = self.run_spec('check', [([self.answer()], None)], answered=(None, why))
         self.assertEqual(code, 0)
         self.assertEqual(len([c for c in calls if c[0] == 'api' and '-f' in c]), 1)
-        self.assertIn(f'could not confirm OpenClaw answers `/spec check` in davidlarrimore/demo ({why}); asking anyway',
+        self.assertIn(f'could not confirm the homelab bot answers `/spec check` in davidlarrimore/demo ({why}); asking anyway',
                       self.err.getvalue())
         # and if no answer comes, the result says it was never confirmed
         code, out, _ = self.run_spec('check', [], answered=(None, why), timeout=1)
@@ -5531,10 +5531,10 @@ class SpecCommand(unittest.TestCase):
 
 
 class PrAnswer(unittest.TestCase):
-    """`pr answer` (homelab#743): lists the numbered findings of OpenClaw's latest code review, marks the answered
+    """`pr answer` (homelab#743): lists the numbered findings of the homelab bot's latest code review, marks the answered
     ones, answers one with a PR comment that names the finding and the review, then points at `pr ready`."""
 
-    REVIEW = ('**OpenClaw code review** · risk: medium · `aaaaaaa`\nWhat changes: x.\n\n**Findings**\n'
+    REVIEW = ('**Code review** · risk: medium · `aaaaaaa`\nWhat changes: x.\n\n**Findings**\n'
               '1. **should fix** `app/a.py:10`: A race between two writers pairs the wrong note.\n'
               '2. **blocker** `app/b.py:20`: "Eleven or more years" reads as **no minimum**.\n'
               '3. **nit** `web/d.ts:5`: naming.\nRecommendation: approve after fixing 1 and 2\n')
@@ -5555,7 +5555,7 @@ class PrAnswer(unittest.TestCase):
             {'id': 'PRR_new', 'author': {'login': magehand.bot_login()}, 'body': self.REVIEW, 'commit': {'oid': 'a' * 40}}]
 
         def gh_query(*a):
-            # The builder's and OpenClaw's tokens can't read reviewRequests (read:org): pr answer never asks for it.
+            # The builder's and the homelab bot's tokens can't read reviewRequests (read:org): pr answer never asks for it.
             self.assertFalse(any('reviewRequests' in x for x in a), a)
             if 'reviews,comments' in a:
                 return {'reviews': reviews, 'comments': list(comments)}, None
@@ -5583,22 +5583,29 @@ class PrAnswer(unittest.TestCase):
         self.assertIn('1  should fix  app/a.py:10  A race between two writers', lines[0])
         self.assertIn('2  blocker     app/b.py:20  "Eleven or more years" reads as no minimum.', lines[1])
         self.assertIn('3  nit         web/d.ts:5  naming.', lines[2])
-        self.assertIn("OpenClaw's review of aaaaaaa: 3 finding(s), 2 blocker or should-fix not answered", out)
+        self.assertIn("the homelab bot's review of aaaaaaa: 3 finding(s), 2 blocker or should-fix not answered", out)
         self.assertIn('magehand pr answer 12 K -m', lines[-1])
         # #141's review: review requests aren't read here, so --json says null, never false.
         code, out, _, _ = self.run_answer('--json')
         self.assertIsNone(json.loads(out)['requested'])
+
+    def test_a_review_with_the_title_until_2026_12_25_is_read(self):  # homelab#1607
+        old = {'id': 'PRR_o', 'author': {'login': magehand.bot_login()}, 'commit': {'oid': 'a' * 40},
+               'body': '<!-- x -->\n' + self.REVIEW.replace('**Code review**', '**OpenClaw code review**')}
+        self.assertIn('3 finding(s)', self.run_answer(reviews=[old])[1])
+        said = {**old, 'body': 'A code review is not this: `**Code review**`'}
+        self.assertIn('has not reviewed it yet', self.run_answer(reviews=[said])[1])
 
     def test_answers_a_finding_with_a_comment_naming_it(self):
         code, out, err, posted = self.run_answer('1', '-m', 'condition 1 fails: one owner, one tab writes notes')
         self.assertEqual(code, 0)
         (args, body), = posted
         self.assertEqual(args[:2], ('pr', 'comment'))
-        self.assertEqual(body, '<!-- answer review=PRR_new finding=1 -->\n**Answer to finding 1** of OpenClaw\'s '
+        self.assertEqual(body, '<!-- answer review=PRR_new finding=1 -->\n**Answer to finding 1** of the homelab bot\'s '
                                'review of `aaaaaaa` (`app/a.py:10`): condition 1 fails: one owner, one tab writes notes\n')
         self.assertIn('answered finding 1', err)
         last = out.splitlines()[-1]
-        self.assertIn("answer or fix finding 2, then request OpenClaw's review again: `magehand pr ready 12`", last)
+        self.assertIn("answer or fix finding 2, then request the homelab bot's review again: `magehand pr ready 12`", last)
         # #141's review: the builder's repo-only token can't run pr ready; gh can re-request the review.
         self.assertIn('with a token without read:org (the builder\'s; REST needs only repo) `gh api -X POST '
                       f'repos/davidlarrimore/demo/pulls/12/requested_reviewers -f reviewers[]={magehand.bot_login()}`', last)
@@ -5644,7 +5651,7 @@ class PrAnswer(unittest.TestCase):
     def test_no_review_yet_and_a_closed_pr(self):
         code, out, _, _ = self.run_answer(reviews=[])
         self.assertEqual(code, 1)
-        self.assertIn('OpenClaw has not reviewed it yet', out)
+        self.assertIn('the homelab bot has not reviewed it yet', out)
         code, out, _, _ = self.run_answer(state='MERGED')  # unanswered findings, but closed: nothing more to do
         self.assertIn('nothing more: the PR is closed', out.splitlines()[-1])
         code, out, _, _ = self.run_answer('1', '-m', 'x', state='MERGED')
@@ -5737,7 +5744,7 @@ class PrWatch(unittest.TestCase):
         self.assertEqual(self.step(self.pr(checks=mixed))[0], 'failed')
 
     def test_a_verify_verdict_that_isnt_met_is_findings(self):
-        # homelab#742: OpenClaw merges a PR that closes an issue only once its head's latest verdict is `met`.
+        # homelab#742: the homelab bot merges a PR that closes an issue only once its head's latest verdict is `met`.
         H = self.HEAD
 
         def said(*verdicts, who=BOT, author='davidlarrimore', body='Closes #5'):
@@ -5763,7 +5770,7 @@ class PrWatch(unittest.TestCase):
                 self.assertIsNone(got, what)
                 self.assertIn('waiting for the queue', what)
         # Gated, and no verdict for this head yet: the verify is what it waits for, not the queue.
-        for name, pr in (('an older head', said(('b' * 40, 'not_met'))), ('not OpenClaw', said((H, 'not_met'), who='x'))):
+        for name, pr in (('an older head', said(('b' * 40, 'not_met'))), ('not the homelab bot', said((H, 'not_met'), who='x'))):
             with self.subTest(name):
                 got, what, _ = self.step(pr)
                 self.assertIsNone(got, what)
@@ -5789,14 +5796,14 @@ class PrWatch(unittest.TestCase):
         # Not gated: the queue's own stall, as before.
         got, what, step = self.step(self.pr(review=[('APPROVED', H)]), {}, now=0)
         got, what, step = self.step(self.pr(review=[('APPROVED', H)]), {'approved': 0}, now=magehand.WATCH_UNMERGED + 1)
-        self.assertIn("OpenClaw's queue", step)
+        self.assertIn("the lab's queue", step)
 
     def test_a_clean_review_openclaw_could_not_approve_says_why(self):
-        # designer-service#92: the owner's push made the builder's head his; OpenClaw's review recommended approval and
+        # designer-service#92: the owner's push made the builder's head his; the homelab bot's review recommended approval and
         # was a comment, and the watch said "the owner decides the merge". Its own line now says why and what merges it.
         H = self.HEAD
         pr = self.pr(review=[('COMMENTED', H)], author='homelab-builder')
-        pr['reviews'][0]['body'] = ('**OpenClaw code review** · risk: low\nFindings:\nNo problems found.\n'
+        pr['reviews'][0]['body'] = ('**Code review** · risk: low\nFindings:\nNo problems found.\n'
                                     'Recommendation: approve.\n\n**Not approved, though the review is clean:** its head was '
                                     "written by someone on the builder's PR. **To merge it:** the builder or the owner pushes a head of their own.")
         got, what, step = self.step(pr)
@@ -5856,7 +5863,7 @@ class PrWatch(unittest.TestCase):
             with self.subTest(labels=labels, comments=comments):
                 self.assertEqual(self.step(pr(vm, labels=labels, comments=comments))[0], 'live-test')
         for p in (pr(vm, labels=['live-tested'], comments=[said(H)]),       # tested: the queue merges it
-                  pr(vm, labels=['live-tested'], comments=[said(H, 'davidlarrimore-bot')]),  # by OpenClaw's review
+                  pr(vm, labels=['live-tested'], comments=[said(H, 'davidlarrimore-bot')]),  # by the homelab bot's review
                   pr(['platform/openclaw/skills/x/SKILL.md']),           # not what it runs on its own
                   pr(['platform/allspark/skills/x/SKILL.md']),
                   pr(vm, url='https://github.com/davidlarrimore/demo/pull/12'),  # not the homelab
@@ -5874,7 +5881,7 @@ class PrWatch(unittest.TestCase):
     def test_waits(self):
         H = self.HEAD
         for pr, what in ((self.pr(draft=True, checks=[{'name': 't', 'status': 'IN_PROGRESS'}]), 'checks running'),
-                         (self.pr(requested=True), 'waiting for OpenClaw'),
+                         (self.pr(requested=True), 'waiting for the homelab bot'),
                          (self.pr(requested=True, assigned=True), 'reviewing'),
                          (self.pr(review=[('APPROVED', H)]), 'waiting for the queue'),
                          (self.pr(review=[('APPROVED', H)], checks=self.GREEN + [{'name': 'x', 'status': 'QUEUED'}]),
@@ -5971,7 +5978,7 @@ class PrWatch(unittest.TestCase):
         self.assertIn('review COMMENTED', out)
         self.assertIn('T1.py:3 (thread T1): comment T1', out)
         self.assertNotIn('T2', out)
-        self.assertNotIn('T3', out)  # on the owner's PR only OpenClaw's threads ask something
+        self.assertNotIn('T3', out)  # on the owner's PR only the homelab bot's threads ask something
         self.assertIn('magehand pr ready 12', out.splitlines()[-1])
         self.assertIn('reviewing it', err)  # progress on stderr
         self.assertNotIn('reviewing it', out)
@@ -6450,7 +6457,7 @@ class Approvals(unittest.TestCase):
         with mock.patch.object(magehand.shutil, 'which', lambda name: None):
             self.assertIsNone(magehand.codex_rules_problem('x.rules'))  # no codex CLI to ask
 
-    def test_skill_install_never_writes_approvals(self):  # OpenClaw's VM runs `skill --install`
+    def test_skill_install_never_writes_approvals(self):  # the agents' VM runs `skill --install`
         self.codex.mkdir(parents=True)
         with contextlib.redirect_stdout(io.StringIO()):
             magehand.main(['skill', '--install'])
@@ -6683,7 +6690,7 @@ class StaleAgents(unittest.TestCase):
 
 
 class ManagedCopy(unittest.TestCase):
-    """OpenClaw's VM (the managed copy): commands that can't work there say why and what to do instead."""
+    """The agents' VM (the managed copy): commands that can't work there say why and what to do instead."""
 
     def setUp(self):
         as_if_hooked(self)
@@ -7290,7 +7297,7 @@ class Release(unittest.TestCase):
                      'failing checks: scan', 'still has checks running: build', 'build of', 'deploy of',
                      'dev is not running'):
             self.assertIn(text, problems)
-        with mock.patch.object(magehand, 'github_identity', lambda: 'token'):  # OpenClaw's VM: GITHUB_TOKEN, no gh
+        with mock.patch.object(magehand, 'github_identity', lambda: 'token'):  # the agents' VM: GITHUB_TOKEN, no gh
             plan = self.plan(stages=stages, files=files, **reads)
         problems = ' | '.join(plan['problems'])
         self.assertIn("the GITHUB_TOKEN here is someone-else's (no gh): only davidlarrimore's release deploys "
@@ -8436,7 +8443,7 @@ class Status(unittest.TestCase):
         self.assertEqual(magehand.deploy_stage([self.pr(122, 'CLOSED')], self.HEAD)['state'], 'failed')
 
     def test_a_closed_duplicate_after_the_merged_deploy_pr_is_not_a_failure(self):
-        # mad-libs a7de361: homelab-apps#399 merged, then OpenClaw opened #400 for the same commit and closed it
+        # mad-libs a7de361: homelab-apps#399 merged, then the homelab bot opened #400 for the same commit and closed it
         prs = [self.pr(400, 'CLOSED'), self.pr(399, 'MERGED')]  # gh lists newest first
         stage = magehand.deploy_stage(prs, self.HEAD)
         self.assertEqual((stage['state'], stage['pr']), ('ok', 399))
@@ -8616,7 +8623,7 @@ class Status(unittest.TestCase):
         self.assertEqual((bypass['state'], bypass['next']),
                          ('failed', "ask the owner to fix the required checks in the repo's Settings > Rules"))
         self.assertEqual(self.lifecycle({'checks': None})['repo']['state'], 'unknown')
-        # OpenClaw's bot can't read the ruleset: unknown, never failed
+        # The homelab bot can't read the ruleset: unknown, never failed
         self.assertEqual(self.lifecycle({'ruleset': None})['repo']['state'], 'unknown')
         self.assertEqual(self.lifecycle({'archived': True, 'bot': None})['repo']['state'], 'unknown')
 
@@ -9934,9 +9941,9 @@ class Jobs(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn(f'dev: not checked (no cluster access configured on this machine ({said}); not published yet)', out)
             self.assertNotIn('localhost:8080', out)
-            self.assertIn('ask OpenClaw on Telegram', out.splitlines()[-1])
+            self.assertIn('ask Gimli on Slack', out.splitlines()[-1])
             self.assertEqual(data['cluster'], f'no cluster access configured on this machine ({said}); not published yet')
-            self.assertIn('ask OpenClaw on Telegram', data['next'])
+            self.assertIn('ask Gimli on Slack', data['next'])
         # any other kubectl failure is shown as kubectl said it
         with mock.patch.object(magehand, 'kubectl_json', lambda *a: (None, 'Forbidden: cronjobs is forbidden')):
             out = self.run_main('job', 'ls')[1]
@@ -9974,10 +9981,10 @@ class Jobs(unittest.TestCase):
             self.assertIn(f'dev as the platform published it at {as_of[11:16]}Z', out)
             self.assertEqual('OVER 2 HOURS OLD' in out, stale)
             self.assertIn('✗ collect-9 2026-10-28 06:15Z, 60s', out)
-            self.assertNotIn('kubectl -n demo-dev logs', out)  # no cluster here: logs come from OpenClaw
+            self.assertNotIn('kubectl -n demo-dev logs', out)  # no cluster here: logs come from Gimli
             self.assertEqual((data['source'], data['as_of'], data['stale']), ('platform', as_of, stale))
             self.assertEqual(data['jobs'][0]['dev']['runs'][0]['state'], 'failed')
-            self.assertIn('ask OpenClaw on Telegram for its logs', data['next'])
+            self.assertIn('ask Gimli on Slack for its logs', data['next'])
 
     def test_platform_status_says_why_it_has_none(self):
         cases = ((1, '', 'HTTP 404', "cannot read davidlarrimore/demo's issues (HTTP 404)"),
@@ -12054,7 +12061,7 @@ def host_map(**apps):
 
 
 class HostLookup(unittest.TestCase):
-    """Where an app runs: homelab-apps hosts.json on main (the production register, published by OpenClaw)."""
+    """Where an app runs: homelab-apps hosts.json on main (the production register, published by the homelab bot)."""
 
     def setUp(self):
         magehand.HOST_ENTRIES.clear()
@@ -12501,7 +12508,7 @@ class ProductionRuleset(unittest.TestCase):
 
 
 class BotLogin(unittest.TestCase):
-    """OpenClaw's bot by its account number: a rename changes nothing, and its old name is never used again."""
+    """The homelab bot by its account number: a rename changes nothing, and its old name is never used again."""
 
     def setUp(self):
         patch = mock.patch.object(magehand, 'BOT_NAME', [])
@@ -12524,7 +12531,7 @@ class BotLogin(unittest.TestCase):
             with self.subTest(answer), mock.patch.object(magehand, 'gh_cli', gh):
                 self.assertIsNone(magehand.bot_access(repo)[0])        # status and doctor: unknown, never "missing"
                 self.assertIsNone(magehand.platform_status(repo)[0])
-                with self.assertRaisesRegex(SystemExit, "the name of OpenClaw's bot"):
+                with self.assertRaisesRegex(SystemExit, "the name of the homelab bot"):
                     magehand.ensure_bot(repo)                          # `new`: nobody is invited
         self.assertEqual({args[1] for args in asked}, {f'user/{magehand.BOT_ID}'})
         with mock.patch.object(magehand, 'gh_probe', return_value=(0, 'new-bot\n', '')):
@@ -12790,7 +12797,7 @@ class RegisterLive(unittest.TestCase):
 
     def test_without_a_sync_pr_it_waits_for_the_sync(self):
         entry, _ = self.read(('shop:\n  live: true\n', None), pulls=[])
-        self.assertIn("catches up when OpenClaw's catalog sync publishes it", entry['live_note'])
+        self.assertIn("catches up when the lab's catalog sync publishes it", entry['live_note'])
         magehand.REGISTER_LIVE.clear()
         entry, _ = self.read(('shop:\n  live: true\n', None), pulls_err='HTTP 403')
         self.assertTrue(entry['live'])

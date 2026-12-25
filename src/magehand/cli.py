@@ -1,7 +1,7 @@
 """magehand: build homelab apps from anywhere, the same way everywhere.
 
 The developer CLI for apps on the homelab, used by the owner (Claude Code on
-the MacBook) and by OpenClaw's coding workers. `magehand --help` lists the
+the MacBook) and by the lab's coding workers. `magehand --help` lists the
 commands; `magehand COMMAND --help` explains each, with examples.
 
 Its writes are `magehand new` (an app's repo on GitHub) and `magehand release` (a tag and release on an
@@ -399,7 +399,7 @@ def registered_apps():
 
 
 # --- where an app runs: the lab or Railway ------------------------------------
-# The production register (homelab platform/prod-apps/apps.yaml) decides where each app runs; OpenClaw's
+# The production register (homelab platform/prod-apps/apps.yaml) decides where each app runs; the homelab bot's
 # catalog-sync publishes it to homelab-apps as hosts.json, beside catalog.yaml, so magehand and CI read it
 # without access to homelab. An app the map doesn't list runs in the lab. No command asks.
 HOSTS_FILE = 'hosts.json'
@@ -448,13 +448,13 @@ def read_host_entry(name):
     return entry
 
 
-SYNC_BRANCH = 'openclaw/sync-catalog'  # where OpenClaw's catalog sync keeps its PR in homelab-apps
+SYNC_BRANCH = 'openclaw/sync-catalog'  # where the lab's catalog sync keeps its PR in homelab-apps
 REGISTER_LIVE = {}  # register_live's answers for this run: one read of the register per app per command
 
 
 def register_live(name, entry):
     """`entry` (host_entry's) as the production register has it, when hosts.json says a Railway app is not live
-    yet. hosts.json is homelab-apps' copy of the register: OpenClaw's catalog sync publishes it through a PR the
+    yet. hosts.json is homelab-apps' copy of the register: the lab's catalog sync publishes it through a PR the
     owner approves, so it lags the register until that PR merges, and an app the owner had switched live read
     "not live yet" for hours (lfg-scout, 2026-12-03). When the register says live, its `live` and its names
     (`domain`, `dev`, `project`: they lag through the same PR) replace the copy's, and 'live_note' says why the
@@ -495,7 +495,7 @@ def read_register_live(name):
     pulls, err = gh_query('api', f'repos/{APPS_REPO}/pulls?head={OWNER}:{SYNC_BRANCH}&state=open')
     number = pulls[0].get('number') if not err and isinstance(pulls, list) and pulls else None
     when = (f'the catalog sync PR {APPS_REPO.split("/")[1]}#{number} merges with the change (the owner approves it)'
-            if number else "OpenClaw's catalog sync publishes it" + (f' (could not look for its PR: {err})'
+            if number else "the lab's catalog sync publishes it" + (f' (could not look for its PR: {err})'
                                                                      if err else ''))
     return found, f'live in the register; homelab-apps hosts.json catches up when {when}'
 
@@ -2417,7 +2417,7 @@ def cmd_app(a):
           f' deployment: {deployment})')
     print(f'  dev:      https://{name}-dev.{LAB}')
     if install_method() == 'managed':
-        pass  # OpenClaw's VM: no sign-in to report, and nothing it does needs one
+        pass  # the agents' VM: no sign-in to report, and nothing it does needs one
     elif left == UNREACHABLE:
         print(f'  sign-in:  unknown ({OPENBAO} is not reachable)')
     elif left is None:
@@ -2584,7 +2584,7 @@ def deploy_marks(prs):
 
 
 def deploy_stage(prs, head):
-    """Dev's deploy PR for the commit `head`: one that merged deployed it, whatever came after (OpenClaw can
+    """Dev's deploy PR for the commit `head`: one that merged deployed it, whatever came after (the homelab bot can
     open a duplicate for a commit just deployed and close it seconds later: homelab-apps#399 merged, #400
     closed); otherwise the newest."""
     marks = [m for m in deploy_marks(prs) if m[1] == head]
@@ -2778,7 +2778,7 @@ def argo_problem(application):
 NO_CLUSTER = re.compile(r'kubectl is not installed|localhost:8080|no configuration has been provided|'
                         r'current-context is not set|context was not found|kubectl has no context', re.I)
 # Where dev's job runs can be read when neither kubectl nor the platform's status issue has them.
-RUNS_ELSEWHERE = ("for dev's job runs, ask OpenClaw on Telegram (it reads dev), or run `magehand job ls` where kubectl "
+RUNS_ELSEWHERE = ("for dev's job runs, ask Gimli on Slack (it reads dev), or run `magehand job ls` where kubectl "
                   'reaches the cluster; failed and missed runs alert the owner either way')
 # The platform's copy of what only the cluster knows (homelab `homelab app publish-status`, every 5 minutes):
 # one bot-owned issue per app repo, its JSON (kubectl's CronJobs, Jobs and Pods, trimmed) in an HTML comment.
@@ -3399,8 +3399,8 @@ def repo_setup_stage(repo):
     short = repo.split('/', 1)[1]
     state = repo_state(repo)
     problems = [text for bad, text in (
-        (state['bot'] == 'missing', "OpenClaw's bot is not a collaborator, so its review can't be requested"),
-        (state['bot'] == 'read', "OpenClaw's bot can only read"),
+        (state['bot'] == 'missing', "the homelab bot is not a collaborator, so its review can't be requested"),
+        (state['bot'] == 'read', "the homelab bot can only read"),
         (state['ruleset'] == 'missing', f"no ruleset '{RULESET['name']}'"),
         (state['checks'] == 'missing', f"no ruleset '{CHECKS_RULESET['name']}' (failing checks don't stop a merge)"),
         (state['private'] is False, 'it is public'),
@@ -3420,13 +3420,13 @@ def repo_setup_stage(repo):
         repo_stage = {'state': 'failed', 'text': f"failing checks could still be merged ({state['checks_detail']})",
                       'next': "ask the owner to fix the required checks in the repo's Settings > Rules"}
     elif state['bot'] == 'invited':
-        repo_stage = {'state': 'pending', 'text': "OpenClaw's bot is invited; it accepts within about 5 minutes",
+        repo_stage = {'state': 'pending', 'text': "the homelab bot is invited; it accepts within about 5 minutes",
                       'next': 'wait, then `magehand pr ready N` on open PRs'}
     elif None in (state['bot'], state['ruleset'], state['checks'], state['private'], state.get('alerts')):
         repo_stage = {'state': 'unknown', 'text': 'setup not fully readable from this account (the rulesets, '
                       'invitations and security alerts need admin)'}
     else:
-        repo_stage = {'state': 'ok', 'text': "set up: private, OpenClaw's bot can write, main needs an approval and "
+        repo_stage = {'state': 'ok', 'text': "set up: private, the homelab bot can write, main needs an approval and "
                       'green checks'}
     return {'stage': 'repo', **repo_stage}
 
@@ -4042,7 +4042,7 @@ def cmd_release(a):
 
 # --- new: start an app's repo --------------------------------------------------------
 # A write magehand makes, to GitHub as the owner (never to the homelab): the
-# app's private repo from the template, with OpenClaw's bot as a collaborator.
+# app's private repo from the template, with the homelab bot as a collaborator.
 
 OWNER = APPS_REPO.split('/')[0]
 TEMPLATE_REPO = f'{OWNER}/homelab-app-template'
@@ -4228,7 +4228,7 @@ def gh_cli(*args, stdin=None, timeout=60):
 
 # The ruleset every app code repo carries (the same as homelab's "main: owner approves"): a PR needs one
 # approval of its latest push, so a merge is a pause for the owner; repo admins (the owner) can bypass it
-# through a pull request. OpenClaw's review (as the bot) or the owner's own approval satisfies it.
+# through a pull request. The homelab bot's review (as the bot) or the owner's own approval satisfies it.
 RULESET = {
     'name': 'main: owner approves', 'target': 'branch', 'enforcement': 'active',
     'conditions': {'ref_name': {'include': ['~DEFAULT_BRANCH'], 'exclude': []}},
@@ -4370,7 +4370,7 @@ def checks_status(repo):
 
 
 def bot_access(repo):
-    """(state, detail) of OpenClaw's bot on the repo: 'write' (write, maintain or admin), 'read' (a collaborator
+    """(state, detail) of the homelab bot on the repo: 'write' (write, maintain or admin), 'read' (a collaborator
     that can't push), 'invited' (an invitation is pending), 'missing', or None when it could not be read (no gh,
     no admin, rate limit, network: detail has the reason). A request for the bot's review only works on 'write':
     on the others `gh pr edit --add-reviewer` exits 0 and adds nobody."""
@@ -4398,7 +4398,7 @@ def bot_access(repo):
 
 
 def ensure_bot(repo):
-    """Make sure OpenClaw's bot can write to the repo: 'collaborator' (it already can), 'invited' (an invitation
+    """Make sure the homelab bot can write to the repo: 'collaborator' (it already can), 'invited' (an invitation
     is pending: new, renewed, or raised from read to write). Dies when GitHub refuses the invitation."""
     state, _ = bot_access(repo)
     if state == 'write':
@@ -4411,7 +4411,7 @@ def ensure_bot(repo):
     if state == 'read':
         print(f'{bot_login()}: raised from read to write', file=sys.stderr)
         return 'collaborator'
-    print(f'{bot_login()}: {"invitation renewed" if state == "invited" else "invited"} with write; OpenClaw accepts it '
+    print(f'{bot_login()}: {"invitation renewed" if state == "invited" else "invited"} with write; the homelab bot accepts it '
           'within about 5 minutes', file=sys.stderr)
     return 'invited'
 
@@ -4520,7 +4520,7 @@ def production_ruleset_problems(ruleset):
     if actors - {(5, 'RepositoryRole'), (BOT_ID, 'User')}:
         found.append('its bypass list lets others than the owner and the deploy step through')
     if (BOT_ID, 'User') not in actors:
-        found.append("OpenClaw's bot (the deploy step) is not on its bypass list, so a release never reaches production")
+        found.append("the homelab bot (the deploy step) is not on its bypass list, so a release never reaches production")
     return found
 
 
@@ -4568,7 +4568,7 @@ def ensure_production_ruleset(repo):
             {'actor_id': BOT_ID, 'actor_type': 'User', 'bypass_mode': 'always'}])
         code, _, detail = gh_cli('api', '-X', 'POST', f'repos/{repo}/rulesets', '--input', '-', stdin=json.dumps(body))
         if code == 0:
-            print(f"{repo}: ruleset '{name}' added (only you and the deploy step, OpenClaw's bot, may create, move or "
+            print(f"{repo}: ruleset '{name}' added (only you and the deploy step, the homelab bot, may create, move or "
                   f'delete {PRODUCTION_BRANCH})', file=sys.stderr)
             return 'created'
     print(f"{repo}: could not add the ruleset '{name}' ({detail or 'gh api failed'}); anyone who can push may "
@@ -4580,7 +4580,7 @@ def production_steps(repo, production):
     """What the production ruleset leaves you, from ensure_production_ruleset's result."""
     name = PRODUCTION_RULESET['name']
     if production == 'weak':
-        return [f"do:    fix the ruleset '{name}' in the repo's Settings > Rules: only the admin role and OpenClaw's bot may "
+        return [f"do:    fix the ruleset '{name}' in the repo's Settings > Rules: only the admin role and the homelab bot may "
                 f'create, move or remove the {PRODUCTION_BRANCH} branch (magehand leaves an existing ruleset alone)']
     if production == 'failed':
         # --host railway: until the register lists the app, a rerun without it would resolve to the lab and skip this.
@@ -5382,7 +5382,7 @@ def repair_steps(repo, private, bot, ruleset, cloned, dest, app=None, named=None
     if not private:
         steps.append(f'run:   gh repo edit {repo} --visibility private --accept-visibility-change-consequences')
     if bot == 'invited':
-        steps.append('wait:  OpenClaw accepts the invitation within about 5 minutes; then `magehand pr ready N` '
+        steps.append('wait:  the homelab bot accepts the invitation within about 5 minutes; then `magehand pr ready N` '
                      'on open PRs (it requests the review and confirms it)')
     if ruleset == 'weak':
         steps.append(f"do:    fix the ruleset '{RULESET['name']}' in the repo's Settings > Rules (magehand leaves an "
@@ -5415,7 +5415,7 @@ def repair_summary(repo, private, bot, ruleset, cloned, dest, app=None, named=No
     if steps is None:
         steps = repair_steps(repo, private, bot, ruleset, cloned, dest, app, named, wrote, checks)
     if not steps:
-        return (f'{repo}: set up (private, OpenClaw\'s bot can write, main needs an approval and green checks); nothing '
+        return (f'{repo}: set up (private, the homelab bot can write, main needs an approval and green checks); nothing '
                 'left for you\n'
                 + next_line(None))
     return '\n'.join(['You:'] + [f'  {i}. {step}' for i, step in enumerate(steps, 1)]
@@ -6147,7 +6147,7 @@ def bot_lookup():
         code, out, err = gh_probe('api', f'user/{BOT_ID}', '--jq', '.login')
         name = (out or '').strip()
         if code != 0 or not re.fullmatch(r'[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}', name):
-            return None, f"could not read the name of OpenClaw's bot ({err or 'an unexpected answer from GitHub'})"
+            return None, f"could not read the name of the homelab bot ({err or 'an unexpected answer from GitHub'})"
         BOT_NAME.append(name)
     return BOT_NAME[0], None
 
@@ -6172,7 +6172,7 @@ def gh_probe(*args):
 def repo_state(repo):
     """{'ruleset': 'ok'|'missing'|'weak'|None, 'ruleset_detail': str, 'checks' and 'checks_detail' (the same,
     for the required checks), 'bot': 'write'|'read'|'invited'|'missing'|None,
-    'private': True|False|None, 'archived': bool, 'alerts': 'on'|'off'|None}: the repo's approval ruleset, whether OpenClaw's bot can write
+    'private': True|False|None, 'archived': bool, 'alerts': 'on'|'off'|None}: the repo's approval ruleset, whether the homelab bot can write
     to it, and whether it is private (an archived repo, a retired app, is not checked further). None means unknown (no gh, no admin, rate limit, a server or network error), which is not
     the same as a confirmed 'missing' (HTTP 404)."""
     code, out, _ = gh_probe('api', f'repos/{repo}', '--jq', '.private, .archived, .permissions.admin')
@@ -6205,8 +6205,8 @@ def cmd_doctor(a):
     except SystemExit:
         check('GitHub access', False, '`gh auth login`')
     managed = install_method() == 'managed'
-    if managed:  # OpenClaw's VM: no OpenBao and no passkey, and nothing it does needs them
-        note = 'OpenBao and sign-in: not used in OpenClaw\'s VM (the platform gives apps their keys)'
+    if managed:  # the agents' VM: no OpenBao and no passkey, and nothing it does needs them
+        note = 'OpenBao and sign-in: not used in the agents\' VM (the platform gives apps their keys)'
         results.append({'check': 'OpenBao', 'ok': None, 'hint': note})
         if not a.json:
             print(f'--   {note}')
@@ -6251,10 +6251,10 @@ def cmd_doctor(a):
         unread = 'could not be read (needs gh, and admin for the ruleset and invitations)'
         bot = state['bot']
         for label, value, hint, note in (
-                (f"{repo}: OpenClaw's bot can write", None if bot in (None, 'invited') else bot == 'write',
+                (f"{repo}: the homelab bot can write", None if bot in (None, 'invited') else bot == 'write',
                  f'it can only read: {fix}' if bot == 'read' else
                  f'not a collaborator and not invited, so a review request adds nobody: {fix}',
-                 'invited; OpenClaw accepts it within about 5 minutes, then request its review again'
+                 'invited; the homelab bot accepts it within about 5 minutes, then request its review again'
                  if bot == 'invited' else unread),
                 (f"{repo}: ruleset '{RULESET['name']}'", None if state['ruleset'] is None else state['ruleset'] == 'ok',
                  weak if state['ruleset'] == 'weak' else fix, unread),
@@ -6305,13 +6305,13 @@ def cmd_doctor(a):
     elif stale == []:
         check("app repos' AGENTS.md match the template", True)
     # Cluster access is a note, never a failure: only `job ls` and status's per-pod detail use it, and a laptop
-    # normally has none (dev's state is in GitHub Deployments; OpenClaw reads the cluster).
+    # normally has none (dev's state is in GitHub Deployments; Gimli reads the cluster).
     # Only no answer at all means a context: a probe that failed is unknown, not reassurance.
     probe = cluster_access()
     absent = no_cluster(probe)
     note = ('cluster access: kubectl has a context' if probe is None else
             f'cluster access: none, {absent.split("(", 1)[1].rstrip(")")}: `magehand job ls` and status\'s pod detail '
-            "can't read dev here (normal on a laptop; OpenClaw can)" if absent else f'cluster access: not checked ({probe})')
+            "can't read dev here (normal on a laptop; Gimli can)" if absent else f'cluster access: not checked ({probe})')
     results.append({'check': 'cluster access', 'ok': None, 'hint': note})
     if not a.json:
         print(f'--   {note}')
@@ -6323,7 +6323,7 @@ def cmd_doctor(a):
     if a.json:
         print(json.dumps({'ok': ok, 'checks': results, 'runtime': chosen, 'next': step}, indent=1))
     elif managed:
-        print('--   container runtime: not used in OpenClaw\'s VM (CI builds and tests the app)')
+        print('--   container runtime: not used in the agents\' VM (CI builds and tests the app)')
         print(next_line(step))
     else:
         print(f'{"ok  " if chosen else "--  "} container runtime: {chosen or "none"}'
@@ -8954,7 +8954,7 @@ def sync_workflow(top, write=True):
 def imports_workflow(text):
     """Whether a CLAUDE.md's text imports .magehand/workflow.md: the import as a word of its own, as Claude Code
     reads one (a mention in backticks, `@.magehand/workflow.md`, is not an import). check, update-agents and the
-    session hook all ask this (magehand#150's review); OpenClaw's review rules ask the same (homelab tools)."""
+    session hook all ask this (magehand#150's review); the homelab bot's review rules ask the same (homelab tools)."""
     return WORKFLOW_IMPORT in (text or '').split()
 
 
@@ -9560,9 +9560,9 @@ def cmd_agents(a):
 # the same, and a change to the standard needs no PR in each app and no magehand release): the homelab-app skill, the
 # dev-* disciplines and the app-* agents. Claude Code installs it with homelab-apps as a marketplace, auto-update on,
 # so a merged change reaches the next session; homelab-apps raises the plugin's version with each change (its CI).
-# Codex, Antigravity and opencode get the skills per checkout (`agents sync`, .agents/skills/). The builder in OpenClaw's VM
+# Codex, Antigravity and opencode get the skills per checkout (`agents sync`, .agents/skills/). The builder in the agents' VM
 # loads the plugin from its own checkout (--plugin-dir), so a managed copy of magehand installs neither the plugin nor
-# its skills: OpenClaw's reviewers and coding workers load no platform skills, their briefs are their rules
+# its skills: the lab's reviewers and coding workers load no platform skills, their briefs are their rules
 # (homelab#1422 step 6), and the VM's provision removes the copies an older magehand wrote there.
 SKILL_NAME = 'homelab-app'
 DEV_MARKETPLACE = 'homelab'
@@ -10756,7 +10756,7 @@ def cmd_init(a):
 
 
 # --- pre-approved commands: one list, for Claude Code and Codex ------------------------
-# `setup` installs it (never `skill --install`, which OpenClaw's VM runs): Codex reads every
+# `setup` installs it (never `skill --install`, which the agents' VM runs): Codex reads every
 # $CODEX_HOME/rules/*.rules, and Claude Code loads a plugin from its skills directory with no install step,
 # whose PreToolUse hook applies the same list. A command the list doesn't name prompts as before; forbidden
 # beats allow in both. Not a boundary (main's ruleset is: only the owner's approval merges), only fewer prompts.
@@ -10764,7 +10764,7 @@ APPROVALS = (
     (('magehand', ('status', 'app', 'check', 'doctor', 'guide', 'version', 'help')), 'allow',
      "magehand's read-only commands"),
     (('magehand', 'job', 'ls'), 'allow', "lists the app's scheduled jobs"),
-    (('magehand', 'pr', 'ready'), 'allow', "readies a green PR and requests OpenClaw's review (the PR routine)"),
+    (('magehand', 'pr', 'ready'), 'allow', "readies a green PR and requests the homelab bot's review (the PR routine)"),
     (('magehand', 'pr', 'watch'), 'allow', 'follows a PR until its review or merge (reads only)'),
     (('gh', 'pr', ('view', 'checks', 'list', 'diff', 'status')), 'allow', 'reads PRs'),
     (('gh', 'run', ('view', 'list', 'watch')), 'allow', 'reads CI runs'),
@@ -11398,9 +11398,9 @@ def install_method(prefix=None, base_prefix=None):
     return 'venv' if prefix != base_prefix else 'unknown'
 
 
-# OpenClaw's VM (the managed copy) has GitHub as the bot and read-only kubectl, but no container runtime, no
+# The agents' VM (the managed copy) has GitHub as the bot and read-only kubectl, but no container runtime, no
 # route to OpenBao and no passkey: these commands can't work there. Each says why and what does the job instead.
-NOT_IN_VM = 'OpenClaw\'s VM has no container runtime and no OpenBao sign-in'
+NOT_IN_VM = 'the agents\' VM has no container runtime and no OpenBao sign-in'
 MANAGED_REFUSALS = {
     'run': (f"can't run the app here: {NOT_IN_VM}. CI runs its tests (the Dockerfile's test stage) and the "
             'browser check on every push', '`magehand check`, then push'),
@@ -11415,7 +11415,7 @@ MANAGED_REFUSALS = {
     'setup': ('this machine is set up by the platform (homelab platform/allspark/vm/provision.sh)', None),
     'init': ("a repo's kind is the owner's choice: run `magehand init` on the owner's own machine", None),
     'agents': ("the platform sets up this machine's coding agents itself: the builder loads its plugin and design "
-               "skills each run, and OpenClaw's reviewers and coding workers load no platform skills (homelab#1422)",
+               "skills each run, and the lab's reviewers and coding workers load no platform skills (homelab#1422)",
                None),
 }
 
@@ -12682,7 +12682,7 @@ def job_ls(a, app):
     failed = [run['job'] for row in rows for run in ((row['dev'] or {}).get('runs') or [])[:1] if run['state'] == 'failed']
     stale = bool(as_of) and (seconds_between(as_of, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())) or 0) > PLATFORM_STATUS_STALE
     logs = (f'`kubectl -n {namespace} logs job/{failed[0]}`' if source == 'cluster' else
-            'ask OpenClaw on Telegram for its logs (this machine has no cluster access)') if failed else None
+            'ask Gimli on Slack for its logs (this machine has no cluster access)') if failed else None
     step = ('`magehand job add NAME --schedule CRON -- COMMAND`' if not rows else
             f'read why its last run failed: {logs}' if failed else
             "the platform's status is over 2 hours old: tell the owner (OpenClaw's publish-status timer stopped?)"
@@ -12722,7 +12722,7 @@ def job_ls(a, app):
 
 # --- pr ready: the one step of the review routine that can fail silently ---------------------------
 # A write magehand makes as the user, through gh: it marks a green PR ready for review and requests
-# OpenClaw's bot, then reads the PR back, because a request can leave GitHub recording nobody (a bot that
+# the homelab bot, then reads the PR back, because a request can leave GitHub recording nobody (a bot that
 # isn't a collaborator: #44; `gh pr edit --add-reviewer` even exits 0 then). The request goes through REST:
 # `gh pr edit`'s GraphQL query fails now and then ("Something went wrong while executing your query").
 
@@ -12731,14 +12731,14 @@ ANSWER_FIELDS = 'number,url,state,headRefOid,author'  # no reviewRequests: it ne
 
 
 def requested(pr):
-    """Whether OpenClaw's bot is among the PR's requested reviewers."""
+    """Whether the homelab bot is among the PR's requested reviewers."""
     return any((r.get('login') or '').lower() == bot_login().lower() for r in pr.get('reviewRequests') or [])
 
 
 # --- spec: the Requirements Owner's check and verify, asked for ----------------
 # The development model (homelab-apps docs/platform/development-model.md, `magehand guide development-model`): spec, check, plan, build, verify. `spec check`
-# and `spec verify` ask OpenClaw's Requirements Owner for the two judgements a person or agent waits on: one
-# comment as you (`/spec check` on an issue, `/spec verify` on a PR), and OpenClaw answers on the same issue or PR
+# and `spec verify` ask the lab's Requirements Owner for the two judgements a person or agent waits on: one
+# comment as you (`/spec check` on an issue, `/spec verify` on a PR), and the homelab bot answers on the same issue or PR
 # with a line that names that comment. Reads only after that one write.
 
 SPEC_POLL = 20          # seconds between reads of the answer
@@ -12748,7 +12748,7 @@ SPEC_REPLY_MARK = '<!-- spec-reply to='
 SPEC_VERDICT = re.compile(r'\*\*Spec (?:check|verify)(?::\s*`([a-z_]+)`)?')
 SPEC_PASS = {'check': 'ready', 'verify': 'met'}
 SPEC_READY = re.compile(r'\*\*Spec check:\s*`ready`')
-# A `/spec verify` OpenClaw hasn't answered this many minutes after it was asked is taken as lost, and asked again;
+# A `/spec verify` the homelab bot hasn't answered this many minutes after it was asked is taken as lost, and asked again;
 # until then another `spec verify` waits on it (a second run would judge the same thing twice: davidlarrimore-dot-com
 # #74 and #76). Twice the default wait, so a run that timed out and is started again still finds it.
 SPEC_PENDING = 2 * SPEC_TIMEOUT
@@ -12766,7 +12766,7 @@ def spec_verify_query(number, issues):
 
 
 def spec_edited_after_ready(issue):
-    """(edited, checked) when the issue's text was edited after OpenClaw's last `ready` check of it, else None. Verify
+    """(edited, checked) when the issue's text was edited after the homelab bot's last `ready` check of it, else None. Verify
     holds a PR to the spec as it was when checked ready, so a later edit is judged only after a new check (the
     development model's "A ready spec is frozen"). An issue never checked ready isn't this rule's to stop."""
     ready = [c.get('createdAt') or '' for c in ((issue or {}).get('comments') or {}).get('nodes') or []
@@ -12776,7 +12776,7 @@ def spec_edited_after_ready(issue):
 
 
 def spec_unanswered(comments, mode, now):
-    """(id, asked at) of the latest `/spec MODE` among a PR's or issue's comments when OpenClaw hasn't answered it and
+    """(id, asked at) of the latest `/spec MODE` among a PR's or issue's comments when the homelab bot hasn't answered it and
     it is less than SPEC_PENDING minutes old at `now` (epoch seconds), else None."""
     asked = [c for c in comments or [] if ((c or {}).get('body') or '').strip() == f'/spec {mode}'
              and login_of(c.get('author')) != bot_login().lower() and c.get('databaseId')]
@@ -12806,7 +12806,7 @@ def spec_next(mode, number, verdict):
     if verdict is None:
         return f'the answer says why it could not judge; `magehand spec {mode} {number}` again later'
     return (f'change the spec as the answer says, then `magehand spec check {number}` again' if mode == 'check' else
-            f'fix what the answer lists, push, then `magehand pr ready {number}` (OpenClaw verifies the new head); for '
+            f'fix what the answer lists, push, then `magehand pr ready {number}` (the homelab bot verifies the new head); for '
             f'a spec_defect with nothing to push, `magehand spec verify {number}` again once the spec is fixed')
 
 
@@ -12848,7 +12848,7 @@ def spec_verify_ready(a, number, repo, pr, since, where=None):
     return asked, (datetime.datetime.strptime(at, fmt) - datetime.timedelta(seconds=60)).strftime(fmt)
 
 
-# Where OpenClaw answers a spec command (allspark's hint_comment; homelab#1505, #1506): `/spec check` and
+# Where the homelab bot answers a spec command (allspark's hint_comment; homelab#1505, #1506): `/spec check` and
 # `/spec verify` in an app's code repo (allspark's is_app_repo: homelab-apps' apps/*/app.yaml names it as an app's
 # `source: {repo:}`, or it is the repo of an app the production register has on Railway, or moving there), and
 # `/spec check` in homelab too. Anywhere else nothing answers, and a run would wait its whole --timeout for nothing.
@@ -12883,7 +12883,7 @@ def spec_source(spec):
 
 
 def spec_answered(repo, mode):
-    """(answered, why) for `/spec MODE` in `repo` (owner/name): (True, None) where OpenClaw answers it, (False, why)
+    """(answered, why) for `/spec MODE` in `repo` (owner/name): (True, None) where the homelab bot answers it, (False, why)
     where it never will, and (None, why) when that couldn't be read (the caller asks anyway and says so: a failed
     read never stops a check that may be answered). Reads what allspark's is_app_repo does, from GitHub's main,
     cheapest first: the app.yaml named after the repo (most apps), the production register (one file), then every
@@ -12891,7 +12891,7 @@ def spec_answered(repo, mode):
     global APPS_DIR
     owner, _, name = repo.partition('/')
     name = name.lower()
-    if owner.lower() != OWNER.lower():  # the registrations name repos of OWNER's; whether OpenClaw hears another's
+    if owner.lower() != OWNER.lower():  # the registrations name repos of OWNER's; whether the homelab bot hears another's
         return None, f'{repo} is not one of {OWNER}\'s repos, which the registrations name'  # isn't known here
     if name in SPEC_ALSO[mode]:
         return True, None
@@ -12927,7 +12927,7 @@ def spec_answered(repo, mode):
 
 
 def spec_where(mode):
-    """Where OpenClaw answers `/spec MODE`, in words."""
+    """Where the homelab bot answers `/spec MODE`, in words."""
     also = SPEC_ALSO[mode]
     return "an app's code repo" + (' and in ' + ', '.join(also) if also else ' only')
 
@@ -12938,7 +12938,7 @@ def spec_unanswered_step(mode, number):
         return ("judge the spec yourself against the development model's Check (`magehand guide development-model`): "
                 'buildable as written, by one PR, now; nothing was posted')
     return (f"check each requirement against its change and test in PR #{number}'s `## Requirements` yourself; "
-            f"OpenClaw's code review (`magehand pr ready {number}`) still reads the PR; nothing was posted")
+            f"the homelab bot's code review (`magehand pr ready {number}`) still reads the PR; nothing was posted")
 
 
 def cmd_spec(a):
@@ -12955,7 +12955,7 @@ def cmd_spec(a):
     answered, unsure = spec_answered(repo, mode)
     where = {'answered': answered, 'unconfirmed': unsure if answered is None else None}  # in every --json result
     if answered is False:  # nothing would answer: say so now, post nothing (homelab#1506)
-        why = f'not asked: OpenClaw answers `/spec {mode}` in {spec_where(mode)}, and {unsure}'
+        why = f'not asked: the homelab bot answers `/spec {mode}` in {spec_where(mode)}, and {unsure}'
         step = spec_unanswered_step(mode, number)
         if a.json:
             print(json.dumps({'number': number, 'mode': mode, 'verdict': None, 'answer': None, 'url': item['url'],
@@ -12965,7 +12965,7 @@ def cmd_spec(a):
             print(next_line(step))
         sys.exit(1)
     if answered is None:
-        print(f'{time.strftime("%H:%M")} could not confirm OpenClaw answers `/spec {mode}` in {repo} ({unsure}); '
+        print(f'{time.strftime("%H:%M")} could not confirm the homelab bot answers `/spec {mode}` in {repo} ({unsure}); '
               'asking anyway', file=sys.stderr, flush=True)
     since = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60))
     bot_login()  # known before anything is posted: the wait reads its answers by it
@@ -13011,7 +13011,7 @@ def cmd_spec(a):
                               **where, 'next': step}))
         else:
             print(f'#{number}: no answer yet after {a.timeout or SPEC_TIMEOUT} minutes'
-                  + (f' (whether OpenClaw answers `/spec {mode}` in {repo} could not be confirmed: {unsure})'
+                  + (f' (whether the homelab bot answers `/spec {mode}` in {repo} could not be confirmed: {unsure})'
                      if answered is None else ''))
             print(next_line(step))
         sys.exit(1)
@@ -13037,7 +13037,7 @@ def cmd_pr(a):
         return pr_watch(a)
     target = [str(a.number)] if a.number else []
     # `pr answer` reads only what it uses: PR_FIELDS' reviewRequests needs read:org, which the agents' repo-scoped
-    # tokens (the builder's, OpenClaw's) don't have, and it isn't needed to answer a finding.
+    # tokens (the builder's, the homelab bot's) don't have, and it isn't needed to answer a finding.
     pr, err = gh_query('pr', 'view', *target, '--json', ANSWER_FIELDS if a.pr_action == 'answer' else PR_FIELDS)
     if err:
         die(f'cannot read {"PR #" + str(a.number) if a.number else "the PR for this branch"}: {err}'
@@ -13101,8 +13101,8 @@ def cmd_pr(a):
                    f'`magehand pr ready {number} --force` again, or `magehand verify` first')
         # Only the disclosure so far: whether it gets readied is the steps below (magehand#110's review).
         changed.append('said on the PR that `magehand verify` was skipped (--force)')
-    own = (pr.get('author') or {}).get('login', '').lower() == bot_login().lower()  # OpenClaw's own PR: the owner reviews it
-    # The request first, on the draft (OpenClaw ignores drafts), confirmed; only then mark it ready, so a request
+    own = (pr.get('author') or {}).get('login', '').lower() == bot_login().lower()  # the homelab bot's own PR: the owner reviews it
+    # The request first, on the draft (the homelab bot ignores drafts), confirmed; only then mark it ready, so a request
     # that didn't stick never leaves a ready PR without its reviewer.
     if not own and not requested(pr):
         # a refusal (HTTP 422 for a bot that isn't a collaborator) is diagnosed from the read-back like a silent one
@@ -13143,15 +13143,15 @@ def cmd_pr(a):
             note = ("its description names no issue, so its reports can't join an issue's Slack thread. If it is "
                     f'part of one, add `Part of #N` now (another repo\'s: `Part of {OWNER}/REPO#N`; `gh pr edit {number} --body-file FILE`)')
     if own:
-        finish(True, None if changed else "already ready; OpenClaw's own PR, so no review is requested",
-               'the owner reviews and merges it (OpenClaw does not review its own PRs)')
+        finish(True, None if changed else "already ready; the homelab bot's own PR, so no review is requested",
+               'the owner reviews and merges it (the homelab bot does not review its own PRs)')
     finish(True, None if changed else 'already ready, and its review requested',
            f'`magehand pr watch {number}`, in the background if you can (it ends when the review has findings, '
            'a check fails or the PR merges, and says what to do)')
 
 
 # --- pr watch: the agent follows its PR instead of waiting for the owner to wake it ------------------------
-# A coding agent that readied a PR used to stop there: OpenClaw's review with findings, a failed check or a
+# A coding agent that readied a PR used to stop there: the homelab bot's review with findings, a failed check or a
 # review that never ran waited for the owner to notice. `pr watch` polls the PR (reads only) until something
 # needs the agent or the PR is done, then prints what happened and the next step and exits, so an agent that
 # runs it in the background (Claude Code wakes when it exits) or in the foreground (Codex) picks the work up.
@@ -13159,7 +13159,7 @@ def cmd_pr(a):
 # blocked, failed, cancelled, closed, stalled, unrequested, live-test, timeout). Usage errors exit 2, as everywhere.
 
 WATCH_FIELDS = PR_FIELDS + ',reviews,assignees,labels,files,comments'
-# The Requirements Owner's verdict on a head (homelab#742): OpenClaw's comment carries this mark, and a PR that closes
+# The Requirements Owner's verdict on a head (homelab#742): the homelab bot's comment carries this mark, and a PR that closes
 # an issue merges only once its head's latest verdict is `met`.
 VERDICT_MARK = re.compile(r'<!-- spec-verdict sha=([0-9a-f]{40}) issues=([0-9,]+) decision=([a-z_]+) -->')
 # Whose PRs the gate holds: the owner's and the builder's (its App, as gh names one, and the account it had before).
@@ -13192,7 +13192,7 @@ def pr_repo_name(pr):
 
 
 def head_verdict(pr, head):
-    """The latest verify decision OpenClaw's comments give for `head`, or None; None too where the gate doesn't apply
+    """The latest verify decision the homelab bot's comments give for `head`, or None; None too where the gate doesn't apply
     (gated_issues)."""
     closes = gated_issues(pr)
     if not closes:
@@ -13204,7 +13204,7 @@ def head_verdict(pr, head):
                 if sha == head and issues == want:
                     found = decision
     return found
-# OpenClaw's line in a review that recommends approval but isn't one (homelab's withheld_reason, designer-service#92:
+# The homelab bot's line in a review that recommends approval but isn't one (homelab's withheld_reason, designer-service#92:
 # the owner's push made the builder's head his, and the watch said "the owner decides the merge"). Keep in step.
 WITHHELD = re.compile(r'^\*\*Not approved, though the review is clean:\*\* (.+?)\.? \*\*To merge it:\*\* (.+?)\.?\s*$',
                       re.MULTILINE)
@@ -13215,10 +13215,10 @@ WATCH_UNMERGED = 20 * 60  # seconds an approved, green, unheld PR may wait for t
 WATCH_READ_TRIES = 5      # failed reads in a row before the watch gives up (GitHub's GraphQL fails now and then)
 WATCH_DONE = ('merged', 'held', 'green', 'reviewed')
 HOLD = 'hold'
-# The homelab's queue holds the owner's PR that changes what OpenClaw runs on its own until it is labelled
+# The homelab's queue holds the owner's PR that changes what the lab runs on its own until it is labelled
 # `live-tested` and a tester's comment has the line `live-tested: <full head SHA>`: its real entry path ran in
-# OpenClaw's VM on live data, on that commit (homelab's tools/homelab needs_live_test, current_labels and
-# live_testers, and its docs/working-with-openclaw.md "Live tests"). Testers: the owner (Claude Code) and OpenClaw's
+# the agents' VM on live data, on that commit (homelab's tools/homelab needs_live_test, current_labels and
+# live_testers, and its docs/working-with-openclaw.md "Live tests"). Testers: the owner (Claude Code) and the homelab bot's
 # review, which runs the test and records a pass (homelab#547). The queue counts the bot's line only once that is out
 # of observe-only, and until then the bot posts none, so accepting it here is never early. Keep these in step.
 LIVE_TESTED = 'live-tested'
@@ -13236,14 +13236,14 @@ def login_of(thing):
 
 
 def bot_review_of(pr, head):
-    """OpenClaw's latest review of `head`, or None."""
+    """The homelab bot's latest review of `head`, or None."""
     mine = [r for r in pr.get('reviews') or [] if login_of(r.get('author')) == bot_login().lower()
             and (r.get('commit') or {}).get('oid') == head]
     return mine[-1] if mine else None
 
 
 def bot_reviews(pr):
-    """How many reviews OpenClaw has posted on the PR."""
+    """How many reviews the homelab bot has posted on the PR."""
     return sum(login_of(r.get('author')) == bot_login().lower() for r in pr.get('reviews') or [])
 
 
@@ -13255,7 +13255,7 @@ def owner_approved_head(pr, head):
 
 
 def owner_verdict(pr, head):
-    """On OpenClaw's own PR: the latest review of `head` by someone other than the bot that decides something
+    """On the homelab bot's own PR: the latest review of `head` by someone other than the bot that decides something
     (APPROVED or CHANGES_REQUESTED), else the latest COMMENTED one (a review of line comments, or a reply in a
     thread: open threads decide whether it asks for anything), or None."""
     theirs = [r for r in pr.get('reviews') or [] if login_of(r.get('author')) != bot_login().lower()
@@ -13274,7 +13274,7 @@ def live_test_paths(pr):
 
 def live_tested(pr):
     """True if the queue counts this PR as live-tested: the label, and a tester's comment line for its head (the
-    owner's, or OpenClaw's review's)."""
+    owner's, or the homelab bot's review's)."""
     head = pr.get('headRefOid') or ''
     return any((label.get('name') or '') == LIVE_TESTED for label in pr.get('labels') or []) and any(
         login_of(c.get('author')) in (OWNER.lower(), bot_login().lower()) and head in LIVE_TEST_LINE.findall(c.get('body') or '')
@@ -13314,38 +13314,38 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
             return None, 'draft: checks running' if running else 'draft: no checks yet', None
         return 'green', f'draft: checks green on {head[:7]}', again
     author = login_of(pr.get('author'))
-    if author == bot_login().lower():  # OpenClaw's own PR: the owner reviews it and merges it
+    if author == bot_login().lower():  # the homelab bot's own PR: the owner reviews it and merges it
         verdict = owner_verdict(pr, head)
         state = (verdict or {}).get('state')
         if state == 'CHANGES_REQUESTED' or (state == 'COMMENTED' and open_threads()):
             return 'findings', f"the owner's review of {head[:7]} asks for changes", \
                 (f'fix them, push until green, answer and resolve each thread (AGENTS.md, "Review comments"), '
                  f'then `magehand pr watch {n}`')
-        return None, ("OpenClaw's own PR: approved, waiting for the owner to merge it" if state == 'APPROVED' else
-                      "OpenClaw's own PR: waiting for the owner's review"), None
+        return None, ("the homelab bot's own PR: approved, waiting for the owner to merge it" if state == 'APPROVED' else
+                      "the homelab bot's own PR: waiting for the owner's review"), None
     # A review in progress first: a head re-requested without a push already has the old review (GitHub drops the
-    # request, and OpenClaw its assignment, when the review is posted)
-    # OpenClaw's reviews before it took the PR: counted when the request is first seen, since a poll can first see
+    # request, and the homelab bot its assignment, when the review is posted)
+    # the homelab bot's reviews before it took the PR: counted when the request is first seen, since a poll can first see
     # the assignment just after the review posted (it posts, then hands the PR back); only its own, so the owner's
     # reply in a thread meanwhile changes nothing
     if requested(pr):
         memory.setdefault('before', bot_reviews(pr))
     if any(login_of(a) == bot_login().lower() for a in pr.get('assignees') or []):
         memory.setdefault('taken', memory.get('before', bot_reviews(pr)))
-        return None, 'OpenClaw is reviewing it (or has it queued)', None
+        return None, 'the homelab bot is reviewing it (or has it queued)', None
     if 'taken' in memory and bot_reviews(pr) == memory['taken']:  # handed back without posting (the request
         # stays): failed
-        return 'failed', f"OpenClaw's review of {head[:7]} ended without a review (it failed)", \
+        return 'failed', f"the homelab bot's review of {head[:7]} ended without a review (it failed)", \
             f'{again}; if it fails twice, tell the owner'
     if requested(pr):
         memory.setdefault('requested', now)
         if now - memory['requested'] > WATCH_UNPICKED:
             return 'stalled', f'review requested, not picked up after {WATCH_UNPICKED // 60} minutes', \
-                'tell the owner: OpenClaw has not taken the review (is it running?)'
-        return None, 'review requested; waiting for OpenClaw to take it', None
+                'tell the owner: the homelab bot has not taken the review (is it running?)'
+        return None, 'review requested; waiting for the homelab bot to take it', None
     review = bot_review_of(pr, head)
     withheld = WITHHELD.search((review or {}).get('body') or '')
-    # A clean review OpenClaw couldn't approve whose step was the owner's approval, and he gave it: the same gates
+    # A clean review the homelab bot couldn't approve whose step was the owner's approval, and he gave it: the same gates
     # as OpenClaw's own approval (#188's review: a hold, a live test, a verdict still apply).
     by_owner = bool(withheld) and owner_approved_head(pr, head)
     if (review and review.get('state') == 'APPROVED') or by_owner:
@@ -13354,10 +13354,10 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
             return 'held', f'{approved}; held (label `{HOLD}`): the queue will not merge it', \
                 'nothing: the owner removes the label when it may merge'
         if live and not live_tested(pr):
-            return 'live-test', (f'{approved}; held for a live test: it changes what OpenClaw runs on its own '
+            return 'live-test', (f'{approved}; held for a live test: it changes what the lab runs on its own '
                                  f'({", ".join(live[:3])}{", ..." if len(live) > 3 else ""}) and {head[:7]} has no '
                                  f'`{LIVE_TESTED}` label with a `{LIVE_TESTED}: <sha>` comment line for it'), \
-                (f"run the change's real entry path in OpenClaw's VM on live data (homelab "
+                (f"run the change's real entry path in the agents' VM on live data (homelab "
                  f'docs/working-with-openclaw.md, "Live tests"), comment what you ran ending with the line '
                  f'`{LIVE_TESTED}: {head}`, add the label (`gh pr edit {n} --add-label {LIVE_TESTED}`), then '
                  f'`magehand pr watch {n}`: the queue merges it')
@@ -13369,7 +13369,7 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
                 (f'`gh pr ready {n} --undo`, fix what its answer on the PR lists, push '
                  f'until green, then `magehand pr ready {n}` and `magehand pr watch {n}`. Nothing to push (the owner '
                  f'fixed the spec or answered): `magehand spec verify {n}` judges the same head again')
-        gate = gated_issues(pr) if not verdict else []  # approved, no verdict yet: OpenClaw's verify comes next
+        gate = gated_issues(pr) if not verdict else []  # approved, no verdict yet: the homelab bot's verify comes next
         memory.setdefault('approved', now)
         if now - memory['approved'] > WATCH_UNMERGED:
             if gate:  # the merge waits for `met`, and no verify of this head ever answered
@@ -13378,18 +13378,18 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
                                    f'{WATCH_UNMERGED // 60} minutes: the merge waits for `met` on {issues}'), \
                     f'`magehand spec verify {n}` asks for it now; its answer gives the next step'
             return 'stalled', f'{approved} and green, not merged after {WATCH_UNMERGED // 60} minutes', \
-                "tell the owner: OpenClaw's queue has not merged it"
+                "tell the owner: the lab's queue has not merged it"
         if gate:
             return None, f"{approved}; waiting for the Requirements Owner's verify (the merge waits for `met`)", None
         return None, f'{approved}; waiting for the queue to merge it', None
-    if withheld:  # a clean review OpenClaw could not approve: its own line says why and what merges it
-        return 'blocked', f'OpenClaw recommends {head[:7]} but did not approve it: {withheld.group(1)}', \
+    if withheld:  # a clean review the homelab bot could not approve: its own line says why and what merges it
+        return 'blocked', f'the homelab bot recommends {head[:7]} but did not approve it: {withheld.group(1)}', \
             withheld.group(2)
-    if review and author not in GATED_AUTHORS:  # OpenClaw approves only the owner's and the builder's PRs
-        return 'reviewed', f"OpenClaw reviewed {head[:7]} (it approves only the owner's and the builder's PRs)", \
+    if review and author not in GATED_AUTHORS:  # the homelab bot approves only the owner's and the builder's PRs
+        return 'reviewed', f"the homelab bot reviewed {head[:7]} (it approves only the owner's and the builder's PRs)", \
             "read its review; the owner decides the merge"
     if review:
-        return 'findings', f"OpenClaw's review of {head[:7]} has findings", \
+        return 'findings', f"the homelab bot's review of {head[:7]} has findings", \
             (f'sort each finding (`magehand pr answer {n}` lists them): answer the ones that fail one of the review\'s '
              f'conditions (`magehand pr answer {n} K -m ...`); for the rest, `gh pr ready {n} --undo`{relabel}, fix, push '
              f'until green and answer them too; then {again}')
@@ -13442,7 +13442,7 @@ def railway_merge_follow(repo, app, number, deadline):
 
 
 def open_threads_of(repo, number, by_bot):
-    """[{id, path, line, body, url}] of the PR's unresolved threads opened by OpenClaw (`by_bot`) or by anyone
+    """[{id, path, line, body, url}] of the PR's unresolved threads opened by the homelab bot (`by_bot`) or by anyone
     else, or None when GitHub can't say."""
     owner, name = repo.split('/', 1)
     found, err = gh_query('api', 'graphql', '-f', f'query={THREADS_QUERY}', '-f', f'owner={owner}', '-f',
@@ -13461,32 +13461,34 @@ def open_threads_of(repo, number, by_bot):
 
 
 # Answering a finding instead of fixing it (homelab#743): the review's bar lets the author answer a should-fix with
-# the condition it fails and the fact that shows it, or the issue it is parked in. OpenClaw's findings are the
+# the condition it fails and the fact that shows it, or the issue it is parked in. The homelab bot's findings are the
 # numbered items of its review (not line comments); an answer is a PR comment that names the finding and the review,
-# and OpenClaw judges each one on a re-review of the same head, which `pr ready` requests (no push, so no CI run).
+# and the homelab bot judges each one on a re-review of the same head, which `pr ready` requests (no push, so no CI run).
 FINDING = re.compile(r'^(\d+)\.\s+\*\*(blocker|should fix|nit|existing)\*\*\s*(?:`([^`]+)`)?\s*[:\u2014-]?\s*(.*)$',
                      re.MULTILINE | re.IGNORECASE)
+# The title the bot's code reviews open with; it named the reviewer until 2026-12-25 (homelab#1607).
+REVIEW_TITLE = re.compile(r'^\*\*(?:OpenClaw )?code review\*\*', re.MULTILINE | re.IGNORECASE)
 ANSWER_MARK = re.compile(r'<!-- answer review=(\S+) finding=(\d+) -->')  # review: its GitHub id (a re-review of
 # the same commit is another review, whose findings are new: #140's review)
 
 
 def review_findings(body):
-    """[{n, severity, where, text}] of the numbered findings in an OpenClaw code review's text."""
+    """[{n, severity, where, text}] of the numbered findings in a code review's text."""
     return [{'n': int(m.group(1)), 'severity': m.group(2).lower(), 'where': m.group(3) or '',
              'text': re.sub(r'\s+', ' ', m.group(4).replace('**', '')).strip()} for m in FINDING.finditer(body or '')]
 
 
 def pr_answer(a, pr, repo, finish):
-    """List the findings of OpenClaw's latest code review on the PR, marking the ones answered, or answer finding K
+    """List the findings of the homelab bot's latest code review on the PR, marking the ones answered, or answer finding K
     with a PR comment."""
     number = pr['number']
     full, err = gh_query('pr', 'view', str(number), '--repo', repo, '--json', 'reviews,comments')
     if err:
         die(f"cannot read PR #{number}'s reviews: {err}")
     reviews = [r for r in full.get('reviews') or [] if login_of(r.get('author')) == bot_login().lower()
-               and 'OpenClaw code review' in (r.get('body') or '')]
+               and REVIEW_TITLE.search(r.get('body') or '')]
     if not reviews:
-        return finish(False, 'OpenClaw has not reviewed it yet', f'`magehand pr ready {number}` requests the review')
+        return finish(False, 'the homelab bot has not reviewed it yet', f'`magehand pr ready {number}` requests the review')
     review = reviews[-1]
     sha = ((review.get('commit') or {}).get('oid') or '')[:7]
     findings = review_findings(review.get('body'))
@@ -13495,7 +13497,7 @@ def pr_answer(a, pr, repo, finish):
                 if rid and r == rid}
     closed = pr.get('state') != 'OPEN'
     ready = 'nothing more: the PR is closed, and answers stay on it for the record' if closed else \
-        (f'request OpenClaw\'s review again: `magehand pr ready {number}`, or with a token without read:org (the '
+        (f'request the homelab bot\'s review again: `magehand pr ready {number}`, or with a token without read:org (the '
          f'builder\'s; REST needs only repo) `gh api -X POST repos/{repo}/pulls/{number}/requested_reviewers -f '
          f'reviewers[]={bot_login()}`. On this head it judges your answers (no push, so no CI run); after a push it reviews '
          'the new head')
@@ -13505,7 +13507,7 @@ def pr_answer(a, pr, repo, finish):
             for f in findings:
                 state = 'answered' if f['n'] in answered else f['severity']
                 print(f"{f['n']:>3}  {state:<10}  {f['where'] or '(the PR)'}  {f['text'][:120]}")
-        why = (f"OpenClaw's review of {sha}: {len(findings)} finding(s), {len(open_)} blocker or should-fix "
+        why = (f"the homelab bot's review of {sha}: {len(findings)} finding(s), {len(open_)} blocker or should-fix "
                'not answered')
         step = ready if closed else (f'for each: fix it, or answer it with `magehand pr answer {number} K -m "condition N fails: <the fact>"` '
                 f'(or "parked as #N: <why it can wait>"); then {ready}' if open_ else ready)
@@ -13513,7 +13515,7 @@ def pr_answer(a, pr, repo, finish):
                                                                          for f in findings]})
     finding = next((f for f in findings if f['n'] == a.thread), None)
     if finding is None:
-        usage('pr', f"OpenClaw's review of {sha} has findings {', '.join(str(f['n']) for f in findings) or '(none)'}")
+        usage('pr', f"the homelab bot's review of {sha} has findings {', '.join(str(f['n']) for f in findings) or '(none)'}")
     try:
         text = pathlib.Path(a.body_file).read_text() if a.body_file else (a.message or '')
     except (OSError, UnicodeDecodeError) as error:
@@ -13523,7 +13525,7 @@ def pr_answer(a, pr, repo, finish):
         usage('pr', 'say the answer: -m TEXT or --body-file FILE')
     where = f" (`{finding['where']}`)" if finding['where'] else ''
     body = (f'<!-- answer review={rid} finding={finding["n"]} -->\n'
-            f"**Answer to finding {finding['n']}** of OpenClaw's review of `{sha}`{where}: {text.strip()}\n")
+            f"**Answer to finding {finding['n']}** of the homelab bot's review of `{sha}`{where}: {text.strip()}\n")
     try:
         code, _, err = gh_cli('pr', 'comment', str(number), '--repo', repo, '--body-file', '-', stdin=body)
     except subprocess.TimeoutExpired:
@@ -13532,7 +13534,7 @@ def pr_answer(a, pr, repo, finish):
     if code != 0:
         die(f"cannot answer finding {finding['n']} of PR #{number}: {err.strip() or 'gh failed'}")
     left = [k for k in open_ if k != finding['n']]
-    print(f"PR #{number}: answered finding {finding['n']} of OpenClaw's review of {sha}", file=sys.stderr)
+    print(f"PR #{number}: answered finding {finding['n']} of the homelab bot's review of {sha}", file=sys.stderr)
     return finish(True, None, (f"answer or fix finding{'s' if len(left) > 1 else ''} {', '.join(map(str, left))}, then "
                                + ready) if left and not closed else ready, extra={'review': sha, 'answered': finding['n'], 'open': left})
 
@@ -13600,7 +13602,7 @@ def pr_watch(a):
         print(f'dev deploy: {dev["text"]}')
     if review:
         who = login_of(review.get('author'))
-        print(f"\n{'OpenClaw' if who == bot_login().lower() else who or 'the'}'s review ({pr['url']}):\n\n"
+        print(f"\n{'the homelab bot' if who == bot_login().lower() else who or 'the'}'s review ({pr['url']}):\n\n"
               f"{(review.get('body') or '').strip()}\n")
     if threads:
         print(f'open line comments ({len(threads)}):')
@@ -14556,7 +14558,7 @@ def build_parser():
 
     # start an app
     p = command('new', cmd_new, "create an app's repo for the platform, or repair one",
-                "create an app's private repo from homelab-app-template, invite OpenClaw's bot (write) and add\n"
+                "create an app's private repo from homelab-app-template, invite the homelab bot (write) and add\n"
                 "the rulesets 'main: owner approves' (an approval) and 'main: checks must pass' (green\n"
                 f"{REQUIRED_NAMES}, no bypass); on an existing repo, add whichever is missing",
                 'Uses gh as you (only the owner can create the repo).\n\n'
@@ -14570,14 +14572,14 @@ def build_parser():
                 'there is no Dockerfile yet, a small Python app with /healthz, its tests and a Dockerfile with a\n'
                 'test stage. It never overwrites a file, and it refreshes AGENTS.md\'s platform rules (what\n'
                 '`update-agents` does). Commit them and open a PR: merging it registers the app and creates its\n'
-                'blocks before any feature code. OpenClaw accepts the invitation by itself.\n\n'
+                'blocks before any feature code. The homelab bot accepts the invitation by itself.\n\n'
                 'The app is named after the repo unless --app-name says otherwise (the repo lab-website\n'
                 'for the app lab: lab-dev.lab.davidlarrimore.com). It clones the repo into ./REPO (--dir\n'
                 'DIR, or --no-clone), then lists what is left for you and what the platform does by itself.\n\n'
                 'Where the app runs: --host lab (the default) or --host railway. A Railway app gets its own\n'
                 'scaffold (the Dockerfile, deploy/app.yaml with env:, deploy/checks.yaml, ui-check.yaml; no\n'
                 "Kubernetes files) and a third ruleset, 'production: owner's release only' (only the admin role\n"
-                'and OpenClaw, the deploy step, may create, update or delete the production branch). Its entry in\n'
+                'and the homelab bot, the deploy step, may create, update or delete the production branch). Its entry in\n'
                 'the production register (homelab platform/prod-apps/apps.yaml, host: railway) goes in by the\n'
                 "owner's PR. Until it does, --host decides, for an existing repo too (it adds the missing\n"
                 "Railway files and the ruleset, and removes nothing); once it does, the register decides and a\n"
@@ -14615,7 +14617,7 @@ def build_parser():
                 "show where an app is: its repo's setup, deploy/ on main, registration, then its latest main "
                 "commit's build, dev deploy and prod release",
                 'One line per stage, each ok or saying what blocks it, then `next:`. First the lifecycle, from GitHub:\n'
-                "repo (private, OpenClaw's bot can write, the approval and required-checks rulesets), config\n"
+                "repo (private, the homelab bot can write, the approval and required-checks rulesets), config\n"
                 "(deploy/ on main) and\n"
                 "register (the platform registered it). Then main's build, dev deploy and prod, and, when kubectl has\n"
                 'a context, the dev pods and Argo application (read-only `kubectl get`; --no-cluster skips it).\n'
@@ -14662,22 +14664,22 @@ def build_parser():
     p.add_argument('--no-cluster', action='store_true', dest='no_cluster',
                    help="don't read the dev pods with kubectl (GitHub only)")
     json_option(p)
-    p = command('spec', cmd_spec, "ask OpenClaw whether a spec is buildable, or a PR meets it",
-                "ask OpenClaw's Requirements Owner to check an issue's spec, or to verify a PR against it, and wait",
+    p = command('spec', cmd_spec, "ask the homelab bot whether a spec is buildable, or a PR meets it",
+                "ask the lab's Requirements Owner to check an issue's spec, or to verify a PR against it, and wait",
                 'Two steps of the development model (spec, check, plan, build, verify; `magehand guide\n'
                 'development-model`). `spec check N` asks whether issue N\'s `## Spec` can be built as\n'
                 'written by one PR now: `ready`, or what is wrong with each requirement and the wording to fix\n'
                 'it. A ready spec is what verify later holds the work to. `spec verify N` asks whether PR N\n'
                 'meets every requirement of the issues it closes: `met`, or each one not met, with evidence.\n'
-                'It posts one comment as you (`/spec check` or `/spec verify`), and OpenClaw answers there\n'
+                'It posts one comment as you (`/spec check` or `/spec verify`), and the homelab bot answers there\n'
                 'from a fresh run, usually in a few minutes; this waits for that answer (every 20 s, up to\n'
                 f'--timeout, default {SPEC_TIMEOUT} minutes), prints it, and exits 0 when it is `ready` or `met`\n'
-                'and 1 otherwise. Check before an issue gets `autopilot`. OpenClaw verifies an approved PR itself;\n'
+                'and 1 otherwise. Check before an issue gets `autopilot`. The homelab bot verifies an approved PR itself;\n'
                 'run `spec verify` only to judge the same head again. It asks nothing while an issue the PR closes\n'
                 "was edited after its last `ready` check (verify holds the PR to the checked text): it names the\n"
                 '`magehand spec check N` to run first. While an earlier `/spec verify` on the PR has no answer\n'
                 f'(for up to {SPEC_PENDING} minutes), it waits for that one instead of asking again.\n\n'
-                "Where they work: OpenClaw answers `spec check` in an app's code repo and in homelab, and\n"
+                "Where they work: the homelab bot answers `spec check` in an app's code repo and in homelab, and\n"
                 "`spec verify` in an app's code repo only (an app's code repo: homelab-apps apps/*/app.yaml\n"
                 "names it as the app's source, or the production register has a Railway app there).\n"
                 'Anywhere else it posts nothing and exits 1 at once, saying what to do instead. When those\n'
@@ -14690,18 +14692,18 @@ def build_parser():
         q.add_argument('number', type=int, metavar='N', help=what)
         q.add_argument('--timeout', type=int, metavar='MIN', help=f'stop waiting after MIN minutes (default {SPEC_TIMEOUT})')
         q.add_argument('--json', action='store_true', help='print a JSON object (for scripts and agents)')
-    p = command('pr', cmd_pr, "mark a green PR ready and request OpenClaw's review",
-                "mark a PR ready for review once its checks are green, request OpenClaw's review, and confirm it",
+    p = command('pr', cmd_pr, "mark a green PR ready and request the homelab bot's review",
+                "mark a PR ready for review once its checks are green, request the homelab bot's review, and confirm it",
                 'The step of the review routine that can fail silently: `gh pr edit --add-reviewer` exits 0 even\n'
                 'when GitHub records nobody. `pr ready` refuses while checks are running or failed (say which),\n'
-                "marks a draft ready, requests OpenClaw's bot and reads the PR back: if the request did not stick it\n"
+                "marks a draft ready, requests the homelab bot and reads the PR back: if the request did not stick it\n"
                 'says why (the bot is not a collaborator, can only read, or has not accepted yet) and exits 1.\n'
-                "On OpenClaw's own PRs it requests nobody: the owner reviews those. Open the PR with\n"
+                "On the homelab bot's own PRs it requests nobody: the owner reviews those. Open the PR with\n"
                 '`gh pr create --draft`; after a push to a reviewed PR, run it again. A PR of the lab\'s that names no\n'
                 'issue (`Closes #N`, `Part of #N`) is readied with a note saying so (`note` with --json).\n\n'
-                '`pr answer` lists the findings of OpenClaw\'s latest review, or answers finding K with a PR comment:\n'
+                '`pr answer` lists the findings of the homelab bot\'s latest review, or answers finding K with a PR comment:\n'
                 'fix a finding, or answer it (which of the review\'s conditions it fails and the fact that shows it,\n'
-                'or the issue it is parked in). Then `pr ready` again: OpenClaw judges the answers on the same head,\n'
+                'or the issue it is parked in). Then `pr ready` again: the homelab bot judges the answers on the same head,\n'
                 'with no push and no CI run.\n\n'
                 '`pr watch` then follows the PR (reads only, every 30 s) until something needs you or it is done,\n'
                 'and exits 0 when it is done (merged, approved and held, a draft gone green, or another\n'
@@ -14720,9 +14722,9 @@ def build_parser():
     q.add_argument('--force', action='store_true',
                    help="ready it though its head hasn't passed `magehand verify` here (says so on the PR)")
     q.add_argument('--json', action='store_true', help='print a JSON object (for scripts and agents)')
-    q = psub.add_parser('answer', help="list the findings of OpenClaw's review, or answer one")
+    q = psub.add_parser('answer', help="list the findings of the homelab bot's review, or answer one")
     q.add_argument('number', nargs='?', type=int, metavar='N', help='the PR (default: the PR of this branch)')
-    q.add_argument('thread', nargs='?', type=int, metavar='K', help="the finding to answer (its number in OpenClaw's review)")
+    q.add_argument('thread', nargs='?', type=int, metavar='K', help="the finding to answer (its number in the homelab bot's review)")
     q.add_argument('-m', '--message', metavar='TEXT', help='the answer')
     q.add_argument('--body-file', metavar='FILE', help='the answer, from a file (quotes and newlines survive)')
     q.add_argument('--json', action='store_true', help='print a JSON object (for scripts and agents)')
@@ -15159,7 +15161,7 @@ def build_parser():
     p.add_argument('--refresh', action='store_true', help=argparse.SUPPRESS)  # upgrade's quiet mode
     p = command('doctor', cmd_doctor, "check this machine, sign-in and this app repo's setup",
                 "check GitHub access, homelab reach, sign-in, the app repo's setup and the container runtime",
-                'In an app repo it also checks that OpenClaw\'s bot can write to it (a pending invitation is\n'
+                'In an app repo it also checks that the homelab bot can write to it (a pending invitation is\n'
                 "a note), that it is private, that the ruleset 'main: owner approves' is active on the\n"
                 f'default branch, and that merges wait for {REQUIRED_NAMES} with no bypass.\n'
                 'Each failure names its fix (`magehand new REPO` repairs the repo). What\n'
