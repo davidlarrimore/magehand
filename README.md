@@ -5,7 +5,7 @@
 # magehand
 
 The developer CLI for building apps on [davidlarrimore](https://github.com/davidlarrimore)'s
-homelab, the same way on the owner's MacBook (Claude Code) and in OpenClaw's
+homelab, the same way on the owner's MacBook (Claude Code) and in the agents'
 VM (its coding workers). It reads platform state and runs apps locally. It
 never deploys: changes go through pull requests.
 
@@ -71,11 +71,11 @@ REPO` or `magehand update-agents` refreshes them.
 with examples, and is where the detail lives. `update-agents`, `skill`, `version` and
 `help` are named only on its `also:` line: you rarely need them.
 
-In OpenClaw's VM (the copy the platform installs and pins), `run`, `dev`,
+In the agents' VM (the copy the platform installs and pins), `run`, `dev`,
 `bucket`, `llm`, `login` and `setup` can't work (`llm usage` does for the builder: its own key's usage): it has no container runtime, no
 route to OpenBao and no passkey. They exit 1 with why and what does the job
 instead (CI's tests and browser check, or the owner). `doctor` there checks
-only GitHub and the repo, and `app` shows no sign-in line. Nothing OpenClaw
+only GitHub and the repo, and `app` shows no sign-in line. Nothing the homelab bot
 does needs the sign-in: the platform gives apps their keys. The VM has no `gh`
 by design: magehand reads GitHub there with the bot's `GITHUB_TOKEN`, so
 `status`, `release --dry-run`, `app` and `check` work as on a Mac.
@@ -164,9 +164,9 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 
 | Command | What it does |
 | --- | --- |
-| `magehand spec check N / spec verify N` | Ask OpenClaw whether an issue's spec is buildable, or whether a PR meets it (verify refuses a spec edited since its `ready` check, and waits on an unanswered `/spec verify`). Only where OpenClaw answers: `check` in an app's code repo and in homelab, `verify` in an app's code repo; anywhere else it posts nothing and says so at once |
-| `magehand pr ready [N] / pr watch [N]` | Mark a green PR ready and request OpenClaw's review (a note, `note` with `--json`, says when its description names no issue), then follow it until it needs you or is done (findings, a failed or cancelled check, a verify verdict for its head that isn't `met`, or a clean review OpenClaw could not approve, with its reason and what merges it; an approved PR whose spec verify never came says so); a check counts by its latest run on the head, as `gh pr checks` shows it. After a Railway app's merge it follows Railway's dev deploy of the merge commit |
-| `magehand pr answer [N] [K]` | List the findings of OpenClaw's latest review (answered ones marked), or answer finding K with a PR comment (`-m TEXT`, `--body-file FILE`): the condition of the review's bar it fails and the fact that shows it, or the issue it's parked in. Then `pr ready` again: OpenClaw judges the answers on the same head, with no push and no CI run |
+| `magehand spec check N / spec verify N` | Ask the homelab bot whether an issue's spec is buildable, or whether a PR meets it (verify refuses a spec edited since its `ready` check, and waits on an unanswered `/spec verify`). Only where the homelab bot answers: `check` in an app's code repo and in homelab, `verify` in an app's code repo; anywhere else it posts nothing and says so at once |
+| `magehand pr ready [N] / pr watch [N]` | Mark a green PR ready and request the homelab bot's review (a note, `note` with `--json`, says when its description names no issue), then follow it until it needs you or is done (findings, a failed or cancelled check, a verify verdict for its head that isn't `met`, or a clean review the homelab bot could not approve, with its reason and what merges it; an approved PR whose spec verify never came says so); a check counts by its latest run on the head, as `gh pr checks` shows it. After a Railway app's merge it follows Railway's dev deploy of the merge commit |
+| `magehand pr answer [N] [K]` | List the findings of the homelab bot's latest review (answered ones marked), or answer finding K with a PR comment (`-m TEXT`, `--body-file FILE`): the condition of the review's bar it fails and the fact that shows it, or the issue it's parked in. Then `pr ready` again: the homelab bot judges the answers on the same head, with no push and no CI run |
 | `magehand release [APP] [--yes]` | Cut the app's production release (the next `vX.Y.Z`), only when the owner asks. A Railway app: dev is Railway's deploy of the commit; it refuses while a required `env:` secret or setting has no value in OpenBao `apps/APP/env` (production's path; dev's is `apps/APP-dev/env`), and asks about the new ones only when your sign-in can't read it (`--yes`: they are set) |
 | `magehand job add / rm / ls` | Add, remove and list the app's scheduled jobs (CronJobs; lab apps only) |
 | `magehand fetch init / fetch rm` | Scaffold the app's fetch zone (fetching URLs nobody vouches for; lab apps only) |
@@ -224,7 +224,7 @@ uv venv && uv pip install -e .
 Python 3.9+ (the Mac's system Python works). Stdlib plus PyYAML. Releases:
 bump `version` in `pyproject.toml`, merge, then tag `vX.Y.Z`. The release
 workflow builds and publishes to PyPI through trusted publishing (no stored
-token). OpenClaw's VM installs a pinned version from homelab
+token). The agents' VM installs a pinned version from homelab
 `platform/allspark/vm/versions.env`.
 
 Never commit secrets, tokens, IP addresses or email addresses: this repo is
