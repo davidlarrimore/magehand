@@ -4247,7 +4247,7 @@ def github_identity():
 
 
 def gh_without_gh(args):
-    """What `gh ARGS` would give, on a machine with a GitHub token and no gh (OpenClaw's VM: GitHub through the
+    """What `gh ARGS` would give, on a machine with a GitHub token and no gh (the agents' VM: GitHub through the
     bot's GITHUB_TOKEN, no gh by design). Reads only, None for anything else: magehand's writes (a release, a
     PR marked ready, a repo) go through gh, as whoever it is signed in as."""
     if not (os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')):
@@ -4531,7 +4531,7 @@ def ensure_checks(repo):
 
 # A Railway app's production environment deploys the `production` branch, so whoever moves it deploys production
 # (homelab docs/plans/railway-hosted-apps.md). Nobody may create, update or delete it but the owner (the admin role)
-# and the lab's deploy step, which moves it as OpenClaw's bot on the owner's release. The builder has the same write
+# and the lab's deploy step, which moves it as the homelab bot on the owner's release. The builder has the same write
 # role as the bot, so the bypass names the bot's account, not a role. Creation matters: before the first release the
 # branch doesn't exist, and whoever pushes it first deploys production.
 PRODUCTION_BRANCH = 'production'
@@ -9630,7 +9630,7 @@ def codex_dir():
 
 
 def skill_dirs():
-    """Where magehand writes skills machine-wide: only on a managed copy (OpenClaw's VM), Claude Code's skills folder
+    """Where magehand writes skills machine-wide: only on a managed copy (the agents' VM), Claude Code's skills folder
     and Codex's, if it is installed. A laptop gets every skill per checkout, from `agents sync` (homelab#1422): a
     machine-wide copy loads in every repo, the platform's and Designer projects' too."""
     if install_method() != 'managed':
@@ -9735,7 +9735,7 @@ def plugin_per_project():
 
 def install_skill():
     """Install or refresh the homelab-dev plugin (Claude Code): [what is current]; a problem is a warning (stderr),
-    never a failure. A managed copy (OpenClaw's VM) does nothing: its builder loads the plugin itself, and its
+    never a failure. A managed copy (the agents' VM) does nothing: its builder loads the plugin itself, and its
     reviewers and coding workers load no platform skills (homelab#1422 step 6). On a laptop Codex gets them per
     checkout (`agents sync`), and the copies an older magehand left in its skills folder go."""
     done, problems = [], []
@@ -9755,7 +9755,7 @@ def install_skill():
 # --- design skills: Impeccable and frontend-design for UI work (homelab#832) -------------------------------------
 # Pinned here by sha256, one place to update (the owner, 2026-11-29): a release we didn't pin is never written, and
 # no app repo commits a copy. A laptop gets them per app checkout, generated and kept out of Git (`agents sync`,
-# homelab#1422 step 5); a managed copy (OpenClaw's VM) machine-wide, as before. Impeccable's pinned launcher
+# homelab#1422 step 5); a managed copy (the agents' VM) machine-wide, as before. Impeccable's pinned launcher
 # downloads its engine on first use and checks it against engine-checksums.txt inside the skill; an engine already
 # on the machine (IMPECCABLE_BIN, ~/.impeccable/bin, PATH) it runs unhashed. Its project hooks (auto-running the
 # detector after every edit) are not installed.
@@ -11402,7 +11402,7 @@ def latest_version(max_age=86400):
 
 
 def install_method(prefix=None, base_prefix=None):
-    """How this copy was installed: uv, pipx, venv, managed (OpenClaw's VM pins it) or unknown."""
+    """How this copy was installed: uv, pipx, venv, managed (the agents' VM pins it) or unknown."""
     prefix = str(prefix or sys.prefix)
     base_prefix = str(base_prefix or getattr(sys, 'base_prefix', sys.prefix))
     if prefix.startswith('/opt/magehand'):
@@ -12701,7 +12701,7 @@ def job_ls(a, app):
             'ask Gimli on Slack for its logs (this machine has no cluster access)') if failed else None
     step = ('`magehand job add NAME --schedule CRON -- COMMAND`' if not rows else
             f'read why its last run failed: {logs}' if failed else
-            "the platform's status is over 2 hours old: tell the owner (OpenClaw's publish-status timer stopped?)"
+            "the platform's status is over 2 hours old: tell the owner (the lab's publish-status timer stopped?)"
             if stale else RUNS_ELSEWHERE if cluster is None and absent else None)
     if a.json:
         print(json.dumps({'app': app['name'], 'namespace': namespace,
@@ -13234,7 +13234,7 @@ HOLD = 'hold'
 # The homelab's queue holds the owner's PR that changes what the lab runs on its own until it is labelled
 # `live-tested` and a tester's comment has the line `live-tested: <full head SHA>`: its real entry path ran in
 # the agents' VM on live data, on that commit (homelab's tools/homelab needs_live_test, current_labels and
-# live_testers, and its docs/working-with-openclaw.md "Live tests"). Testers: the owner (Claude Code) and the homelab bot's
+# live_testers, and its docs/working-with-allspark.md "Live tests"). Testers: the owner (Claude Code) and the homelab bot's
 # review, which runs the test and records a pass (homelab#547). The queue counts the bot's line only once that is out
 # of observe-only, and until then the bot posts none, so accepting it here is never early. Keep these in step.
 LIVE_TESTED = 'live-tested'
@@ -13362,7 +13362,7 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
     review = bot_review_of(pr, head)
     withheld = WITHHELD.search((review or {}).get('body') or '')
     # A clean review the homelab bot couldn't approve whose step was the owner's approval, and he gave it: the same gates
-    # as OpenClaw's own approval (#188's review: a hold, a live test, a verdict still apply).
+    # as the homelab bot's own approval (#188's review: a hold, a live test, a verdict still apply).
     by_owner = bool(withheld) and owner_approved_head(pr, head)
     if (review and review.get('state') == 'APPROVED') or by_owner:
         approved = 'the owner approved it' if by_owner else 'approved'
@@ -13374,7 +13374,7 @@ def watch_step(pr, memory, now, open_threads=lambda: []):
                                  f'({", ".join(live[:3])}{", ..." if len(live) > 3 else ""}) and {head[:7]} has no '
                                  f'`{LIVE_TESTED}` label with a `{LIVE_TESTED}: <sha>` comment line for it'), \
                 (f"run the change's real entry path in the agents' VM on live data (homelab "
-                 f'docs/working-with-openclaw.md, "Live tests"), comment what you ran ending with the line '
+                 f'docs/working-with-allspark.md, "Live tests"), comment what you ran ending with the line '
                  f'`{LIVE_TESTED}: {head}`, add the label (`gh pr edit {n} --add-label {LIVE_TESTED}`), then '
                  f'`magehand pr watch {n}`: the queue merges it')
         if running:
@@ -14514,7 +14514,7 @@ GROUPS = (('start an app', ('new', 'init', 'icon', 'host')),
           ('run an app locally', ('run', 'dev', 'bucket', 'runtime', 'login')),
           ('this machine', ('setup', 'doctor', 'hooks', 'agents', 'upgrade')))
 # Working, but not what a person needs to learn: -V and -h do version's and help's jobs, setup and upgrade
-# install the skill (OpenClaw's provisioning runs `skill --install`), and check says when to update-agents.
+# install the skill (the agents' VM's provisioning runs `skill --install`), and check says when to update-agents.
 PLUMBING = ('update-agents', 'rules', 'skill', 'version', 'help')
 # Commands whose output is the result itself (data, or your own command's output): no `next:` line. Every
 # other command ends its human output with next_line() and puts "next" in its --json.
