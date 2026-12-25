@@ -6524,8 +6524,9 @@ class Approvals(unittest.TestCase):
         code, out, calls = self.upgrade_with_refresh(2)
         self.assertEqual((code, calls[-1], out.splitlines()[-1]), (0, ['skill', '--install'], 'next: nothing'))
         code, out, calls = self.upgrade_with_refresh(1)  # a refresh that failed: setup is the step
-        self.assertEqual((code, out.splitlines()[-1]), (0, 'next: `magehand setup`'))
+        self.assertEqual((code, out.splitlines()[-1]), (1, 'next: `magehand setup`'))
         code, out, calls = self.upgrade_with_refresh(2, skill_code=1)  # magehand#112's review: not "nothing"
+        self.assertEqual(code, 1)  # nor a success (magehand#113)
         self.assertEqual(out.splitlines()[-2:], ['could not refresh the skill (see above)',
                                                  'next: `magehand skill --install`'])
 
@@ -10752,6 +10753,27 @@ class Verify(unittest.TestCase):
                                lambda cmd, out, **kw: ran.append(cmd) or (0 if 'magehand' in cmd else real(cmd, out, **kw))):
             self.assertEqual(self.main('verify')[0], 0)
         self.assertIn([sys.executable, '-m', 'magehand', 'check', '--strict'], ran)
+
+    def test_a_python_too_old_for_the_pins_is_not_picked(self):
+        # magehand#120, #128: without uv, 3.10 was picked and pip then refused pre-commit's pins (3.11+).
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = pathlib.Path(folder)
+
+            def python(name, version):
+                exe = tmp / name  # answers the version question as that Python would
+                exe.write_text(f'#!{sys.executable}\nimport sys\nsys.version_info = {version}\nexec(sys.argv[2])\n')
+                exe.chmod(0o755)
+                return str(exe)
+            with mock.patch.dict(os.environ, {'PATH': str(tmp)}), mock.patch.object(magehand, 'CACHE', tmp / 'cache'):
+                old = python('python3.10', (3, 10, 9))
+                self.assertEqual(magehand.venv_maker((3, 10)), old)  # enough for the MCP SDK's pins
+                self.assertIsNone(magehand.venv_maker((3, 11)))
+                (tmp / 'pre-commit-requirements.txt').write_text('')
+                with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()) as err:
+                    magehand.pre_commit_bin(tmp)
+                self.assertIn('pre-commit needs Python 3.11 or newer', f'{stop.exception} {err.getvalue()}')
+                new = python('python3', (3, 11, 0))
+                self.assertEqual(magehand.venv_maker((3, 11)), new)
 
     def test_targets(self):
         top = self.repo()
