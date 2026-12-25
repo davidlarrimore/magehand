@@ -1312,44 +1312,6 @@ class LocalNetworkBlocked(unittest.TestCase):
         self.assertFalse(self.blocked(urllib.error.URLError(socket.gaierror(8, 'nodename nor servname')))[0])
         self.assertEqual(self.blocked(self.no_route, platform='linux'), (False, []))
 
-
-    def test_apple_s_python_and_when_setup_can_move_onto_it(self):
-        xcode = '/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9'
-        for exe, apple in ((xcode, True), ('/Library/Developer/CommandLineTools/usr/bin/python3', True),
-                           ('/opt/homebrew/Cellar/python@3.14/3.14.0/bin/python3.14', False),
-                           ('/Users/me/.local/share/uv/python/cpython-3.13/bin/python3.13', False)):
-            with mock.patch.object(magehand.os.path, 'realpath', lambda _p, exe=exe: exe):
-                self.assertEqual(magehand.on_apple_python(), apple, exe)
-        brew = '/opt/homebrew/bin/python3.14'
-
-        def can(method='uv', uv='/opt/homebrew/bin/uv', tools=0, exe=brew):
-            with mock.patch.object(magehand.sys, 'platform', 'darwin'), \
-                    mock.patch.object(magehand.os.path, 'realpath', lambda _p: exe), \
-                    mock.patch.object(magehand, 'install_method', lambda *a: method), \
-                    mock.patch.object(magehand.shutil, 'which', lambda _c: uv), \
-                    mock.patch.object(magehand.os.path, 'exists', lambda _p: True), \
-                    mock.patch.object(magehand.subprocess, 'run',
-                                      lambda argv, **k: subprocess.CompletedProcess(argv, tools)):
-                return magehand.can_move_to_apple_python()
-        self.assertTrue(can())
-        self.assertFalse(can(exe=xcode))  # already there
-        self.assertFalse(can(method='pipx'))
-        self.assertFalse(can(uv=None))
-        self.assertFalse(can(tools=2))  # no Command Line Tools: /usr/bin/python3 is only their installer
-
-    def test_the_move_reinstalls_unpinned_on_apple_s_python_then_runs_setup(self):
-        runs = []
-
-        def run(argv, **_k):
-            runs.append(argv)
-            return subprocess.CompletedProcess(argv, 0)
-        with mock.patch.object(magehand.subprocess, 'run', run), contextlib.redirect_stdout(io.StringIO()), \
-                self.assertRaises(SystemExit) as stop:
-            magehand.move_to_apple_python()
-        self.assertEqual(stop.exception.code, 0)
-        self.assertEqual(runs[0], ['uv', 'tool', 'install', '--reinstall', '--python', '/usr/bin/python3', 'magehand'])
-        self.assertEqual(runs[1][1:], ['setup'])
-
     def upgrade(self, versions, fails=()):
         """`magehand upgrade` from 0.54.0 with 0.54.1 released; `versions` is what the executable reports after
         each install; `fails`, the install commands (by first or last words) that exit 1. Returns (code, out, runs)."""
@@ -1427,15 +1389,20 @@ class LocalNetworkBlocked(unittest.TestCase):
                 mock.patch.object(magehand, 'current_repo', lambda *a: None), \
                 mock.patch.object(magehand, 'configured_runtime', lambda: 'none'), \
                 mock.patch.object(magehand, 'choose_runtime', lambda configured, found: None):
-            reports = []
-            for movable in (False, True):
-                with mock.patch.object(magehand, 'can_move_to_apple_python', lambda movable=movable: movable):
-                    code, out, _ = CommandLine.run_main(self, 'doctor', '--json')
-                reports.append((code, next(c for c in json.loads(out)['checks'] if c['check'].startswith('reach '))))
-        (code, reach), (_, movable) = reports
+            code, out, _ = CommandLine.run_main(self, 'doctor', '--json')
+        checks = json.loads(out)['checks']
+        reach = next(c for c in checks if c['check'].startswith('reach '))
         self.assertEqual((code, reach['ok']), (1, False))
         self.assertIn('Privacy & Security > Local Network', reach['hint'])
-        self.assertIn("`magehand setup` (it moves magehand onto Apple's Python", movable['hint'])
+        self.assertIn('session server', reach['hint'])  # magehand#122: it can outlive the app, and keeps the block
+        signin = next(c for c in checks if c['check'].startswith('signed in'))
+        self.assertEqual(signin['hint'], "not checked: can't reach OpenBao from here")  # it may well be serving
+
+    def test_nothing_says_apple_s_python_gets_through(self):
+        # magehand#122: it is blocked like any other, so moving onto it changed the machine and fixed nothing
+        root = pathlib.Path(__file__).resolve().parent.parent
+        for text in ((root / 'README.md').read_text(), pathlib.Path(magehand.__file__).read_text()):
+            self.assertNotRegex(text, r"Apple's (own )?(Python )?is exempt|onto Apple's Python|macOS exempts")
 
     def test_doctor_names_an_unhealthy_openbao_not_setup(self):
         # magehand#67's review: an HTTP error is an answer, so neither setup nor the permission is the fix
@@ -1461,14 +1428,10 @@ class LocalNetworkBlocked(unittest.TestCase):
 class Setup(unittest.TestCase):
     def setUp(self):
         self.names = ('reachable', 'lab_health', 'lab_address', 'dns_answer', 'sudo_write_resolver', 'github_token',
-                      'saved_token', 'cmd_login', 'shutil', 'install_skill', 'local_network_blocked',
-                      'can_move_to_apple_python', 'move_to_apple_python')
+                      'saved_token', 'cmd_login', 'shutil', 'install_skill', 'local_network_blocked')
         self.saved = {n: getattr(magehand, n) for n in self.names}
         magehand.local_network_blocked = lambda: False
         magehand.lab_health = lambda: 200
-        magehand.can_move_to_apple_python = lambda: False
-        self.moved = []
-        magehand.move_to_apple_python = lambda: self.moved.append(1) or sys.exit(0)
         self.skills = []  # never the real ~/.claude
         magehand.install_skill = lambda: self.skills.append(1) or []
         self.saved_platform = magehand.sys.platform
@@ -1513,19 +1476,12 @@ class Setup(unittest.TestCase):
         magehand.reachable = lambda: False
         magehand.local_network_blocked = lambda: True
         magehand.lab_address = lambda _h: '192.0.2.10'
-        with self.assertRaises(SystemExit) as stop:  # not a uv install: the permission is the only fix
+        with mock.patch.object(magehand.subprocess, 'run', side_effect=AssertionError('ran something')), \
+                self.assertRaises(SystemExit) as stop:  # nothing is reinstalled: no Python gets around it (magehand#122)
             self.run_setup([])
         self.assertIn('Privacy & Security > Local Network', str(stop.exception))
         self.assertNotIn('--dns', str(stop.exception))
-        self.assertEqual((self.written, self.moved), ([], []))
-
-    def test_a_local_network_block_moves_magehand_onto_apple_s_python(self):
-        magehand.reachable = lambda: False
-        magehand.local_network_blocked = lambda: True
-        magehand.can_move_to_apple_python = lambda: True
-        with self.assertRaises(SystemExit):
-            self.run_setup([])
-        self.assertEqual((self.moved, self.written, self.logins), ([1], [], []))  # the moved copy's setup goes on
+        self.assertEqual((self.written, self.logins), ([], []))
 
     def test_refuses_a_dns_that_does_not_know_the_lab(self):
         magehand.reachable = lambda: False
@@ -7526,6 +7482,43 @@ class SignIn(unittest.TestCase):
         magehand.saved_token = lambda: 'gone'
         self.assertIsNone(magehand.signin_left())
 
+    def test_an_openbao_that_cant_answer_is_not_a_sign_out(self):
+        # magehand#125: 429, 502 and 503 read as "not signed in", so it asked for a passkey that fixes nothing
+        for status in (429, 500, 502, 503):
+            asked = []
+            magehand.bao = lambda method, path, token=None, body=None, soft=False, status=status, asked=asked: (
+                asked.append(path) or (status, None))
+            with self.subTest(status):
+                self.assertEqual(magehand.signin_left(soft=True), magehand.UNREACHABLE)
+                code, out, err = self.run_main('login', '--check', '--json')
+                got = json.loads(out)
+                self.assertEqual((code, got['ok'], got['signed_in'], got['seconds_left']), (1, False, False, 0))
+                self.assertIn(f'HTTP {status}', got['unavailable'])
+                self.assertTrue(got['api_signed_in'])  # its own sign-in, at authentik
+                code, out, err = self.run_main('login', '--check')
+                self.assertEqual(code, 1)
+                self.assertIn('try again shortly', err)
+                self.assertNotIn('run `magehand login`', out + err)
+                self.assertNotIn('auth/token/renew-self', asked)
+                tty = type('Tty', (io.StringIO,), {'isatty': lambda self: True})
+                with mock.patch('builtins.input', side_effect=AssertionError('asked for a passkey')), \
+                        mock.patch.object(magehand.sys, 'stdin', tty()), mock.patch.object(magehand.sys, 'stderr', tty()), \
+                        self.assertRaises(SystemExit) as stop:
+                    magehand.valid_token()
+                self.assertIn(f'HTTP {status}', str(stop.exception))
+        for status in (400, 401, 403):  # refused: that is signed out
+            magehand.bao = lambda method, path, token=None, body=None, soft=False, status=status: (status, None)
+            self.assertIsNone(magehand.signin_left())
+        self.assertIsNone(json.loads(self.run_main('login', '--check', '--json')[1])['unavailable'])
+
+    def test_signing_in_to_an_openbao_that_cant_answer_says_so(self):
+        magehand.cmd_login = self.saved['cmd_login']
+        for status, said in ((503, 'try again shortly'), (400, 'OIDC role')):
+            magehand.bao = lambda method, path, token=None, body=None, soft=False, status=status: (status, None)
+            with self.assertRaises(SystemExit) as stop:
+                magehand.cmd_login(None)
+            self.assertIn(said, str(stop.exception))
+
     def test_check_passes_and_fails_on_minutes(self):
         code, out, _ = self.run_main('login', '--check')
         self.assertEqual((code, out.strip()), (0, 'signed in, 12 min left'))
@@ -7980,7 +7973,38 @@ class AppApiSession(unittest.TestCase):
 
     def test_authentik_answering_garbage_is_not_a_crash(self):
         with mock.patch.object(magehand, 'no_redirect_open', mock.Mock(side_effect=http.client.BadStatusLine('x'))):
-            self.assertFalse(magehand.api_rejected('t'))
+            self.assertIsNone(magehand.api_rejected('t'))
+
+    def test_authentik_that_cant_answer_is_unknown_never_valid(self):
+        # magehand#124: "couldn't ask" counted as "still valid"
+        class Page:
+            def __init__(self, status):
+                self.status = status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+        for status, verdict in ((200, False), (401, True), (429, None), (500, None), (503, None)):
+            with mock.patch.object(magehand, 'no_redirect_open', lambda req, timeout=30, status=status: Page(status)):
+                self.assertIs(magehand.api_rejected('t'), verdict, status)
+        self.session(86400, 3000)
+        problem = []
+        with mock.patch.object(magehand, 'api_rejected', lambda token: None):
+            self.assertGreater(magehand.api_left(problem), 2900)  # signed in as far as anyone knows
+            self.assertIn('authentik', problem[0])
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(magehand, 'saved_token', lambda: 't'), \
+                    mock.patch.object(magehand, 'signin_left', lambda *a, **k: 86400), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                magehand.main(['login', '--check'])
+            self.assertIn("can't check it", err.getvalue())
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                magehand.main(['api', 'token'])
+        self.assertEqual(out.getvalue().strip(), 'old-access')
+        self.assertIn("can't check it", err.getvalue())
 
     def test_an_expired_token_and_a_blip_still_answer_in_json(self):
         self.session(86400, -5)
@@ -8213,11 +8237,29 @@ class AppApi(unittest.TestCase):
         code, out, _ = self.run_main('api', '-a', 'demo', '/', '--wait', '0', '--json')
         self.assertEqual((code, json.loads(out)['error']), (1, 'asleep'))
 
-    def test_a_redirect_to_sign_in_is_signed_out(self):
-        self.replies = [(302, {'Location': 'https://auth.davidlarrimore.com/application/o/authorize/?x=1'}, b'')]
-        code, out, err = self.run_main('api', '-a', 'demo', '/', '--json')
-        self.assertEqual((code, json.loads(out)['error']), (1, 'signed_out'))
-        self.assertIn('magehand login', err)
+    def test_a_redirect_to_sign_in_says_whose_refusal_it_is(self):
+        # magehand#124: it said signed_out and `magehand login` whatever authentik thought of the token
+        for method in ('GET', 'POST'):
+            for verdict, error, says_login in ((True, 'signed_out', True), (False, 'refused', False), (None, 'unverified', False)):
+                verdicts = [False, verdict] if method == 'POST' else [verdict]  # a write asks before it is sent too
+                self.calls, self.replies = [], [(302, {'Location': 'https://auth.davidlarrimore.com/application/o/authorize/?x=1'}, b'')]
+                with mock.patch.object(magehand, 'api_rejected', lambda token, verdicts=verdicts: verdicts.pop(0)), self.subTest((method, error)):
+                    code, out, err = self.run_main('api', '-a', 'demo', '/', '--json', '-X', method)
+                    self.assertEqual((code, json.loads(out)['error'], len(self.calls)), (1, error, 1))
+                    self.assertEqual('run `magehand login`' in err, says_login, err)
+
+    def test_a_fresh_token_the_host_refuses_is_not_a_sign_out(self):
+        self.replies = [self.refusal(), self.refusal()]
+        with mock.patch.object(magehand, 'api_token', lambda rejected=None, problem=None: ('new', 3600)):
+            code, out, err = self.run_main('api', '-a', 'demo', '/x', '--json')
+        self.assertEqual((code, json.loads(out)['error'], len(self.calls)), (1, 'refused', 2))
+        self.assertNotIn('run `magehand login`', err)
+
+    def test_a_write_goes_out_once_when_authentik_cant_be_asked_first(self):
+        self.replies = [(200, {}, b'{}')]
+        with mock.patch.object(magehand, 'api_rejected', lambda token: None):
+            code, _, _ = self.run_main('api', '-a', 'demo', '/x', '-d', '{}')
+        self.assertEqual((code, len(self.calls)), (0, 1))
 
     def test_the_apps_own_redirect_is_returned(self):
         self.replies = [(302, {'Location': '/next'}, b'')]
