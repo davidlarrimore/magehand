@@ -165,7 +165,7 @@ has it as `"next"`. Only commands whose output is the result itself (`guide`,
 | Command | What it does |
 | --- | --- |
 | `magehand spec check N / spec verify N` | Ask OpenClaw whether an issue's spec is buildable, or whether a PR meets it (verify refuses a spec edited since its `ready` check, and waits on an unanswered `/spec verify`). Only where OpenClaw answers: `check` in an app's code repo and in homelab, `verify` in an app's code repo; anywhere else it posts nothing and says so at once |
-| `magehand pr ready [N] / pr watch [N]` | Mark a green PR ready and request OpenClaw's review (a note says when its description names no issue), then follow it until it needs you or is done (findings, a failed or cancelled check, a verify verdict for its head that isn't `met`, or a clean review OpenClaw could not approve, with its reason and what merges it; an approved PR whose spec verify never came says so); a check counts by its latest run on the head, as `gh pr checks` shows it. After a Railway app's merge it follows Railway's dev deploy of the merge commit |
+| `magehand pr ready [N] / pr watch [N]` | Mark a green PR ready and request OpenClaw's review (a note, `note` with `--json`, says when its description names no issue), then follow it until it needs you or is done (findings, a failed or cancelled check, a verify verdict for its head that isn't `met`, or a clean review OpenClaw could not approve, with its reason and what merges it; an approved PR whose spec verify never came says so); a check counts by its latest run on the head, as `gh pr checks` shows it. After a Railway app's merge it follows Railway's dev deploy of the merge commit |
 | `magehand pr answer [N] [K]` | List the findings of OpenClaw's latest review (answered ones marked), or answer finding K with a PR comment (`-m TEXT`, `--body-file FILE`): the condition of the review's bar it fails and the fact that shows it, or the issue it's parked in. Then `pr ready` again: OpenClaw judges the answers on the same head, with no push and no CI run |
 | `magehand release [APP] [--yes]` | Cut the app's production release (the next `vX.Y.Z`), only when the owner asks. A Railway app: dev is Railway's deploy of the commit; it refuses while a required `env:` secret or setting has no value in OpenBao `apps/APP/env` (production's path; dev's is `apps/APP-dev/env`), and asks about the new ones only when your sign-in can't read it (`--yes`: they are set) |
 | `magehand job add / rm / ls` | Add, remove and list the app's scheduled jobs (CronJobs; lab apps only) |
@@ -225,7 +225,7 @@ Python 3.9+ (the Mac's system Python works). Stdlib plus PyYAML. Releases:
 bump `version` in `pyproject.toml`, merge, then tag `vX.Y.Z`. The release
 workflow builds and publishes to PyPI through trusted publishing (no stored
 token). OpenClaw's VM installs a pinned version from homelab
-`platform/openclaw/vm/versions.env`.
+`platform/allspark/vm/versions.env`.
 
 Never commit secrets, tokens, IP addresses or email addresses: this repo is
 public.

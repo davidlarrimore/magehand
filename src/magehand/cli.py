@@ -4058,7 +4058,7 @@ RESERVED = {'argocd', 'authentik', 'cloudflared', 'external-secrets', 'ingress',
             'monitoring', 'openbao', 'openclaw', 'trivy-system', 'default', 'agent-app-groups', 'auth', 'llm', 'www',
             'tunnel-test', 'mail', 'api', 'status', 'object-storage', 'files', 'files-dev', 'github-hooks', 'lab-facts',
             'sablier', 'grafana', 'prometheus', 'alertmanager', 'hooks', 'staging', 'db-access', 'hindsight',
-            'mcp-clients', 'mcp-jwks', 'outage-test',
+            'mcp-clients', 'mcp-jwks', 'outage-test', 'allspark', 'ci', 'platform-backups',
             'homelab', 'homelab-apps', 'homelab-app-template', 'homelab-events', 'magehand'}
 
 
@@ -11412,7 +11412,7 @@ MANAGED_REFUSALS = {
               'keys itself', None),
     'check --ui': (f"can't run the browser check here: {NOT_IN_VM}. CI runs it on every push",
                    '`magehand check`, then push'),
-    'setup': ('this machine is set up by the platform (homelab platform/openclaw/vm/provision.sh)', None),
+    'setup': ('this machine is set up by the platform (homelab platform/allspark/vm/provision.sh)', None),
     'init': ("a repo's kind is the owner's choice: run `magehand init` on the owner's own machine", None),
     'agents': ("the platform sets up this machine's coding agents itself: the builder loads its plugin and design "
                "skills each run, and OpenClaw's reviewers and coding workers load no platform skills (homelab#1422)",
@@ -11484,7 +11484,7 @@ def exe_version(exe):
 def cmd_upgrade(_a):
     method = install_method()
     if method == 'managed':
-        die('this copy is pinned by the platform (homelab platform/openclaw/vm/versions.env); '
+        die('this copy is pinned by the platform (homelab platform/allspark/vm/versions.env); '
             'a PR there upgrades it')
     if method not in UPGRADE_COMMANDS:
         die('not installed with uv, pipx or a venv; reinstall with `uv tool install magehand`')
@@ -11545,7 +11545,7 @@ def cmd_version(a):
         return
     print(current or 'unknown (not installed as a package)')
     if managed:
-        print('pinned by the platform (homelab platform/openclaw/vm/versions.env)')
+        print('pinned by the platform (homelab platform/allspark/vm/versions.env)')
     elif newer:
         print(f'{latest} is available: magehand upgrade')
     else:
@@ -13140,7 +13140,7 @@ def cmd_pr(a):
             finish(False, f'could not mark it ready: {err or "gh failed"}', f'`magehand pr ready {number}` again')
         changed.append('marked ready for review')
         if repo.split('/', 1)[0].lower() == OWNER.lower() and not NAMES_ISSUE.search(pr.get('body') or ''):
-            note = ("its description names no issue, so its reports can't join that issue's Slack thread. If it is "
+            note = ("its description names no issue, so its reports can't join an issue's Slack thread. If it is "
                     f'part of one, add `Part of #N` now (another repo\'s: `Part of {OWNER}/REPO#N`; `gh pr edit {number} --body-file FILE`)')
     if own:
         finish(True, None if changed else "already ready; OpenClaw's own PR, so no review is requested",
@@ -13224,7 +13224,9 @@ HOLD = 'hold'
 LIVE_TESTED = 'live-tested'
 LIVE_TEST_LINE = re.compile(r'^\s*live-tested: ([0-9a-f]{40})\s*$', re.MULTILINE)
 LIVE_TEST_REPO = f'{OWNER}/homelab'
-LIVE_TEST_PATHS = ('platform/openclaw/tools/', 'platform/openclaw/automations/', 'platform/openclaw/vm/')
+# homelab's folder under both names (homelab#1607): the old one is a link to the new, and a PR opened before has it.
+LIVE_TEST_PATHS = tuple(f'platform/{folder}/{part}/' for folder in ('allspark', 'openclaw')
+                        for part in ('tools', 'automations', 'vm'))
 THREADS_QUERY = ('query($owner:String!,$repo:String!,$n:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$n)'
                  '{reviewThreads(first:100){nodes{id isResolved path line comments(first:1){nodes{author{login} body url}}}}}}}')
 

@@ -4124,7 +4124,7 @@ class New(unittest.TestCase):
                      'auth', 'object-storage', 'files', 'files-dev',  # homelab-apps' list too (homelab#790)
                      'sablier', 'outbound-mail', 'github-hooks', 'lab-facts',  # platform namespaces (#156)
                      'grafana', 'prometheus', 'alertmanager', 'llm', 'hooks',  # platform hosts (#156)
-                     'hindsight', 'mcp-clients', 'mcp-jwks', 'outage-test',
+                     'hindsight', 'mcp-clients', 'mcp-jwks', 'outage-test', 'allspark', 'ci',
                      'db-access', 'db-elvis'):  # the databases' tunnels (homelab#1494)
             with self.assertRaises(SystemExit) as ctx:
                 self.run_new(name)
@@ -5847,6 +5847,7 @@ class PrWatch(unittest.TestCase):
         self.assertIn('--add-label live-tested', step)
         self.assertIn(f'`live-tested: {H}`', step)  # the exact line the queue looks for, with the full head
         self.assertNotIn(result, magehand.WATCH_DONE)  # the agent has the live test to run
+        self.assertEqual(self.step(pr(['platform/allspark/vm/versions.env']))[0], 'live-test')  # homelab#1607
         # as homelab's queue: the label counts only with a tester's comment line for this head
         for labels, comments in (((), [said(H)]),                              # the line, no label
                                  (('live-tested',), []),                       # the label, no line
@@ -5857,6 +5858,7 @@ class PrWatch(unittest.TestCase):
         for p in (pr(vm, labels=['live-tested'], comments=[said(H)]),       # tested: the queue merges it
                   pr(vm, labels=['live-tested'], comments=[said(H, 'davidlarrimore-bot')]),  # by OpenClaw's review
                   pr(['platform/openclaw/skills/x/SKILL.md']),           # not what it runs on its own
+                  pr(['platform/allspark/skills/x/SKILL.md']),
                   pr(vm, url='https://github.com/davidlarrimore/demo/pull/12'),  # not the homelab
                   pr(vm, author='renovate[bot]')):                       # not the owner's
             self.assertNotEqual(self.step(p)[0], 'live-test', p['url'])
