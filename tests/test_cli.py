@@ -1076,7 +1076,7 @@ class AppScope(unittest.TestCase):
 
 
 class WithoutGh(unittest.TestCase):
-    """A machine with GITHUB_TOKEN and no gh (OpenClaw's VM) reads GitHub through its API, as gh would show it."""
+    """A machine with GITHUB_TOKEN and no gh (the agents' VM) reads GitHub through its API, as gh would show it."""
 
     def setUp(self):
         self.calls = []
@@ -5105,7 +5105,7 @@ class PrReady(unittest.TestCase):
         self.assertIn('a new commit arrived', out)
         self.assertNotIn(('pr', 'ready'), [w[:2] for w in writes])
 
-    def test_nothing_to_do_and_openclaws_own_prs(self):
+    def test_nothing_to_do_and_the_bots_own_prs(self):
         code, out, writes = self.run_pr(draft=False, requested_before=True)
         self.assertEqual((code, writes), (0, []))
         self.assertIn('already ready', out)
@@ -5755,7 +5755,7 @@ class PrWatch(unittest.TestCase):
         got, what, step = self.step(self.pr(review=[('APPROVED', H)]), {'approved': 0}, now=magehand.WATCH_UNMERGED + 1)
         self.assertIn("the lab's queue", step)
 
-    def test_a_clean_review_openclaw_could_not_approve_says_why(self):
+    def test_a_clean_review_the_bot_could_not_approve_says_why(self):
         # designer-service#92: the owner's push made the builder's head his; the homelab bot's review recommended approval and
         # was a comment, and the watch said "the owner decides the merge". Its own line now says why and what merges it.
         H = self.HEAD
@@ -5775,7 +5775,7 @@ class PrWatch(unittest.TestCase):
         self.assertIsNone(got, what)
         self.assertIn('the owner approved it', what)
         self.assertEqual(self.step(approved, {'approved': 0}, now=magehand.WATCH_UNMERGED + 1)[0], 'stalled')
-        # #188's review: the owner's approval passes the same gates as OpenClaw's (a hold, a verdict, running checks).
+        # #188's review: the owner's approval passes the same gates as the bot's (a hold, a verdict, running checks).
         builders = self.pr(review=[('COMMENTED', H), ('davidlarrimore', 'APPROVED', H)], author='homelab-builder',
                            labels=['hold'])
         builders['reviews'][0]['body'] = pr['reviews'][0]['body']
@@ -5796,7 +5796,7 @@ class PrWatch(unittest.TestCase):
             got, what, step = self.step(self.pr(review=[('COMMENTED', H)], author=builder))
             self.assertEqual(got, 'findings', what)
 
-    def test_live_test_holds_the_owners_homelab_pr_that_changes_openclaws_runtime(self):
+    def test_live_test_holds_the_owners_homelab_pr_that_changes_the_agents_runtime(self):
         H, url = self.HEAD, 'https://github.com/davidlarrimore/homelab/pull/12'
         said = lambda sha, who='davidlarrimore': {'author': {'login': who}, 'body': f'ran it\n\nlive-tested: {sha}'}
 
@@ -5847,7 +5847,7 @@ class PrWatch(unittest.TestCase):
             self.assertEqual((result, step), (None, None), what)
             self.assertIn(what, got)
 
-    def test_openclaws_own_pr_follows_the_owners_latest_verdict(self):
+    def test_the_bots_own_pr_follows_the_owners_latest_verdict(self):
         H, own = self.HEAD, magehand.bot_login()
         self.assertIsNone(self.step(self.pr(author=own))[0])
         changes = self.pr(author=own, review=[('davidlarrimore', 'CHANGES_REQUESTED', H)])
@@ -5940,7 +5940,7 @@ class PrWatch(unittest.TestCase):
         self.assertIn('reviewing it', err)  # progress on stderr
         self.assertNotIn('reviewing it', out)
 
-    def test_on_openclaws_own_pr_the_owners_threads_are_listed(self):
+    def test_on_the_bots_own_pr_the_owners_threads_are_listed(self):
         own = self.pr(author=magehand.bot_login(), review=[('davidlarrimore', 'COMMENTED', self.HEAD)])
         own['reviews'][0]['body'] = ''
         code, out, _ = self.run_watch([own], [self.thread('T1', magehand.bot_login()), self.thread('T3', 'davidlarrimore')])
@@ -11267,7 +11267,7 @@ class LlmUsage(unittest.TestCase):
                 self.run_cmd()
             self.assertIn('MAGEHAND_AGENT_LLM_KEY', str(caught.exception.code))
 
-    def test_refused_in_openclaws_vm_without_an_agent_token(self):
+    def test_refused_in_the_agents_vm_without_an_agent_token(self):
         with mock.patch.object(magehand, 'install_method', lambda *a: 'managed'):
             _, err = self.run_cmd(code=1)
         self.assertIn("can't read the app's LLM usage here", err)
@@ -11315,7 +11315,7 @@ class DesignSkills(unittest.TestCase):
             return data
         repo, ref, folder, _ = magehand.FRONTEND_DESIGN
         hashes = {n: hashlib.sha256(t.encode()).hexdigest() for n, t in self.fd.items()}
-        # A managed copy (OpenClaw's VM) writes them for Codex too; a laptop's Codex gets them per checkout.
+        # A managed copy (the agents' VM) writes them for Codex too; a laptop's Codex gets them per checkout.
         for name, value in (('claude_dir', lambda: self.tmp / 'claude'), ('codex_dir', lambda: self.tmp / 'codex'),
                             ('install_method', lambda *a: 'managed'), ('fetch_pinned', fetch),
                             ('IMPECCABLE_ZIP', ('https://github.com/x/releases/u.zip', hashlib.sha256(self.zip).hexdigest())),
