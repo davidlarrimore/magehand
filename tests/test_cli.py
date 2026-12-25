@@ -6771,6 +6771,8 @@ class CommandLine(unittest.TestCase):
             self.assertTrue(f'\n  {name} ' in out or f' {name}' in also.replace(',', ''), name)
         for name in magehand.PLUMBING:
             self.assertNotIn(f'\n  {name} ', out)
+        # AGENTS.md's convention for the commands' lines (#218's review: one had grown to 82 columns).
+        self.assertEqual([line for line in out.splitlines() if line.startswith('  ') and len(line) >= 80], [])
 
     def test_unknown_command_suggests_on_stderr_with_exit_2(self):
         code, out, err = self.run_main('runtme')

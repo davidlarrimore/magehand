@@ -14664,7 +14664,7 @@ def build_parser():
     p.add_argument('--no-cluster', action='store_true', dest='no_cluster',
                    help="don't read the dev pods with kubectl (GitHub only)")
     json_option(p)
-    p = command('spec', cmd_spec, "ask the homelab bot whether a spec is buildable, or a PR meets it",
+    p = command('spec', cmd_spec, "ask the homelab bot if a spec is buildable, or a PR meets it",
                 "ask the lab's Requirements Owner to check an issue's spec, or to verify a PR against it, and wait",
                 'Two steps of the development model (spec, check, plan, build, verify; `magehand guide\n'
                 'development-model`). `spec check N` asks whether issue N\'s `## Spec` can be built as\n'
@@ -14797,7 +14797,7 @@ def build_parser():
                    help="don't read dev with kubectl (this checkout's files only)")
     q.add_argument('--json', action='store_true', help='print JSON')
 
-    p = command('fetch', cmd_fetch, "scaffold the app's fetch zone (fetching URLs nobody vouches for)",
+    p = command('fetch', cmd_fetch, "scaffold the app's fetch zone (for URLs nobody vouches for)",
                 "write (or remove) the app's fetch zone: a second namespace whose pods reach only the public web on\n"
                 "80/443 and their queue, for work that fetches URLs a user or a crawled page supplies\n"
                 '(magehand guide fetch).',
