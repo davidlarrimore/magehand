@@ -84,15 +84,15 @@ CALLBACK = 'http://localhost:8250/oidc/callback'
 PROXY_PORT = int(os.environ.get('MAGEHAND_PROXY_PORT', '8080'))
 # Block type -> the Secret its chart hands over (platform/building-blocks/*).
 NOT_SET_UP = "this machine isn't set up for the homelab: run `magehand setup`"
-# macOS 15+ Local Network privacy: a program that isn't Apple's (Homebrew's or uv's Python) gets the permission
-# of the app it runs under (iTerm, Terminal, VS Code), and a refused connection fails as "No route to host",
-# which reads like DNS. Apple's own programs (its Python among them) are exempt, so setup moves magehand onto it.
+# macOS 15+ Local Network privacy: a program that isn't part of macOS gets the permission of the app it runs under
+# (iTerm, Terminal, VS Code), and a refused connection fails as "No route to host", which reads like DNS. That goes
+# for every Python, Apple's developer-tools one too (magehand#122), so no other interpreter is a way around it.
 LOCAL_NETWORK = ("macOS's Local Network privacy is keeping magehand's Python off your home network (Apple's own "
                  "curl gets through)")
 LOCAL_NETWORK_PERMISSION = ('allow the app you run magehand in (iTerm, Terminal, VS Code...) in System Settings > '
-                            'Privacy & Security > Local Network, then quit and reopen that app')
-APPLE_PYTHON = '/usr/bin/python3'  # with the Xcode Command Line Tools; without them it only offers to install them
-APPLE_PREFIXES = ('/usr/bin/', '/System/', '/Library/Developer/CommandLineTools/', '/Applications/Xcode')
+                            'Privacy & Security > Local Network, then quit and reopen that app, with any background '
+                            "session server it left running (iTerm2's iTermServer, tmux; stopping one ends its "
+                            "sessions). To check, run the same command in Apple's Terminal")
 RESOLVER = pathlib.Path('/etc/resolver') / LAB
 SECRET_NAME = {'postgres': '{}-connection', 'redis': '{}-connection', 'llm': '{}-connection', 'secret': '{}',
                'bucket': '{}-connection', 'outbound-mail': '{}-connection'}
@@ -777,7 +777,7 @@ def bao(method, path, token=None, body=None, soft=False):
     except OSError as error:
         if soft:  # an optional lookup: the caller reports it as unknown
             return 0, None
-        die(f'cannot reach {OPENBAO}: ' + (f'{LOCAL_NETWORK}: {local_network_step()}' if local_network_blocked(error)
+        die(f'cannot reach {OPENBAO}: ' + (f'{LOCAL_NETWORK}: {LOCAL_NETWORK_PERMISSION}' if local_network_blocked(error)
                                             else NOT_SET_UP))
 
 
@@ -854,14 +854,30 @@ NO_EXPIRY = 10 ** 9
 UNREACHABLE = -1
 
 
-def signin_left(token=None, soft=False):
-    """Seconds left on the OpenBao session, or None when not signed in (no token, or it expired). With soft,
-    UNREACHABLE when OpenBao can't be reached, instead of exiting (for informational output)."""
+def no_answer(status):
+    """Whether an HTTP status (0: none at all) says nothing about the sign-in: busy, or not serving for now."""
+    return status == 0 or status == 429 or status >= 500
+
+
+def openbao_busy(status):
+    """What an OpenBao that can't answer for now means for a sign-in: nothing a passkey fixes (magehand#125)."""
+    state = {503: ', sealed or restarting', 429: ', too many requests'}.get(status, '')
+    return f"OpenBao can't check the sign-in right now (HTTP {status}{state}); try again shortly"
+
+
+def signin_left(token=None, soft=False, problem=None):
+    """Seconds left on the OpenBao session, or None when not signed in (no token, or OpenBao refused it). When
+    OpenBao can't tell for now (429, 5xx): UNREACHABLE with soft (informational output; then also when nothing
+    answers) or with `problem` (a list), which gets why; else exit saying so."""
     token = token or saved_token()
     if not token:
         return None
     status, body = bao('GET', 'auth/token/lookup-self', token, soft=soft)
-    if soft and status == 0:
+    if no_answer(status):
+        if problem is not None:
+            problem.append(openbao_busy(status))
+        elif not soft:
+            die(openbao_busy(status))
         return UNREACHABLE
     if status != 200:
         return None
@@ -890,7 +906,7 @@ def renewed(token, left):
     """Seconds left after renewing a session that is running low (renew-self, as OpenBao's default policy allows),
     for a homelab whose role gives short tokens. OpenBao never renews past the role's maximum: then the time left
     stays what it was. Unchanged when it isn't low or the renewal fails."""
-    if left is None or left >= RENEW_BELOW or left >= NO_EXPIRY:
+    if left is None or left == UNREACHABLE or left >= RENEW_BELOW or left >= NO_EXPIRY:
         return left
     status, body = bao('POST', 'auth/token/renew-self', token, body={'increment': RENEW_FOR}, soft=True)
     lease = ((body or {}).get('auth') or {}).get('lease_duration')
@@ -923,7 +939,8 @@ def identity():
 
 def login_check(a):
     token = saved_token()
-    left = renewed(token, signin_left(token)) if token else None
+    busy = []
+    left = renewed(token, signin_left(token, problem=busy)) if token else None
     need = a.min * 60
     ok = left is not None and left >= need
     problem = []
@@ -933,15 +950,21 @@ def login_check(a):
     if api is not None:
         until = max(api, (api_session().get('signed_in_at') or 0) + API_SESSION_MAX - int(time.time()))
     if a.json:
-        print(json.dumps({'signed_in': left is not None, 'seconds_left': left or 0, 'min_minutes': a.min, 'ok': ok,
+        known = left if left != UNREACHABLE else None
+        print(json.dumps({'signed_in': known is not None, 'seconds_left': known or 0, 'min_minutes': a.min, 'ok': ok,
+                          'unavailable': busy[0] if busy else None,
                           'api_signed_in': api is not None, 'api_seconds_left': api or 0,
                           'api_renewable_seconds_left': until, 'api_unavailable': unavailable}))
     elif left is None:
         print('magehand: not signed in: run `magehand login`', file=sys.stderr)
     else:
-        print(f'signed in, {minutes(left)} left' + ('' if ok else f' (less than {a.min} min): run `magehand login`'))
+        if busy:
+            print(f'magehand: {busy[0]}', file=sys.stderr)
+        else:
+            print(f'signed in, {minutes(left)} left'
+                  + ('' if ok else f' (less than {a.min} min): run `magehand login`'))
         print('app APIs: ' + (f'signed in, {minutes(until)} left (its token renews itself)'
-                              + (f"; can't renew right now ({unavailable})" if unavailable else '') if api is not None
+                              + (f' ({unavailable})' if unavailable else '') if api is not None
                               else f"can't tell right now ({unavailable}); try again shortly" if unavailable
                               else 'signed out (`magehand login`)'), file=sys.stderr)
     sys.exit(0 if ok else 1)
@@ -985,6 +1008,8 @@ def cmd_login(args):
     as_json = getattr(args, 'json', False)
     status, body = bao('POST', 'auth/oidc/oidc/auth_url', body={'role': 'dev', 'redirect_uri': CALLBACK})
     url = ((body or {}).get('data') or {}).get('auth_url')
+    if no_answer(status):
+        die(openbao_busy(status))
     if status != 200 or not url:
         die(f'OpenBao gave no login URL (HTTP {status}); is the `dev` OIDC role set up? (scripts/setup-openbao.py)')
     print('Sign in through authentik in your browser (passkey)...', file=sys.stderr)
@@ -993,6 +1018,8 @@ def cmd_login(args):
         die('sign-in timed out or was refused')
     query = urllib.parse.urlencode({k: params[k] for k in ('state', 'code') if k in params})
     status, body = bao('GET', f'auth/oidc/oidc/callback?{query}')
+    if no_answer(status):
+        die(openbao_busy(status))
     if status != 200:
         die(f'OpenBao refused the sign-in (HTTP {status})')
     auth = body['auth']
@@ -1251,31 +1278,39 @@ def api_token(renew=True, below=API_RENEW_BELOW, rejected=None, problem=None):
                             token, left, started, wanted = saved()
                     except (OSError, subprocess.SubprocessError) as error:
                         later(f"can't save the renewed sign-in ({type(error).__name__})")
-                elif status == 0 or status == 429 or status >= 500:
+                elif no_answer(status):
                     later(f"authentik can't be reached to renew it ({status or 'no answer'})")
     return (token, left) if token else (None, 0)
 
 
+UNVERIFIED = "authentik can't check it right now"
+
+
 def api_rejected(token):
-    """Whether authentik says it no longer knows this access token (it can be gone before its hour is up). False
-    when authentik can't be asked, and for a lab agent's token (the lab replaces it; the dev host decides)."""
+    """Whether authentik says it no longer knows this access token (it can be gone before its hour is up): None
+    when authentik can't be asked, which is neither. False for a lab agent's token (the lab replaces it; the dev
+    host decides)."""
     if AGENT_TOKEN:
         return False
     req = urllib.request.Request(f'{AUTHENTIK}/application/o/userinfo/',
                                  headers={'Authorization': f'Bearer {token}', 'User-Agent': 'magehand'})
     try:
         with no_redirect_open(req, timeout=15) as resp:
-            return resp.status == 401
+            return None if no_answer(resp.status) else resp.status == 401
     except (OSError, http.client.HTTPException):
-        return False
+        return None
 
 
 def api_left(problem=None):
     """Seconds left on the app-API sign-in (renewing it, and asking authentik whether it still knows the token),
-    or None when signed out, or when it can't be renewed for now (then why is appended to `problem`)."""
+    or None when signed out, or when it can't be renewed for now (then why is appended to `problem`, as it is when
+    authentik can't check the token: signed in, as far as anyone knows)."""
     token, left = api_token(problem=problem)
-    if token and api_rejected(token):
+    rejected = api_rejected(token) if token else False
+    if rejected:
         token, left = api_token(rejected=token, problem=problem)
+    elif rejected is None and not problem and problem is not None:
+        problem.append(UNVERIFIED)
     return left if token else None
 
 
@@ -1325,7 +1360,10 @@ def api_print_token(a):
     the 1-hour access token, renewed first so at least 10 minutes are left; the refresh token never leaves
     the Keychain."""
     token, left = api_session_token(below=SIGNIN_WARN, need=SIGNIN_WARN)
-    if api_rejected(token):
+    rejected = api_rejected(token)
+    if rejected is None:
+        print(f'magehand: {UNVERIFIED}: if an app refuses it, try again shortly', file=sys.stderr)
+    if rejected:
         problem = []
         token, left = api_token(below=SIGNIN_WARN, rejected=token, problem=problem)
         if not token and problem:
@@ -1527,7 +1565,7 @@ def cmd_api(a):
             status, got, data = api_call(url, method, headers, body)
         except OSError as failed:
             on_lab = urllib.parse.urlparse(url).hostname.endswith(LAB)
-            why = (f'{LOCAL_NETWORK}: {local_network_step()}' if local_network_blocked(failed)
+            why = (f'{LOCAL_NETWORK}: {LOCAL_NETWORK_PERMISSION}' if local_network_blocked(failed)
                    else 'the *.lab names work only on the home network (or its VPN)' if on_lab
                    else str(getattr(failed, 'reason', failed)))
             status, got, data, error = 0, {}, b'', 'unreachable'
@@ -1568,11 +1606,18 @@ def cmd_api(a):
     if error == 'waking':
         error = None
     if not error and signin_redirect(status, got):
-        error = 'signed_out'
+        # Whose refusal it is decides what fixes it (magehand#124): only a token authentik has dropped is a sign-out.
+        rejected = AGENT_TOKEN or not sign_in or api_rejected(token)
+        error = 'signed_out' if rejected else 'unverified' if rejected is None else 'refused'
         print('magehand: ' + ("the dev host did not accept the agent's token (it sent it to sign in): the agent "
                               'may be out of homelab-agents; tell the owner' if AGENT_TOKEN else
-                              'the app did not accept your sign-in (it sent you to sign in); run `magehand login`'),
-              file=sys.stderr)
+                              'the app did not accept your sign-in (it sent you to sign in); run `magehand login`'
+                              if rejected else
+                              f'the app did not accept your sign-in, and {UNVERIFIED}: try again shortly'
+                              if rejected is None else
+                              f"{urllib.parse.urlsplit(url).netloc} did not accept your sign-in, though authentik does: "
+                              'try again shortly. If it stays, the host doesn\'t let magehand in, and signing in again '
+                              'won\'t change that'), file=sys.stderr)
     elif not error and status == 403 and not data.strip().startswith((b'{', b'[')):
         print(f'magehand: 403 from the platform: your user may not be allowed on {name}'
               + (' (an app admits lab agents on dev only if it lets homelab-agents in)' if AGENT_TOKEN else ''),
@@ -2419,7 +2464,7 @@ def cmd_app(a):
     if install_method() == 'managed':
         pass  # the agents' VM: no sign-in to report, and nothing it does needs one
     elif left == UNREACHABLE:
-        print(f'  sign-in:  unknown ({OPENBAO} is not reachable)')
+        print(f'  sign-in:  unknown ({OPENBAO} can\'t be asked right now)')
     elif left is None:
         print('  sign-in:  not signed in (`magehand login`; run needs it for LLM keys)')
     else:
@@ -6221,10 +6266,14 @@ def cmd_doctor(a):
             blocked = local_network_blocked(error)
         reach = status == 200
         check(f'reach {OPENBAO}', reach, unhealthy(status) if status else
-              f'{LOCAL_NETWORK}: {local_network_step()}' if blocked else NOT_SET_UP)
-        left = signin_left() if reach else None
+              f'{LOCAL_NETWORK}: {LOCAL_NETWORK_PERMISSION}' if blocked else NOT_SET_UP)
+        problem = []
+        left = signin_left(problem=problem) if reach else None
+        left = None if left == UNREACHABLE else left
         check('signed in to OpenBao' + (f', {minutes(left)} left' if left is not None else ''), left is not None,
-              '`magehand login`' if reach else 'not checked: OpenBao is not serving')
+              f'not checked: {problem[0]}' if problem else
+              '`magehand login`' if reach else 'not checked: OpenBao is not serving' if status
+              else "not checked: can't reach OpenBao from here")
     if left is not None and left < SIGNIN_WARN:
         note = f'sign-in has {minutes(left)} left; `magehand login` renews it before a long task'
         results.append({'check': 'sign-in time left', 'ok': None, 'hint': note})
@@ -11128,37 +11177,6 @@ def local_network_blocked(error=None):
     return curl.returncode == 0
 
 
-def on_apple_python():
-    """Whether this magehand runs on Apple's own Python, which Local Network privacy doesn't apply to."""
-    return os.path.realpath(sys.executable).startswith(APPLE_PREFIXES)
-
-
-def can_move_to_apple_python():
-    """Whether setup can reinstall magehand on Apple's Python: a uv install on another Python, uv on PATH, and the
-    Command Line Tools present (without them /usr/bin/python3 is a stub that opens their installer)."""
-    return (sys.platform == 'darwin' and not on_apple_python() and install_method() == 'uv'
-            and bool(shutil.which('uv')) and os.path.exists(APPLE_PYTHON)
-            and subprocess.run(['xcode-select', '-p'], capture_output=True).returncode == 0)  # nosec B603 B607  # noqa: PLW1510
-
-
-def local_network_step():
-    """What fixes a Local Network block: setup moving magehand onto Apple's Python, else the permission."""
-    return ("`magehand setup` (it moves magehand onto Apple's Python, which macOS exempts)"
-            if can_move_to_apple_python() else LOCAL_NETWORK_PERMISSION)
-
-
-def move_to_apple_python():
-    """Reinstall magehand on Apple's Python, then run its setup again; exits with that setup's code. Unpinned (the
-    latest): `magehand==X` would pin it and stop `upgrade`. uv records the Python, so upgrades stay on it."""
-    cmd = ['uv', 'tool', 'install', '--reinstall', '--python', APPLE_PYTHON, 'magehand']
-    print(f"    Apple's own Python is exempt: {' '.join(cmd)}", flush=True)
-    if subprocess.run(cmd).returncode != 0:  # nosec B603  # a fixed command  # noqa: PLW1510
-        die(f"could not reinstall magehand on Apple's Python (see above): {LOCAL_NETWORK_PERMISSION}; "
-            'then `magehand setup` again')
-    exe = pathlib.Path(sys.executable).with_name('magehand')  # the same tool directory, now on Apple's Python
-    sys.exit(subprocess.run([str(exe), 'setup']).returncode)  # nosec B603  # magehand's own executable  # noqa: PLW1510
-
-
 def sudo_write_resolver(server):
     """/etc/resolver/<lab domain>: macOS asks `server` for *.lab names only."""
     print(f'Pointing *.{LAB} lookups (only those) at {server}; macOS asks for your password once.')
@@ -11200,9 +11218,7 @@ def cmd_setup(a):
         die(f'{host} is not reachable and only macOS is set up automatically')
     elif local_network_blocked():  # DNS and the network are fine: --dns would change nothing
         print(f'    {host} resolves to {lab_address(host)}, the homelab, but {LOCAL_NETWORK}.')
-        if not can_move_to_apple_python():
-            die(f'{LOCAL_NETWORK_PERMISSION}; then `magehand setup` again')
-        move_to_apple_python()
+        die(f'{LOCAL_NETWORK_PERMISSION}; then `magehand setup` again')
     else:
         current = lab_address(host)
         print(f'    {host} resolves to {current or "nothing"} here, which is not the homelab.')
@@ -11310,7 +11326,7 @@ def setup_refresh(host):
         needs.append('GitHub sign-in (`gh auth login`)')
     status = lab_health()
     if status is None:
-        needs.append(f'{LOCAL_NETWORK}: {local_network_step()}' if local_network_blocked()
+        needs.append(f'{LOCAL_NETWORK}: {LOCAL_NETWORK_PERMISSION}' if local_network_blocked()
                      else f'{host} is not reachable')
     elif status != 200:
         print(f'note: {unhealthy(status)}')  # nothing setup can do about it
@@ -11461,7 +11477,7 @@ def update_notice():
 # release newer than the cache isn't seen: 0.54.1 on 2026-11-11, `now: magehand 0.54.0`, `next: nothing`) and keeps
 # the version the tool was installed with: after an exact `magehand==X` install it says "Nothing to upgrade" forever
 # and exits 0 (2026-11-12, stuck on 0.54.1). `@latest` with --refresh-package asks the index again and leaves no pin.
-# On the interpreter this copy runs on, so a reinstall never moves it off Apple's Python.
+# On the interpreter this copy runs on, so a reinstall never changes it.
 UPGRADE_COMMANDS = {'uv': ['uv', 'tool', 'install', '--force', '--refresh-package', 'magehand',
                            '--python', os.path.realpath(sys.executable), 'magehand@latest'],
                     'pipx': ['pipx', 'upgrade', 'magehand'],
@@ -14964,9 +14980,11 @@ def build_parser():
                 'The request goes through the platform\'s sign-in like your browser: the app sees you in its\n'
                 'X-authentik-* headers. A sleeping dev app is woken first (its waiting page is never the answer).\n'
                 'The body goes to stdout and a status line to stderr; exit 0 on 2xx/3xx, 1 otherwise (--json\n'
-                'says why: signed_out, asleep, unreachable). Redirects are not followed. In an app\'s checkout it\n'
-                'calls that app only. *.lab hosts need the home network. A write (POST, PUT, PATCH, DELETE)\n'
-                'carries the app\'s own Origin, as a browser on its page would: apps refuse writes without it\n'
+                'says why: signed_out; refused, by the host though authentik accepts you; unverified or\n'
+                'renewal_failed, try again shortly; asleep; unreachable). Redirects are not followed. In an\n'
+                'app\'s checkout it calls that app only. *.lab hosts need the home network. A write (POST, PUT,\n'
+                'PATCH, DELETE) carries the app\'s own Origin, as a browser on its page would: apps refuse\n'
+                'writes without it\n'
                 '(-H "Origin: ..." replaces it).\n\n'
                 "A Railway app (the production register's host): its register names, dev behind the lab's\n"
                 "sign-in as above; a sleeping dev's 502 is retried (a write waits for its health path first);\n"
