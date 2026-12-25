@@ -1476,7 +1476,8 @@ class Setup(unittest.TestCase):
         magehand.reachable = lambda: False
         magehand.local_network_blocked = lambda: True
         magehand.lab_address = lambda _h: '192.0.2.10'
-        with mock.patch.object(magehand.subprocess, 'run', side_effect=AssertionError('ran something')), \
+        with mock.patch.object(magehand, 'detect_runtimes', lambda: {}), \
+                mock.patch.object(magehand.subprocess, 'run', side_effect=AssertionError('ran something')), \
                 self.assertRaises(SystemExit) as stop:  # nothing is reinstalled: no Python gets around it (magehand#122)
             self.run_setup([])
         self.assertIn('Privacy & Security > Local Network', str(stop.exception))
