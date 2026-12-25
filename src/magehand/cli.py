@@ -2193,15 +2193,15 @@ sys.exit(main())
 '''
 
 
-def locked_venv(req, root, what):
+def locked_venv(req, root, what, minimum=(3, 10)):
     """A venv in the cache holding `req`'s hash-locked requirements (one per requirements file), made with uv or a
-    Python 3.10+ on PATH; exits saying how to get one when there is neither."""
+    Python on PATH that is at least `minimum` (what the pins need); exits saying how to get one when there is neither."""
     venv = CACHE / root / hashlib.sha256(req.read_bytes()).hexdigest()[:16]
     if (venv / '.complete').is_file():
         return venv
-    maker = python_for_pre_commit()
+    maker = venv_maker(minimum)
     if maker is None:
-        die(f'{what} needs Python 3.10 or newer: `brew install uv` (magehand makes its venv with it)')
+        die(f'{what} needs Python {".".join(map(str, minimum))} or newer: `brew install uv` (magehand makes its venv with it)')
     print(f'magehand: installing {what} (hash-locked, once)', file=sys.stderr)
     shutil.rmtree(venv, ignore_errors=True)
     steps = ([['uv', 'venv', '-q', '--python', '3.12', str(venv)],
@@ -9060,7 +9060,7 @@ def cmd_rules(a):
 # so the working tree or another branch's files would give another commit's result), over the range CI checks: the
 # commit's merge base on origin's default branch to the commit (--all: every file). A pass is recorded for that
 # commit (.git/magehand/verified), which `pr ready` asks for. The config is fetched once per commit into the cache;
-# pre-commit (Python 3.10+, hash-locked) gets a venv of its own there; ESLint and its plugins come from the config's
+# pre-commit (Python 3.11+, hash-locked) gets a venv of its own there; ESLint and its plugins come from the config's
 # package-lock.json (npm ci), only in a repo with JS/TS. First-use setup holds a lock, so two runs don't race.
 # The pre-push hook (`hooks install`) runs `verify --pre-push` on the commits being pushed.
 
@@ -9196,16 +9196,16 @@ def quality_tree(sha):
     return target
 
 
-def python_for_pre_commit():
-    """How to make a venv for Python 3.10+, which pre-commit needs: uv (it fetches a Python if there is none),
-    else a python3.1x on PATH. None if neither is there."""
+def venv_maker(minimum):
+    """How to make a venv for Python `minimum` or newer: uv (it fetches a Python if there is none), else a python3.1x
+    on PATH. None if neither is there."""
     if shutil.which('uv'):
         return 'uv'
     for name in ('python3.13', 'python3.12', 'python3.11', 'python3.10', 'python3'):
         exe = shutil.which(name)
         if not exe:
             continue
-        out = subprocess.run([exe, '-c', 'import sys; print(sys.version_info >= (3, 10))'],  # nosec B603  # noqa: PLW1510
+        out = subprocess.run([exe, '-c', f'import sys; print(sys.version_info >= {minimum})'],  # nosec B603  # noqa: PLW1510
                              capture_output=True, text=True)
         if out.stdout.strip() == 'True':
             return exe
@@ -9214,8 +9214,9 @@ def python_for_pre_commit():
 
 def pre_commit_bin(quality):
     """pre-commit, installed from the config's hash-locked requirements into a venv of its own in the cache (one
-    per requirements file)."""
-    return locked_venv(quality / 'pre-commit-requirements.txt', 'pre-commit', 'pre-commit') / 'bin' / 'pre-commit'
+    per requirements file). Its pins need Python 3.11 (magehand#120)."""
+    return locked_venv(quality / 'pre-commit-requirements.txt', 'pre-commit', 'pre-commit',
+                       minimum=(3, 11)) / 'bin' / 'pre-commit'
 
 
 def ensure_eslint(quality, top):
@@ -11545,11 +11546,12 @@ def cmd_upgrade(_a):
             # The skill keeps the old version's text (magehand#112's review).
             print('could not refresh the skill (see above)')
             print(next_line('`magehand skill --install`'))
-            return
+            sys.exit(1)  # not a success to whoever reads the exit code (magehand#113)
         print(next_line(None))
     elif code != 0:  # its own `next:` may not have been printed
         print("the new version's quiet setup failed (see above)")
         print(next_line('`magehand setup`'))
+        sys.exit(1)
 
 
 def cmd_version(a):
