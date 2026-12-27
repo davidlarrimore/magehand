@@ -3141,6 +3141,16 @@ class AppNameOverride(unittest.TestCase):
         self.assertTrue(any('registered as the app old-name' in e for e in errors), errors)
         self.assertFalse(any('unexpected read' in str(c) for c in calls))
 
+    def test_an_old_cached_registration_does_not_hide_another_owner(self):
+        # #111: the offline copy still named this repo, while main names another.
+        probe, _ = self.gh_registry({'lab': 'source: {repo: someone-else}\nservices: {}\n'})
+        with mock.patch.object(magehand, 'APPS_DIR', None), mock.patch.object(magehand, 'gh_probe', probe), \
+                mock.patch.object(magehand, 'github_file', lambda *a, **k: 'source: {repo: lab-website}\n'), \
+                tempfile.TemporaryDirectory() as tmp:
+            errors = texts(magehand.check_app_name(self.load(tmp, 'app: lab\nservices: {}\n')), 'error')
+        self.assertEqual(len(errors), 1)
+        self.assertIn('registered in homelab-apps to davidlarrimore/someone-else', errors[0])
+
     def test_unreadable_registrations_fail_only_strict(self):
         # A listing that works, then one entry that doesn't (magehand#110's reviews: a cached copy of it named another
         # repo, and a 404, which on a private repo can mean lost access, read as "not a registration"): unreadable.
@@ -3357,6 +3367,18 @@ class GuideSearch(unittest.TestCase):
 
     def test_no_match(self):
         self.assertEqual(magehand.search_sections(self.PAGES, 'kubernetes operators'), [])
+
+    def test_the_catalog_needs_no_list_of_pages(self):
+        # #134: an outage fails the list, which has no offline copy, while the catalog has one.
+        out = io.StringIO()
+        with mock.patch.object(magehand, 'github_dir', lambda *a, **k: []), \
+                mock.patch.object(magehand, 'github_file', lambda repo, path, **_: f'the {path}'), \
+                contextlib.redirect_stdout(out):
+            magehand.main(['guide', 'catalog'])
+        self.assertEqual(out.getvalue(), 'the catalog.yaml\n')
+        with mock.patch.object(magehand, 'github_dir', lambda *a, **k: []), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit):
+            magehand.main(['guide'])
 
     def test_pages_are_the_guide_only(self):
         # homelab-apps' AGENTS.md is that repo's own instructions; the rules every app follows are the guide's rules page.
@@ -7456,7 +7478,7 @@ class SignIn(unittest.TestCase):
         self.names = ('bao', 'saved_token', 'cmd_login', 'api_left')
         self.saved = {n: getattr(magehand, n) for n in self.names}
         self.ttl = {'tok': 720}
-        magehand.api_left = lambda problem=None: 1500
+        magehand.api_left = lambda problem=None, signed_in=None: 1500
         magehand.saved_token = lambda: 'tok'
         magehand.bao = lambda method, path, token=None, body=None, soft=False: (
             (200, {'data': {'ttl': self.ttl[token]}}) if token in self.ttl else (403, None))
@@ -8028,6 +8050,18 @@ class AppApiSession(unittest.TestCase):
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
             magehand.main(['login', '--check'])
         self.assertIn('signed in, 6 days left (its token renews itself)', err.getvalue())
+
+    def test_login_check_reads_the_sign_in_time_with_the_token(self):
+        # #127: a second read that found nothing (another magehand writing) showed the token's hour, not the week.
+        self.session(86400, 3000)
+        first, out = [magehand.api_session()], io.StringIO()
+        with mock.patch.object(magehand, 'api_session', lambda: first.pop() if first else {}), \
+                mock.patch.object(magehand, 'api_rejected', lambda token: False), \
+                mock.patch.object(magehand, 'saved_token', lambda: 't'), \
+                mock.patch.object(magehand, 'signin_left', lambda *a, **k: 6 * 86400), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            magehand.main(['login', '--check', '--json'])
+        self.assertGreater(json.loads(out.getvalue())['api_renewable_seconds_left'], 5 * 86400)
 
     def test_a_blip_with_a_little_time_left_never_says_log_in(self):
         self.session(86400, 300)
@@ -10714,6 +10748,18 @@ class Verify(unittest.TestCase):
             code, _, _ = self.main('verify', '--pre-push', 'origin', 'u',
                                    stdin=f'refs/heads/feature {feature} refs/heads/feature {"0" * 40}\n')
         self.assertEqual((code, refs, eslint), (0, ['new'], [True]))
+
+    def test_eslint_is_installed_below_no_symlink(self):
+        # #118: npm refuses a prefix below a symlink, so a linked cache folder stopped every push with JS.
+        top = self.repo(files={'web.js': 'export const x = 1;\n'})
+        (top.parent / 'real/quality').mkdir(parents=True)
+        (top.parent / 'cache').symlink_to(top.parent / 'real')
+        ran = []
+        with mock.patch.object(magehand.shutil, 'which', lambda name: '/bin/npm'), \
+                mock.patch.object(magehand, 'run_to', lambda argv, out: ran.append(argv) or 0), \
+                contextlib.redirect_stderr(io.StringIO()):
+            magehand.ensure_eslint(top.parent / 'cache/quality', top)
+        self.assertEqual(ran[0][3], str((top.parent / 'real/quality').resolve()))
 
     def test_no_comparison_checks_every_file(self):
         # magehand#110's review: without origin/main the push went through unchecked.

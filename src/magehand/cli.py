@@ -943,12 +943,13 @@ def login_check(a):
     left = renewed(token, signin_left(token, problem=busy)) if token else None
     need = a.min * 60
     ok = left is not None and left >= need
-    problem = []
-    api = api_left(problem) if left is not None else None
+    problem, signed_in = [], []
+    api = api_left(problem, signed_in) if left is not None else None
     unavailable = problem[0] if problem else None  # for now: signing in would fix nothing
     until = 0  # how long it keeps renewing itself: what decides whether to ask for a sign-in
     if api is not None:
-        until = max(api, (api_session().get('signed_in_at') or 0) + API_SESSION_MAX - int(time.time()))
+        # Not read again: the Keychain can find nothing for an instant while another magehand writes (#127).
+        until = max(api, (signed_in[0] if signed_in else 0) + API_SESSION_MAX - int(time.time()))
     if a.json:
         known = left if left != UNREACHABLE else None
         print(json.dumps({'signed_in': known is not None, 'seconds_left': known or 0, 'min_minutes': a.min, 'ok': ok,
@@ -1231,12 +1232,13 @@ def use_lab_address():
     socket.getaddrinfo = lab_getaddrinfo
 
 
-def api_token(renew=True, below=API_RENEW_BELOW, rejected=None, problem=None):
+def api_token(renew=True, below=API_RENEW_BELOW, rejected=None, problem=None, signed_in=None):
     """(access token, seconds left) for app APIs, renewed when under `below` seconds are left, or when the saved
     token is `rejected` (authentik deletes access tokens with the browser session they came from, which ends
     within the week), and the week isn't up; (None, 0) when signed out or expired. One process renews at a
     time: a refresh token works once, so a second one waiting for the lock takes the first one's result.
     A renewal that failed for now, while the sign-in itself may be fine, appends why to `problem` (a list).
+    `signed_in` (a list) gets when the returned token's sign-in began, from the same read as the token.
     A lab agent's token comes from its file, which the lab renews."""
     if AGENT_TOKEN:
         return agent_token()
@@ -1253,9 +1255,14 @@ def api_token(renew=True, below=API_RENEW_BELOW, rejected=None, problem=None):
         if problem is not None:
             problem.append(why)
 
+    def answer():
+        if token and signed_in is not None:
+            signed_in[:] = [started]
+        return (token, left) if token else (None, 0)
+
     token, left, started, wanted = saved()
     if token and not wanted:  # reading takes no lock: the token and its times are one item
-        return token, left
+        return answer()
     # To renew, and when nothing was read: macOS's `security` can find nothing (or crash) for an instant while
     # another process updates the item. Never a mix, but not a sign-out either: wait for the writer, read again.
     with api_lock() as held:
@@ -1280,7 +1287,7 @@ def api_token(renew=True, below=API_RENEW_BELOW, rejected=None, problem=None):
                         later(f"can't save the renewed sign-in ({type(error).__name__})")
                 elif no_answer(status):
                     later(f"authentik can't be reached to renew it ({status or 'no answer'})")
-    return (token, left) if token else (None, 0)
+    return answer()
 
 
 UNVERIFIED = "authentik can't check it right now"
@@ -1301,14 +1308,14 @@ def api_rejected(token):
         return None
 
 
-def api_left(problem=None):
+def api_left(problem=None, signed_in=None):
     """Seconds left on the app-API sign-in (renewing it, and asking authentik whether it still knows the token),
     or None when signed out, or when it can't be renewed for now (then why is appended to `problem`, as it is when
-    authentik can't check the token: signed in, as far as anyone knows)."""
-    token, left = api_token(problem=problem)
+    authentik can't check the token: signed in, as far as anyone knows). `signed_in`: as api_token's."""
+    token, left = api_token(problem=problem, signed_in=signed_in)
     rejected = api_rejected(token) if token else False
     if rejected:
-        token, left = api_token(rejected=token, problem=problem)
+        token, left = api_token(rejected=token, problem=problem, signed_in=signed_in)
     elif rejected is None and not problem and problem is not None:
         problem.append(UNVERIFIED)
     return left if token else None
@@ -2388,6 +2395,9 @@ def guide_pages(topics):
 
 def cmd_guide(a):
     args = ([a.topic] if a.topic else []) + a.rest
+    if args and args[0] == 'catalog':  # needs no list of pages, which has no offline copy; the catalog has one (#134)
+        print(github_file(APPS_REPO, 'catalog.yaml'))
+        return
     topics = [n[:-3] for n in github_dir(APPS_REPO, 'docs/platform') if n.endswith('.md')]
     if not topics:
         die(f'cannot read {APPS_REPO} docs/platform/; check your GitHub access with `magehand doctor`')
@@ -2405,9 +2415,6 @@ def cmd_guide(a):
             print('\n'.join(lines[:60]) + (f'\n[... {len(lines) - 60} more lines: magehand guide {page} '
                                              f'"{heading}"]' if len(lines) > 60 else ''))
             print()
-        return
-    if topic == 'catalog':
-        print(github_file(APPS_REPO, 'catalog.yaml'))
         return
     if topic not in topics:
         close = difflib.get_close_matches(topic, topics + ['catalog', 'search'], n=1)
@@ -6466,19 +6473,23 @@ def check_app_name(app):
             return [finding('error', at, f'{said} is reserved for the platform{fix}', guide)]
     if not repo:
         return found
-    registered = registration(name)
-    if registered is not None:
-        owner = (registered.get('source') or {}).get('repo')
-        if owner != repo:
-            found.append(finding('error', at, f'the app name {name} is registered in homelab-apps to '
-                                 f'{"davidlarrimore/" + owner if owner else "code kept there"}, not to this repo '
-                                 f'({repo}): set another `app:`', guide))
-    # A repo registered under another name (a rename CI would reject): homelab-apps' apps/ from its checkout in CI,
-    # from GitHub here, so a local check (and `magehand verify`'s record) catches it too (magehand#110's review).
+    # Every registration at one commit: homelab-apps' checkout in CI, GitHub here. One app's own file is read only when
+    # that failed: it can come from the offline cache, and an old copy named another owner (#111).
     try:
         regs = registered_apps()
     except (OSError, yaml.YAMLError, AttributeError):
         regs = None
+    if regs is None:
+        registered = registration(name)
+        known, owner = registered is not None, ((registered or {}).get('source') or {}).get('repo')
+    else:
+        known, owner = name in regs, regs.get(name)
+    if known and owner != repo:
+        found.append(finding('error', at, f'the app name {name} is registered in homelab-apps to '
+                             f'{"davidlarrimore/" + owner if owner else "code kept there"}, not to this repo '
+                             f'({repo}): set another `app:`', guide))
+    # A repo registered under another name (a rename CI would reject): homelab-apps' apps/ from its checkout in CI,
+    # from GitHub here, so a local check (and `magehand verify`'s record) catches it too (magehand#110's review).
     if regs is None:
         if CHECK_STRICT:
             found.append(finding('error', at, "couldn't read homelab-apps' app registrations to check this repo's app "
@@ -9221,6 +9232,7 @@ def pre_commit_bin(quality):
 
 def ensure_eslint(quality, top):
     """npm ci the config's ESLint and plugins (hash-locked, no scripts) when the checkout has JS/TS to check."""
+    quality = quality.resolve()  # npm fails on a prefix below a symlink (a cache folder kept elsewhere; #118)
     if (quality / 'node_modules' / '.bin' / 'eslint').exists():
         return
     tracked = git_out(['ls-files'], top) or ''
