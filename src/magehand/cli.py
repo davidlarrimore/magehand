@@ -8832,6 +8832,7 @@ def ui_check_note(root, name, code='.'):
             return None, None
     except (OSError, SystemExit):  # missing or unreadable: check's own findings say so
         return None, None
+    name = checkout_app(root) or name  # `check` also takes the repo's name; `check --ui` and its record use the app's
     base = git_out(['merge-base', 'HEAD', default_base(root)], root)
     changed = git_out(['diff', '--name-only', '-z', base], root) if base else None
     if changed is None:
