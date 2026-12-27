@@ -1,6 +1,6 @@
 # The platform's enforced Python checks (ruff, MIT; homelab#611). Bugs, not style: each rule here catches a mistake
-# that changes behaviour, and new code must pass all of them. Style and complexity stay in homelab-ruff.toml,
-# which MegaLinter only measures. Security is Bandit's (security.yaml): ruff doesn't read `# nosec`, so its S rules
+# that changes behaviour, and new code must pass all of them. Style and complexity aren't checked.
+# Security is Bandit's (security.yaml): ruff doesn't read `# nosec`, so its S rules
 # would re-raise every finding Bandit already has a reviewed reason for.
 #   F       pyflakes: undefined or unused names, imports, shadowing
 #   E9      syntax and indentation errors
