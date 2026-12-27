@@ -11703,6 +11703,15 @@ class UiCheckNote(unittest.TestCase):
         self.write('web/app.js', 'two\n')
         self.assertIsNotNone(self.note())
 
+    def test_the_app_is_named_not_the_repo(self):
+        # magehand#227's review: `check REPO` is accepted, but `check --ui -a REPO` is refused.
+        self.write('web/app.js', 'two\n')
+        with mock.patch.object(magehand, 'checkout_app', lambda root: 'demo'):
+            self.assertIn('`magehand check --ui -a demo`', magehand.ui_check_note(self.root, 'demo-service')[0])
+            magehand.ui_passed_file('demo').parent.mkdir(parents=True)
+            magehand.record_ui_pass('demo', magehand.ui_state(self.root))
+            self.assertEqual(magehand.ui_check_note(self.root, 'demo-service'), (None, None))
+
     def test_it_says_how_to_run_it_on_this_machine(self):
         self.write('web/app.js', 'two\n')
         self.runtimes[0].update(running=False, hint='start Docker Desktop')
