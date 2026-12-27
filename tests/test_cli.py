@@ -11685,7 +11685,7 @@ class UiCheckNote(unittest.TestCase):
         self.assertIsNone(self.note())  # no UI file changed
         self.assertTrue(magehand.ui_file('web/src/design/tokens.css'))
         self.write('web/new.html', '<p>\n')  # untracked
-        self.assertIn('Run it now: `magehand check --ui`', self.note())
+        self.assertIn('Run it now: `magehand check --ui -a demo`', self.note())
         self.git('add', '-A')
         self.git('commit', '-qm', 'page')
         self.assertIn('after `magehand pr ready`', self.note())
@@ -11706,7 +11706,7 @@ class UiCheckNote(unittest.TestCase):
     def test_it_says_how_to_run_it_on_this_machine(self):
         self.write('web/app.js', 'two\n')
         self.runtimes[0].update(running=False, hint='start Docker Desktop')
-        self.assertIn('Run it now: start Docker Desktop, then `magehand check --ui`', self.note())
+        self.assertIn('Run it now: start Docker Desktop, then `magehand check --ui -a demo`', self.note())
         self.runtimes.clear()
         self.assertIn('once there is a container runtime', self.note())
         with mock.patch.object(magehand, 'install_method', lambda: 'managed'):
@@ -11727,13 +11727,13 @@ class UiCheckNote(unittest.TestCase):
         self.write('web/app.js', 'two\n')
         for flag in (False, True):
             out = io.StringIO()
-            a = argparse.Namespace(manifests_only=False, json=flag)
+            a = argparse.Namespace(manifests_only=False, json=flag, code='../demo')
             with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as stop:
                 magehand.report_check(a, 'demo', self.root, None, [], [], 'lab')
             self.assertEqual(stop.exception.code, 0)
             said = json.loads(out.getvalue())['browser_check'] if flag else out.getvalue()
             self.assertIn('this branch changes the UI', said)
-            self.assertIn('`magehand check --ui` (this branch changes the UI), then push', out.getvalue())
+            self.assertIn('`magehand check --ui -a demo --code ../demo` (this branch changes the UI), then push', out.getvalue())
 
 
 class SigninExpiry(unittest.TestCase):
@@ -11752,7 +11752,8 @@ class SigninExpiry(unittest.TestCase):
             found = self.check(files={rel: '// fetch( in a comment\nconst r = await fetch("/api");\n',
                                       'web/z.js': 'window.fetch("/b");\n'})
             self.assertEqual([(f['level'], f['where'], f['see']) for f in found],
-                             [('warning', f'{rel}:2', 'rules "Sign-in expiry"')])
+                             [('warning', f'{rel}:2', magehand.USER_SEE)])
+            self.assertIn('"Sign-in expiry"', found[0]['text'])
 
     def test_handled_anywhere_in_the_browser_code_is_fine(self):
         self.assertEqual(self.check(files={'web/a.ts': 'fetch("/a", init)\n',
@@ -11777,7 +11778,7 @@ class SigninExpiry(unittest.TestCase):
             (pathlib.Path(tmp) / 'web/a.js').write_text('fetch("/a")\n')
             for host, expected in (('lab', 1), ('railway', 0)):
                 found = magehand.check_code(pathlib.Path(tmp), None, {}, host=host)
-                self.assertEqual(sum(f['see'] == 'rules "Sign-in expiry"' for f in found), expected, host)
+                self.assertEqual(sum('opaqueredirect' in f['text'] for f in found), expected, host)
 
 
 class AdmittedGroups(unittest.TestCase):
@@ -11803,6 +11804,13 @@ class AdmittedGroups(unittest.TestCase):
                     self.assertEqual([(f['level'], f['where']) for f in found],
                                      [('warning', f'deploy/{overlay}: {where}')])  # once, not per workload
                     self.assertIn(why, found[0]['text'])
+
+    def test_a_long_text_and_a_mapping_are_nothing(self):
+        # magehand#227's review: indented line breaks took seconds, and a forgotten `|` was a TypeError.
+        for value in ('word\n    ' * 400 + '(', {'group': 'homelab-admins'}):
+            started = time.monotonic()
+            self.assertEqual(self.check('dev', value, 'config') + self.check('dev', value), [])
+            self.assertLess(time.monotonic() - started, 2)
 
     def test_a_scheduled_job_is_nothing(self):
         box = {'name': 'check', 'env': [{'name': 'APPROVER_GROUPS', 'value': 'homelab-admins'}]}

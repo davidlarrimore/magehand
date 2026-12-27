@@ -7108,8 +7108,8 @@ def run_tool(argv, timeout, **kwargs):
 
 
 OWNER_GROUP, AGENT_GROUP = 'homelab-admins', 'homelab-agents'
-GROUP_LIST = re.compile(r'[\w.-]+(?:\s*[|,; ]\s*[\w.-]+)*')
-ADMITTED_SEE = 'rules "Who reaches dev and production"'
+GROUP_LIST = re.compile(r'[\w.-]+(?:[\s|,;]+[\w.-]+)*')
+USER_SEE = 'rules "Knowing who the user is"'  # `magehand guide` finds sections; the two rules are paragraphs of this one
 
 
 def check_admitted_groups(where, docs):
@@ -7121,7 +7121,8 @@ def check_admitted_groups(where, docs):
         label = f'{doc.get("kind", "?")} {(doc.get("metadata") or {}).get("name", "?")}'
         if doc.get('kind') == 'ConfigMap':
             for key, value in (doc.get('data') or {}).items():
-                settings.setdefault((key, value), label)
+                if isinstance(value, str):  # a forgotten `|` leaves a mapping here
+                    settings.setdefault((key, value), label)
     for doc, template in pod_templates(docs):
         if doc.get('kind') in ('Job', 'CronJob'):  # no signed-in request reaches one (designer-service's share base's env)
             continue
@@ -7129,10 +7130,11 @@ def check_admitted_groups(where, docs):
         spec = template.get('spec') or {}
         for container in (spec.get('initContainers') or []) + (spec.get('containers') or []):
             for item in container.get('env') or []:
-                settings.setdefault((item.get('name'), item.get('value')), label)
+                if isinstance(item.get('value'), str):
+                    settings.setdefault((item.get('name'), item['value']), label)
     found = []
     for (name, value), label in settings.items():
-        if not isinstance(value, str) or not GROUP_LIST.fullmatch(value.strip()):
+        if not GROUP_LIST.fullmatch(value.strip()):
             continue
         groups = set(re.split(r'[\s|,;]+', value.strip()))
         owner, agents = OWNER_GROUP in groups, AGENT_GROUP in groups
@@ -7150,7 +7152,7 @@ def check_admitted_groups(where, docs):
         else:
             text = None
         if text:
-            found.append(finding('warning', f'{where}: {label}', text, ADMITTED_SEE))
+            found.append(finding('warning', f'{where}: {label}', f'{text} (the guide\'s "Who reaches dev and production")', USER_SEE))
     return found
 
 
@@ -8128,8 +8130,8 @@ def check_signin_expiry(root):
                 break
     return [finding('warning', first, 'the browser code calls fetch() and never handles an ended sign-in (dev always has '
                     'one): forward auth then answers with a redirect, which looks like a network error. Send requests with redirect: '
-                    '"manual" and treat response.type === "opaqueredirect" as an expired session',
-                    'rules "Sign-in expiry"')] if first else []
+                    '"manual" and treat response.type === "opaqueredirect" as an expired session (the guide\'s '
+                    '"Sign-in expiry")', USER_SEE)] if first else []
 
 
 # The verifier an app's MCP server is built from (homelab-apps docs/platform/mcp.md, "The verifier"): the guide's copy,
@@ -8815,7 +8817,11 @@ def record_ui_pass(name, state):
     ui_passed_file(name).write_text('\n'.join([s for s in ui_passed(name) if s != state][-19:] + [state]) + '\n')
 
 
-def ui_check_note(root, name):
+def ui_check_command(name, code):
+    return shlex.join(['magehand', 'check', '--ui', '-a', name] + (['--code', code] if code != '.' else []))
+
+
+def ui_check_note(root, name, code='.'):
     """(what to say, the command to run or None) when this branch changes the UI and the browser check hasn't passed on
     it here, else (None, None). #173: two PRs found a failure only in the image build, after the review had begun.
     Nothing in CI, which runs it itself."""
@@ -8840,13 +8846,14 @@ def ui_check_note(root, name):
     if install_method() == 'managed':
         return text + 'It can\'t run on this machine: open the changed pages in your own browser, at desktop and phone '\
             'size, before that', None
+    command = f'`{ui_check_command(name, code)}`'
     configured = configured_runtime()
     runtimes = detect_runtimes()
     if configured == 'none' or not runtimes:
-        return text + '`magehand check --ui` runs it here once there is a container runtime (`magehand runtime`)', None
+        return text + f'{command} runs it here once there is a container runtime (`magehand runtime`)', None
     chosen = [f for f in runtimes if f['cli'] == configured] or runtimes
     start = '' if any(f['running'] for f in chosen) else f'{chosen[0]["hint"]}, then '
-    run = f'{start}`magehand check --ui`'
+    run = f'{start}{command}'
     return text + f'Run it now: {run} (about a minute)', run
 
 
@@ -8860,7 +8867,7 @@ def cmd_check_ui(a):
     name = asked or own
     if not name:
         usage('check', 'name the app: magehand check --ui -a APP --code DIR')
-    again = shlex.join(['magehand', 'check', '--ui', '-a', name] + (['--code', a.code] if a.code != '.' else []))
+    again = ui_check_command(name, a.code)
     path = root / 'ui-check.yaml'
     if not path.is_file():
         die(f'{path} is missing, and CI requires it: add it (magehand guide search ui-check; '
@@ -9062,7 +9069,7 @@ def report_check(a, name, root, app, found, skipped, host):
     step = ('fix the errors, then `magehand check` again' if errors else
             'fix each warning or say in the PR why it is fine, then push' if found else
             'push (CI runs this check too)')
-    note, run = (None, None) if manifests_only else ui_check_note(root, name)
+    note, run = (None, None) if manifests_only else ui_check_note(root, name, a.code)
     if run and not errors:
         step = f'{run} (this branch changes the UI), then {step}'
     if a.json:
