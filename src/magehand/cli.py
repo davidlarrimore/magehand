@@ -6879,6 +6879,7 @@ def check_rendered(root, name):
         found += check_metrics_exposure(where, docs)
         found += check_mcp_exposure(where, docs, None if fetch else app_services(local))
         found += check_optional_secret_env(where, docs)
+        found += check_admitted_groups(where, docs)
         lab, public = f'{namespace}.{LAB}', f'{namespace}.{domain}'
         for doc in docs:
             meta = doc.get('metadata') or {}
@@ -7104,6 +7105,53 @@ def run_tool(argv, timeout, **kwargs):
         return None, f'{tool} did not finish within {timeout}s'
     except OSError as error:
         return None, f'{tool} could not run: {error.strerror or error}'
+
+
+OWNER_GROUP, AGENT_GROUP = 'homelab-admins', 'homelab-agents'
+GROUP_LIST = re.compile(r'[\w.-]+(?:\s*[|,; ]\s*[\w.-]+)*')
+ADMITTED_SEE = 'rules "Who reaches dev and production"'
+
+
+def check_admitted_groups(where, docs):
+    """A setting that lists sign-in groups (an env value or a ConfigMap's, its whole value group names) and doesn't
+    follow "Who reaches dev and production": dev admits the lab's agents beside the owner, production the owner only.
+    Warnings: a setting can hold a group for something else (an area that is the owner's alone even on dev)."""
+    settings = {}  # name -> (value, first place), once however many containers repeat it
+    for doc in docs:
+        label = f'{doc.get("kind", "?")} {(doc.get("metadata") or {}).get("name", "?")}'
+        if doc.get('kind') == 'ConfigMap':
+            for key, value in (doc.get('data') or {}).items():
+                settings.setdefault((key, value), label)
+    for doc, template in pod_templates(docs):
+        if doc.get('kind') in ('Job', 'CronJob'):  # no signed-in request reaches one (designer-service's share base's env)
+            continue
+        label = f'{doc.get("kind", "?")} {(doc.get("metadata") or {}).get("name", "?")}'
+        spec = template.get('spec') or {}
+        for container in (spec.get('initContainers') or []) + (spec.get('containers') or []):
+            for item in container.get('env') or []:
+                settings.setdefault((item.get('name'), item.get('value')), label)
+    found = []
+    for (name, value), label in settings.items():
+        if not isinstance(value, str) or not GROUP_LIST.fullmatch(value.strip()):
+            continue
+        groups = set(re.split(r'[\s|,;]+', value.strip()))
+        owner, agents = OWNER_GROUP in groups, AGENT_GROUP in groups
+        if where.endswith('/prod'):
+            text = (f'{name} admits {AGENT_GROUP} in production, where signed-in areas are the owner\'s only: keep '
+                    f'{AGENT_GROUP} to {where[:-len("prod")]}dev') if agents else None
+        elif owner and not agents:
+            text = (f'{name} is {value}, without {AGENT_GROUP}. If it guards an area that is the owner\'s alone even on '
+                    f'dev (an admin API), leave it and say so in the PR. If it decides who may use the app, dev admits '
+                    f'the lab\'s agents too: add {AGENT_GROUP} to it in {where} (the app must accept several groups, '
+                    'separated by |)')
+        elif agents and not owner:
+            text = (f'{name} is {value}, which locks the owner out of dev: add {OWNER_GROUP} to it (the '
+                    'app must accept several groups, separated by |)')
+        else:
+            text = None
+        if text:
+            found.append(finding('warning', f'{where}: {label}', text, ADMITTED_SEE))
+    return found
 
 
 def check_admission(name, rendered):
@@ -8035,6 +8083,8 @@ def check_code(root, app, catalog=None, host=None):
                                  f'{lib}: a scheduler in the '
                                  "app's process runs once per replica and stops when the pod restarts; run scheduled "
                                  'work as a CronJob (`magehand job add`)', RAILWAY_SEE if railway else JOB_SEE))
+    if not railway:  # there the app signs its users in itself
+        found += check_signin_expiry(root)
     if app and not railway:
         found += check_mcp_server(root, app)
     if railway and not reads_port and not re.search(r'\$\{?PORT\b', dockerfile_text(root)):
@@ -8045,6 +8095,41 @@ def check_code(root, app, catalog=None, host=None):
                              f'asks for it before a deploy takes traffic (and the post-deploy probe reads it); serve '
                              f'200 there', RAILWAY_SEE))
     return found
+
+
+# Browser source is told by its folder: `static/` is left out (often a public page's own data files, which no sign-in
+# guards), and so is server code beside it (Node's own fetch never meets forward auth).
+BROWSER_DIRS = {'frontend', 'web', 'client'}
+BROWSER_SUFFIXES = ('.js', '.mjs', '.ts', '.tsx', '.jsx')
+SERVER_CODE = re.compile(r'''["'](?:node:[\w/]+|express|fastify|koa|hono|server-only|next/server)["']|["']use server["']''')
+BROWSER_FETCH = re.compile(r'(?:(?<![\w.$])|\b(?:window|globalThis|self)\.)fetch\(')
+
+
+def check_signin_expiry(root):
+    """One warning when the app's browser code calls fetch() and never mentions `opaqueredirect`: when a session ends,
+    forward auth answers with a 302 to sign-in, which reads as a network error (job-hunt#282). By app, not by call:
+    the `redirect` option is often in a variable."""
+    first = None
+    for rel, path in code_files(root):
+        if not (BROWSER_DIRS & set(rel.parts[:-1]) and rel.name.endswith(BROWSER_SUFFIXES)) or \
+                'server' in rel.parts[:-1] or rel.name.startswith('server.'):
+            continue
+        try:
+            text = path.read_text(errors='replace')
+        except OSError:
+            continue
+        if SERVER_CODE.search(text):
+            continue
+        if 'opaqueredirect' in text:
+            return []
+        for match in BROWSER_FETCH.finditer(text) if first is None else ():
+            if not COMMENT_LINE.match(text[text.rfind('\n', 0, match.start()) + 1:match.start()]):
+                first = f'{rel}:{line_of(text, match.start())}'
+                break
+    return [finding('warning', first, 'the browser code calls fetch() and never handles an ended sign-in (dev always has '
+                    'one): forward auth then answers with a redirect, which looks like a network error. Send requests with redirect: '
+                    '"manual" and treat response.type === "opaqueredirect" as an expired session',
+                    'rules "Sign-in expiry"')] if first else []
 
 
 # The verifier an app's MCP server is built from (homelab-apps docs/platform/mcp.md, "The verifier"): the guide's copy,
@@ -8683,6 +8768,88 @@ def ui_engine(what, *args, env=None):
     return result
 
 
+UI_SUFFIXES = ('.html', '.css', '.scss', '.jsx', '.tsx', '.vue', '.svelte')
+UI_DIRS = BROWSER_DIRS | {'static', 'templates', 'public'}
+NOT_UI_DIRS = SKIP_DIRS - {'ui-fixtures'}
+
+
+def ui_file(rel):
+    """True for a file the browser check depends on: ui-check.yaml, its fixtures, or a page's source."""
+    *folders, name = rel.split('/')
+    if any(part in NOT_UI_DIRS or part.startswith('.') for part in folders) or \
+            folders[:1] in (['docs'], ['design']) or re.search(r'\.(test|spec)\.[jt]sx?$', name):
+        return False
+    return (rel == 'ui-check.yaml' or 'ui-fixtures' in folders or name.endswith(UI_SUFFIXES)
+            or (bool(UI_DIRS & set(folders)) and name.endswith(BROWSER_SUFFIXES)))
+
+
+def ui_state(root):
+    """A digest of the checkout's UI files as they are now, or None outside git."""
+    listed = git_out(['ls-files', '-z', '--cached', '--others', '--exclude-standard'], root)
+    if listed is None:
+        return None
+    digest = hashlib.sha256()
+    for rel in sorted({n for n in listed.split('\0') if n and ui_file(n)}):
+        try:
+            data = (pathlib.Path(root) / rel).read_bytes()
+        except OSError:  # deleted, not committed yet
+            continue
+        digest.update(f'{rel}\0{len(data)}\0'.encode() + data)
+    return digest.hexdigest()
+
+
+def ui_passed_file(name):
+    """Where the UI states that passed `check --ui` are kept, one per line."""
+    return CACHE / 'ui-check' / (re.sub(r'[^a-z0-9-]', '-', name.lower()) + '.passed')
+
+
+def ui_passed(name):
+    try:
+        return ui_passed_file(name).read_text().split()
+    except OSError:
+        return []
+
+
+def record_ui_pass(name, state):
+    """Keeps the last 20: an app's worktrees share the file, each with its own state."""
+    ui_passed_file(name).write_text('\n'.join([s for s in ui_passed(name) if s != state][-19:] + [state]) + '\n')
+
+
+def ui_check_note(root, name):
+    """(what to say, the command to run or None) when this branch changes the UI and the browser check hasn't passed on
+    it here, else (None, None). #173: two PRs found a failure only in the image build, after the review had begun.
+    Nothing in CI, which runs it itself."""
+    if os.environ.get('CI') or not name or not is_app_checkout(root):
+        return None, None
+    try:
+        if ui_config(pathlib.Path(root) / 'ui-check.yaml').get('web_ui') is False:
+            return None, None
+    except (OSError, SystemExit):  # missing or unreadable: check's own findings say so
+        return None, None
+    base = git_out(['merge-base', 'HEAD', default_base(root)], root)
+    changed = git_out(['diff', '--name-only', '-z', base], root) if base else None
+    if changed is None:
+        return None, None
+    changed += '\0' + (git_out(['ls-files', '-z', '--others', '--exclude-standard'], root) or '')
+    if not any(ui_file(n) for n in changed.split('\0') if n):
+        return None, None
+    if ui_state(root) in ui_passed(name):
+        return None, None
+    text = ('this branch changes the UI, and the browser check hasn\'t passed on it here; without that it first runs in '
+            'the image build, after `magehand pr ready`. ')
+    if install_method() == 'managed':
+        return text + 'It can\'t run on this machine: open the changed pages in your own browser, at desktop and phone '\
+            'size, before that', None
+    configured = configured_runtime()
+    runtimes = detect_runtimes()
+    if configured == 'none' or not runtimes:
+        return text + '`magehand check --ui` runs it here once there is a container runtime (`magehand runtime`)', None
+    chosen = [f for f in runtimes if f['cli'] == configured] or runtimes
+    start = '' if any(f['running'] for f in chosen) else f'{chosen[0]["hint"]}, then '
+    run = f'{start}`magehand check --ui`'
+    return text + f'Run it now: {run} (about a minute)', run
+
+
 def cmd_check_ui(a):
     refuse_if_managed('check --ui')
     root = pathlib.Path(a.code).resolve()
@@ -8737,6 +8904,7 @@ def cmd_check_ui(a):
     (work / 'check' / 'run.py').write_text(UI_RUNNER)
     image, net = f'magehand/{tag}:ui-check', f'magehand-ui-{tag}'
     app_box, db_box, check_box = f'{net}-app', f'{net}-postgres', f'{net}-browser'
+    checked = ui_state(root)  # before the build: an edit while it runs isn't what was checked
     print(f'magehand: {cli} build -t {image} {shell_path(root)}', file=sys.stderr)
     if subprocess.run([cli, 'build', '-t', image, str(root)], stdout=sys.stderr).returncode:  # nosec B603  # docker/podman  # noqa: PLW1510
         die(f'{cli} build failed (CI builds the same Dockerfile): fix it, then `{again}`')
@@ -8788,6 +8956,8 @@ def cmd_check_ui(a):
     finally:
         clean()
     ok = code == 0
+    if ok and checked:
+        record_ui_pass(name, checked)
     step = (f'look at the screenshots in {shell_path(out)}, then push' if ok else
             f'fix what the report lists (screenshots in {shell_path(out)}), then `{again}`')
     if a.json:
@@ -8892,8 +9062,12 @@ def report_check(a, name, root, app, found, skipped, host):
     step = ('fix the errors, then `magehand check` again' if errors else
             'fix each warning or say in the PR why it is fine, then push' if found else
             'push (CI runs this check too)')
+    note, run = (None, None) if manifests_only else ui_check_note(root, name)
+    if run and not errors:
+        step = f'{run} (this branch changes the UI), then {step}'
     if a.json:
-        print(json.dumps({'app': name, 'host': host, 'code': None if manifests_only else str(root.resolve()),
+        print(json.dumps({'app': name, 'host': host, 'browser_check': note,
+                          'code': None if manifests_only else str(root.resolve()),
                           'deployment': app['where'] if app else None, 'errors': errors,
                           'findings': sorted(found, key=lambda f: (f['level'] != 'error', f['where'])),
                           'skipped': skipped, 'next': step}, indent=1))
@@ -8904,6 +9078,8 @@ def report_check(a, name, root, app, found, skipped, host):
         print(f"{f['level']:7} {f['where']}: {f['text']}\n        -> magehand guide {f['see']}")
     for line in skipped:
         print(f'skipped {line}')
+    if note:
+        print(f'browser check: {note}')
     print(f'{len(found)} finding(s), {errors} error(s)' if found else 'no findings')
     print(next_line(step))
     sys.exit(1 if errors else 0)

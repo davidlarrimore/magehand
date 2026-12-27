@@ -3167,6 +3167,8 @@ class AppNameOverride(unittest.TestCase):
                 errors = texts(magehand.check_app_name(self.load(tmp, 'app: new-name\nservices: {}\n', name='new-name')),
                                'error')
             self.assertEqual(len([e for e in errors if "couldn't read homelab-apps' app registrations" in e]), expected)
+            # The app's own file still answers for its name then, from the cache if need be (magehand#226's review).
+            self.assertTrue(any('registered in homelab-apps to davidlarrimore/someone-else' in e for e in errors), errors)
 
 
 class BucketAccess(unittest.TestCase):
@@ -10254,6 +10256,7 @@ class CheckUI(unittest.TestCase):
                       mock.patch.object(magehand, 'install_method', lambda *a: 'uv'),
                       mock.patch.object(magehand, 'github_file', lambda repo, path, **k: files[path]),
                       mock.patch.object(magehand, 'engine', self.engine),
+                      mock.patch.object(magehand, 'ui_state', lambda root: 'the state checked'),
                       mock.patch.object(magehand.subprocess, 'run', self.fake_run),
                       mock.patch.object(magehand.time, 'sleep', lambda s: None)):
             patch.start()
@@ -10281,6 +10284,14 @@ class CheckUI(unittest.TestCase):
 
     def check(self, *extra):
         return self.run_main('check', '--ui', '-a', 'demo', '--code', str(self.root), *extra)
+
+    def test_only_a_pass_is_remembered(self):
+        self.result = 1
+        self.check()
+        self.assertFalse(magehand.ui_passed_file('demo').exists())
+        self.result = 0
+        self.check()
+        self.assertEqual(magehand.ui_passed_file('demo').read_text(), 'the state checked\n')
 
     def test_runs_ci_s_script_with_ci_s_pins(self):
         code, out, _ = self.check()
@@ -11626,6 +11637,186 @@ class UiCheckNarrowed(unittest.TestCase):
         self.assertEqual(self.check(self.BASE.replace('[.main, .button.print]', '[.main]'), base='nowhere'), [])
         with mock.patch.object(magehand, 'is_app_checkout', lambda r: False):
             self.assertEqual(magehand.check_ui_check_narrowed(self.root), [])
+
+
+class UiCheckNote(unittest.TestCase):
+    """#173: `check` says when a branch changes the UI and the browser check hasn't passed on it here."""
+
+    git = UiCheckNarrowed.git
+
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        cache = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cache, True)
+        self.git('init', '-q', '-b', 'main')
+        for k, v in (('user.name', 'T'), ('user.email', 't@example.com'), ('commit.gpgsign', 'false')):
+            self.git('config', k, v)
+        self.write('ui-check.yaml', 'pages: []\n')
+        self.write('web/app.js', 'one\n')
+        self.write('app/main.py', 'x = 1\n')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'base')
+        self.git('switch', '-qc', 'work')
+        self.runtimes = [{'cli': 'docker', 'product': 'Docker Desktop', 'running': True, 'hint': ''}]
+        for target, value in (('CACHE', pathlib.Path(cache)), ('default_base', lambda r: 'main'),
+                              ('detect_runtimes', lambda: self.runtimes), ('configured_runtime', lambda: None),
+                              ('install_method', lambda: 'uv')):
+            patch = mock.patch.object(magehand, target, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('CI', None)
+
+    def write(self, rel, text):
+        (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / rel).write_text(text)
+
+    def note(self):
+        return magehand.ui_check_note(self.root, 'demo')[0]
+
+    def test_a_ui_change_committed_or_not_is_said(self):
+        self.assertIsNone(self.note())
+        self.write('app/main.py', 'x = 2\n')
+        self.write('web/app.test.js', 'test\n')
+        self.write('docs/mockup.html', '<p>\n')
+        self.assertIsNone(self.note())  # no UI file changed
+        self.assertTrue(magehand.ui_file('web/src/design/tokens.css'))
+        self.write('web/new.html', '<p>\n')  # untracked
+        self.assertIn('Run it now: `magehand check --ui`', self.note())
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'page')
+        self.assertIn('after `magehand pr ready`', self.note())
+
+    def test_it_stops_once_the_check_passed_on_these_files(self):
+        self.write('ui-check.yaml', 'pages: [{name: a}]\n')
+        magehand.ui_passed_file('demo').parent.mkdir(parents=True)
+        magehand.record_ui_pass('demo', magehand.ui_state(self.root))
+        for n in range(19):  # other worktrees of the app passing theirs
+            magehand.record_ui_pass('demo', f'other-{n}')
+        self.assertIsNone(self.note())
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'same files, committed')
+        self.assertIsNone(self.note())
+        self.write('web/app.js', 'two\n')
+        self.assertIsNotNone(self.note())
+
+    def test_it_says_how_to_run_it_on_this_machine(self):
+        self.write('web/app.js', 'two\n')
+        self.runtimes[0].update(running=False, hint='start Docker Desktop')
+        self.assertIn('Run it now: start Docker Desktop, then `magehand check --ui`', self.note())
+        self.runtimes.clear()
+        self.assertIn('once there is a container runtime', self.note())
+        with mock.patch.object(magehand, 'install_method', lambda: 'managed'):
+            self.assertIn('open the changed pages in your own browser', self.note())
+
+    def test_nothing_in_ci_without_a_web_ui_or_outside_an_app(self):
+        self.write('web/app.js', 'two\n')
+        with mock.patch.dict(os.environ, {'CI': 'true'}):
+            self.assertIsNone(self.note())
+        with mock.patch.object(magehand, 'default_base', lambda r: 'nowhere'):
+            self.assertIsNone(self.note())
+        with mock.patch.object(magehand, 'is_app_checkout', lambda r: False):
+            self.assertIsNone(self.note())
+        self.write('ui-check.yaml', 'web_ui: false\n')
+        self.assertIsNone(self.note())
+
+    def test_check_prints_it_and_puts_it_in_json(self):
+        self.write('web/app.js', 'two\n')
+        for flag in (False, True):
+            out = io.StringIO()
+            a = argparse.Namespace(manifests_only=False, json=flag)
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+                magehand.report_check(a, 'demo', self.root, None, [], [], 'lab')
+            self.assertEqual(stop.exception.code, 0)
+            said = json.loads(out.getvalue())['browser_check'] if flag else out.getvalue()
+            self.assertIn('this branch changes the UI', said)
+            self.assertIn('`magehand check --ui` (this branch changes the UI), then push', out.getvalue())
+
+
+class SigninExpiry(unittest.TestCase):
+    """#147: browser code that calls fetch() and never handles an ended sign-in."""
+
+    def check(self, **files):
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel, text in files['files'].items():
+                path = pathlib.Path(tmp) / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            return magehand.check_signin_expiry(pathlib.Path(tmp))
+
+    def test_a_fetch_without_it_is_one_warning(self):
+        for rel in ('web/app.js', 'frontend/src/api/client.ts', 'client/src/App.jsx'):
+            found = self.check(files={rel: '// fetch( in a comment\nconst r = await fetch("/api");\n',
+                                      'web/z.js': 'window.fetch("/b");\n'})
+            self.assertEqual([(f['level'], f['where'], f['see']) for f in found],
+                             [('warning', f'{rel}:2', 'rules "Sign-in expiry"')])
+
+    def test_handled_anywhere_in_the_browser_code_is_fine(self):
+        self.assertEqual(self.check(files={'web/a.ts': 'fetch("/a", init)\n',
+                                           'web/http.ts': 'if (r.type === "opaqueredirect") reload()\n'}), [])
+        found = self.check(files={'web/a.ts': 'fetch("/a")\n', 'docs.js': '"opaqueredirect"\n'})
+        self.assertEqual(len(found), 1)  # mentioned outside the browser code
+
+    def test_other_code_is_nothing(self):
+        for rel, text in (('server.js', 'fetch("https://example.com")\n'),
+                          ('web/server.js', 'fetch("https://example.com")\n'),
+                          ('web/server/a.js', 'fetch("https://example.com")\n'),
+                          ('web/index.js', 'import http from "node:http";\nfetch(url)\n'),
+                          ('site/static/live.js', 'fetch("/data/live.json")\n'),
+                          ('web/a.test.ts', 'fetch("/a")\n'), ('web/a.py', 'fetch("/a")\n'),
+                          ('web/a.ts', 'refetch(); prefetch("/a"); api.fetch("/a")\n')):
+            with self.subTest(rel):
+                self.assertEqual(self.check(files={rel: text}), [])
+
+    def test_only_a_lab_app_is_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / 'web').mkdir()
+            (pathlib.Path(tmp) / 'web/a.js').write_text('fetch("/a")\n')
+            for host, expected in (('lab', 1), ('railway', 0)):
+                found = magehand.check_code(pathlib.Path(tmp), None, {}, host=host)
+                self.assertEqual(sum(f['see'] == 'rules "Sign-in expiry"' for f in found), expected, host)
+
+
+class AdmittedGroups(unittest.TestCase):
+    """#146: dev admits the lab's agents beside the owner; production keeps the owner's group only."""
+
+    def check(self, overlay, value, kind='env'):
+        config = {'kind': 'ConfigMap', 'metadata': {'name': 'site'}, 'data': {'allowed_group': value}}
+        box = {'name': 'app', 'env': [{'name': 'ALLOWED_GROUP', 'value': value}, {'name': 'X', 'valueFrom': {}}]}
+        pods = [{'kind': 'Deployment', 'metadata': {'name': n}, 'spec': {'template': {'spec': {'containers': [box]}}}}
+                for n in ('demo', 'demo-worker')]
+        return magehand.check_admitted_groups(f'deploy/{overlay}', [config] if kind == 'config' else pods)
+
+    def test_each_case(self):
+        for overlay, value, why in (('dev', 'homelab-admins', "dev admits the lab's agents too"),
+                                    ('dev', 'homelab-users|homelab-admins', 'add homelab-agents to it'),
+                                    ('dev', 'homelab-agents', 'locks the owner out'),
+                                    ('fetch/dev', 'homelab-admins', "dev admits the lab's agents too"),
+                                    ('prod', 'homelab-admins|homelab-agents', 'in production'),
+                                    ('prod', 'homelab-agents', 'in production')):
+            for kind, where in (('env', 'Deployment demo'), ('config', 'ConfigMap site')):
+                with self.subTest((overlay, value, kind)):
+                    found = self.check(overlay, value, kind)
+                    self.assertEqual([(f['level'], f['where']) for f in found],
+                                     [('warning', f'deploy/{overlay}: {where}')])  # once, not per workload
+                    self.assertIn(why, found[0]['text'])
+
+    def test_a_scheduled_job_is_nothing(self):
+        box = {'name': 'check', 'env': [{'name': 'APPROVER_GROUPS', 'value': 'homelab-admins'}]}
+        job = {'kind': 'CronJob', 'metadata': {'name': 'check'},
+               'spec': {'jobTemplate': {'spec': {'template': {'spec': {'containers': [box]}}}}}}
+        self.assertEqual(magehand.check_admitted_groups('deploy/dev', [job]), [])
+
+    def test_what_follows_the_rule_or_is_no_group_list_is_nothing(self):
+        for overlay, value in (('dev', 'homelab-admins|homelab-agents'), ('dev', 'homelab-agents, homelab-admins'),
+                               ('prod', 'homelab-admins'), ('dev', 'https://example.com/homelab-admins'),
+                               ('dev', '{"group": "homelab-admins"}'), ('dev', 'homelab-admins-view'), ('dev', '')):
+            for kind in ('env', 'config'):
+                with self.subTest((overlay, value, kind)):
+                    self.assertEqual(self.check(overlay, value, kind), [])
 
 
 class AgentsSync(unittest.TestCase):
