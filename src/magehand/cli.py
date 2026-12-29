@@ -139,7 +139,7 @@ def github_token():
     if token:
         return token
     if shutil.which('gh'):
-        out = subprocess.run(['gh', 'auth', 'token'], capture_output=True, text=True)  # nosec B603 B607  # noqa: PLW1510
+        out = subprocess.run(['gh', 'auth', 'token'], capture_output=True, text=True)  # nosec B603 B607  # gh on PATH, fixed arguments, no shell  # noqa: PLW1510
         if out.returncode == 0 and out.stdout.strip():
             return out.stdout.strip()
     die('no GitHub access: run `gh auth login` (or set GITHUB_TOKEN)')
@@ -631,7 +631,7 @@ def no_llm_key(name, block, path, status):
 def git_out(args, root=None):
     """Stdout of `git [-C root] ARGS` (stripped), or None if git fails."""
     cmd = ['git', *(['-C', str(root)] if root else []), *args]
-    out = subprocess.run(cmd, capture_output=True, text=True)  # nosec B603 B607  # noqa: PLW1510
+    out = subprocess.run(cmd, capture_output=True, text=True)  # nosec B603 B607  # git on PATH, no shell  # noqa: PLW1510
     return out.stdout.strip() if out.returncode == 0 else None
 
 
@@ -796,7 +796,7 @@ def keychain_add(token, account='openbao-token', what='OpenBao'):
     command = f'add-generic-password -U -s {KEYCHAIN_SERVICE} -a {account} -w {token}\n'
     if len(command) > SECURITY_LINE_MAX:
         raise OSError(f'{what} returned a token too long for the Keychain command; nothing was written')
-    subprocess.run(['security', '-i'], input=command, text=True,  # nosec B603 B607
+    subprocess.run(['security', '-i'], input=command, text=True,  # nosec B603 B607  # macOS's security on PATH; the command goes in on stdin, checked above
                    check=True, capture_output=True)
 
 
@@ -827,7 +827,7 @@ def secret_put(account, token, what='OpenBao'):
 
 def secret_get(account):
     if sys.platform == 'darwin':
-        out = subprocess.run(['security', 'find-generic-password', '-s', KEYCHAIN_SERVICE,  # nosec B603 B607  # noqa: PLW1510
+        out = subprocess.run(['security', 'find-generic-password', '-s', KEYCHAIN_SERVICE,  # nosec B603 B607  # macOS's security on PATH, no shell  # noqa: PLW1510
                               '-a', account, '-w'], capture_output=True, text=True)
         return out.stdout.strip() if out.returncode == 0 else None
     path = STATE / account
@@ -2305,7 +2305,7 @@ def cmd_mcp(a):
                'timeout': 120, 'lab': LAB, 'lab_address': LAB_ADDRESS}
     try:
         # the cache venv's own python (hash-locked) running this module's constant script; no shell
-        done = subprocess.run([str(python), '-I', '-c', MCP_CLIENT], input=json.dumps(request), text=True,  # nosec B603
+        done = subprocess.run([str(python), '-I', '-c', MCP_CLIENT], input=json.dumps(request), text=True,  # nosec B603  # the cache venv's Python, our constant script, no shell
                               stdout=subprocess.PIPE, timeout=a.wait + 300, check=False)
     except subprocess.TimeoutExpired:
         mcp_failed(a, name, url, 'timeout', f'{url} did not answer within {a.wait + 300}s')
@@ -2720,7 +2720,7 @@ def kubectl_json(*args):
     if not shutil.which('kubectl'):
         return None, 'kubectl is not installed'
     try:
-        out = subprocess.run(['kubectl', 'get', *args, '-o', 'json', '--request-timeout=10s'],  # nosec B603 B607  # noqa: PLW1510
+        out = subprocess.run(['kubectl', 'get', *args, '-o', 'json', '--request-timeout=10s'],  # nosec B603 B607  # kubectl on PATH, read only, no shell  # noqa: PLW1510
                              capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None, 'kubectl did not answer'
@@ -2903,7 +2903,7 @@ def cluster_access():
     if not shutil.which('kubectl'):
         return 'kubectl is not installed'
     try:
-        out = subprocess.run(['kubectl', 'config', 'current-context'], capture_output=True, text=True,  # nosec B603 B607  # noqa: PLW1510
+        out = subprocess.run(['kubectl', 'config', 'current-context'], capture_output=True, text=True,  # nosec B603 B607  # kubectl on PATH, read only, no shell  # noqa: PLW1510
                              timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return 'kubectl did not answer'
@@ -2945,7 +2945,7 @@ def wake_dev(name):
     """Ask Sablier (through the API server's Service proxy) to start <name>-dev for 30 minutes. Like opening
     the app: it changes nothing but how long dev stays up. True when the request was accepted."""
     try:
-        out = subprocess.run(['kubectl', 'get', '--raw', SABLIER_POKE.format(name=name), '--request-timeout=10s'],  # nosec B603 B607  # noqa: PLW1510
+        out = subprocess.run(['kubectl', 'get', '--raw', SABLIER_POKE.format(name=name), '--request-timeout=10s'],  # nosec B603 B607  # kubectl on PATH, one fixed read path, no shell  # noqa: PLW1510
                              capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -4274,7 +4274,7 @@ def gh_cli(*args, stdin=None, timeout=60):
         if found is not None:
             return found
         die('needs the GitHub CLI: `brew install gh`, then `gh auth login`' + (TOKEN_ONLY if github_env_token() else ''))
-    out = subprocess.run(['gh', *args], capture_output=True, text=True, timeout=timeout, input=stdin)  # nosec B603 B607  # noqa: PLW1510
+    out = subprocess.run(['gh', *args], capture_output=True, text=True, timeout=timeout, input=stdin)  # nosec B603 B607  # gh on PATH, no shell  # noqa: PLW1510
     return out.returncode, out.stdout, out.stderr.strip()
 
 
@@ -6266,7 +6266,7 @@ def cmd_doctor(a):
     else:
         blocked = status = False
         try:
-            status = urllib.request.urlopen(f'{OPENBAO}/v1/sys/health', timeout=5).status  # nosec B310
+            status = urllib.request.urlopen(f'{OPENBAO}/v1/sys/health', timeout=5).status  # nosec B310  # the lab's own address (OPENBAO)
         except urllib.error.HTTPError as error:
             status = error.code
         except OSError as error:
@@ -6726,7 +6726,7 @@ def render_overlay(local, overlay):
     if not shutil.which('kubectl'):
         return None, 'kubectl is not installed'
     try:
-        out = subprocess.run(['kubectl', 'kustomize', str(local / overlay)], capture_output=True, text=True,  # nosec B603 B607  # noqa: PLW1510
+        out = subprocess.run(['kubectl', 'kustomize', str(local / overlay)], capture_output=True, text=True,  # nosec B603 B607  # kubectl on PATH, no shell; it only renders  # noqa: PLW1510
                              timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return None, 'kubectl kustomize did not answer'
@@ -7100,7 +7100,7 @@ def run_tool(argv, timeout, **kwargs):
     caller reports that as a skipped check (an error with --strict), never a crash that loses the other findings."""
     tool = pathlib.Path(argv[0]).name
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, **kwargs), None  # nosec B603  # noqa: PLW1510
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, **kwargs), None  # nosec B603  # a check's tool as a list, no shell  # noqa: PLW1510
     except subprocess.TimeoutExpired:
         return None, f'{tool} did not finish within {timeout}s'
     except OSError as error:
@@ -8663,7 +8663,7 @@ def check_merged_branch(root):
             continue
         if old == tip:
             return []  # a merged PR already covers HEAD: nothing new to move
-        ancestor = subprocess.run(['git', '-C', str(root), 'merge-base', '--is-ancestor', old, tip],  # nosec B603 B607  # noqa: PLW1510
+        ancestor = subprocess.run(['git', '-C', str(root), 'merge-base', '--is-ancestor', old, tip],  # nosec B603 B607  # git on PATH, no shell  # noqa: PLW1510
                                   capture_output=True)
         if ancestor.returncode == 0:
             covered.append(pr)
@@ -9400,7 +9400,7 @@ def venv_maker(minimum):
         exe = shutil.which(name)
         if not exe:
             continue
-        out = subprocess.run([exe, '-c', f'import sys; print(sys.version_info >= {minimum})'],  # nosec B603  # noqa: PLW1510
+        out = subprocess.run([exe, '-c', f'import sys; print(sys.version_info >= {minimum})'],  # nosec B603  # a Python found on PATH, a constant script  # noqa: PLW1510
                              capture_output=True, text=True)
         if out.stdout.strip() == 'True':
             return exe
@@ -9524,7 +9524,7 @@ def record_verified(top, sha):
 
 def clean_checkout(top):
     """True when no tracked file differs from HEAD (then the commit checked is what you have)."""
-    out = subprocess.run(['git', '-C', str(top), 'status', '--porcelain', '--untracked-files=no'],  # nosec B603 B607  # noqa: PLW1510
+    out = subprocess.run(['git', '-C', str(top), 'status', '--porcelain', '--untracked-files=no'],  # nosec B603 B607  # git on PATH, no shell  # noqa: PLW1510
                          capture_output=True, text=True)
     return out.returncode == 0 and not out.stdout.strip()
 
@@ -9544,10 +9544,10 @@ def run_to(cmd, out, **kwargs):
     try:
         out.fileno()
     except (AttributeError, OSError, ValueError):
-        done = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kwargs)  # nosec B603  # noqa: PLW1510
+        done = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kwargs)  # nosec B603  # the caller's command as a list, no shell  # noqa: PLW1510
         out.write(done.stdout or '')
         return done.returncode
-    return subprocess.run(cmd, stdout=out, **kwargs).returncode  # nosec B603  # noqa: PLW1510
+    return subprocess.run(cmd, stdout=out, **kwargs).returncode  # nosec B603  # the caller's command as a list, no shell  # noqa: PLW1510
 
 
 @contextlib.contextmanager
@@ -9557,7 +9557,7 @@ def commit_checkout(top, sha):
     .github/quality failed with "Missing: quality@ from lock file" (homelab-apps#561, verifying homelab-apps)."""
     tmp = pathlib.Path(tempfile.mkdtemp(prefix='magehand-verify-')).resolve()
     path = tmp / 'src'
-    out = subprocess.run(['git', '-C', str(top), 'worktree', 'add', '--detach', '--quiet', str(path), sha],  # nosec B603 B607  # noqa: PLW1510
+    out = subprocess.run(['git', '-C', str(top), 'worktree', 'add', '--detach', '--quiet', str(path), sha],  # nosec B603 B607  # git on PATH, no shell  # noqa: PLW1510
                          capture_output=True, text=True, env=child_env())
     if out.returncode != 0:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -9566,7 +9566,7 @@ def commit_checkout(top, sha):
         yield path
     finally:
         # ast-grep-ignore: subprocess-result-discarded  # best effort: the directory is removed below either way
-        subprocess.run(['git', '-C', str(top), 'worktree', 'remove', '--force', str(path)],  # nosec B603 B607  # noqa: PLW1510
+        subprocess.run(['git', '-C', str(top), 'worktree', 'remove', '--force', str(path)],  # nosec B603 B607  # git on PATH, no shell  # noqa: PLW1510
                        capture_output=True, env=child_env())
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -9861,7 +9861,7 @@ def run_claude(*args, cwd=None, timeout=300):
     if not shutil.which('claude'):
         return None, 'Claude Code (`claude`) is not on PATH'
     try:
-        out = subprocess.run(['claude', 'plugin', *args, '--json'], capture_output=True, text=True,  # nosec B603 B607  # noqa: PLW1510
+        out = subprocess.run(['claude', 'plugin', *args, '--json'], capture_output=True, text=True,  # nosec B603 B607  # claude on PATH, no shell  # noqa: PLW1510
                              timeout=timeout, stdin=subprocess.DEVNULL, cwd=cwd)
     except (OSError, subprocess.TimeoutExpired) as error:
         return 1, str(error)
@@ -10732,7 +10732,7 @@ class Plumbing:
 
     def git(self, *args, stdin=None, check=True):
         """(exit status, stdout as text) of `git ARGS` here; a failure raises RuntimeError unless check is off."""
-        out = subprocess.run(['git', '-C', str(self.top), *args], capture_output=True, input=stdin,  # nosec B603 B607
+        out = subprocess.run(['git', '-C', str(self.top), *args], capture_output=True, input=stdin,  # nosec B603 B607  # git on PATH, no shell
                              env=self.env, check=False)
         if check and out.returncode != 0:
             raise RuntimeError(f"git {' '.join(args[:2])}: {out.stderr.decode(errors='replace').strip() or 'failed'}")
@@ -10753,7 +10753,7 @@ class Plumbing:
     def read(self, commit, path):
         """The file's text at `commit`, or None when there is none; a file that isn't UTF-8 raises
         UnicodeDecodeError (never rewritten with replacement characters)."""
-        out = subprocess.run(['git', '-C', str(self.top), 'cat-file', 'blob', f'{commit}:{path}'],  # nosec B603 B607
+        out = subprocess.run(['git', '-C', str(self.top), 'cat-file', 'blob', f'{commit}:{path}'],  # nosec B603 B607  # git on PATH, no shell
                              capture_output=True, env=self.env, check=False)
         return out.stdout.decode() if out.returncode == 0 else None
 
@@ -11243,7 +11243,7 @@ def codex_rules_problem(path):
     if not shutil.which('codex'):
         return None
     try:
-        out = subprocess.run(['codex', 'execpolicy', 'check', f'--rules={path}', '--', 'magehand', 'status'],  # nosec B603 B607  # noqa: PLW1510
+        out = subprocess.run(['codex', 'execpolicy', 'check', f'--rules={path}', '--', 'magehand', 'status'],  # nosec B603 B607  # codex on PATH, no shell; it only checks the file  # noqa: PLW1510
                              capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as error:
         return f'codex execpolicy check failed ({error})'
@@ -11325,7 +11325,7 @@ def dns_answer(server, host):
     """What `server` answers for `host` (A record), or None. Uses dig (macOS)."""
     if not shutil.which('dig'):
         return None
-    out = subprocess.run(['dig', '+short', '+time=3', '+tries=1', f'@{server}', host],  # nosec B603 B607  # noqa: PLW1510
+    out = subprocess.run(['dig', '+short', '+time=3', '+tries=1', f'@{server}', host],  # nosec B603 B607  # dig on PATH, no shell  # noqa: PLW1510
                          capture_output=True, text=True)
     lines = [line for line in out.stdout.split() if line and line[0].isdigit()]
     return lines[0] if out.returncode == 0 and lines else None
@@ -11335,7 +11335,7 @@ def lab_health():
     """OpenBao's health answer: 200 when it serves, another HTTP status when it answered but can't serve (503
     sealed, 501 not initialized), None when nothing answered (DNS, the network, Local Network privacy)."""
     try:
-        return urllib.request.urlopen(f'{OPENBAO}/v1/sys/health', timeout=5).status  # nosec B310
+        return urllib.request.urlopen(f'{OPENBAO}/v1/sys/health', timeout=5).status  # nosec B310  # the lab's own address (OPENBAO)
     except urllib.error.HTTPError as error:
         return error.code
     except OSError:
@@ -11361,7 +11361,7 @@ def local_network_blocked(error=None):
         return False
     if error is None:
         try:
-            urllib.request.urlopen(f'{OPENBAO}/v1/sys/health', timeout=5)  # nosec B310
+            urllib.request.urlopen(f'{OPENBAO}/v1/sys/health', timeout=5)  # nosec B310  # the lab's own address (OPENBAO)
             return False
         except urllib.error.HTTPError:  # it answered
             return False
@@ -11369,7 +11369,7 @@ def local_network_blocked(error=None):
             error = failed
     if getattr(getattr(error, 'reason', error), 'errno', None) != errno.EHOSTUNREACH:  # urlopen wraps it
         return False
-    curl = subprocess.run(['/usr/bin/curl', '-sS', '-o', '/dev/null', '--max-time', '5',  # nosec B603  # noqa: PLW1510
+    curl = subprocess.run(['/usr/bin/curl', '-sS', '-o', '/dev/null', '--max-time', '5',  # nosec B603  # curl by its full path, fixed arguments  # noqa: PLW1510
                            f'{OPENBAO}/v1/sys/health'], capture_output=True)
     return curl.returncode == 0
 
@@ -11377,18 +11377,18 @@ def local_network_blocked(error=None):
 def sudo_write_resolver(server):
     """/etc/resolver/<lab domain>: macOS asks `server` for *.lab names only."""
     print(f'Pointing *.{LAB} lookups (only those) at {server}; macOS asks for your password once.')
-    subprocess.run(['sudo', 'mkdir', '-p', str(RESOLVER.parent)], check=True)  # nosec B603 B607
-    subprocess.run(['sudo', 'tee', str(RESOLVER)], input=f'nameserver {server}\n', text=True,  # nosec B603 B607
+    subprocess.run(['sudo', 'mkdir', '-p', str(RESOLVER.parent)], check=True)  # nosec B603 B607  # sudo on PATH, a fixed command, no shell
+    subprocess.run(['sudo', 'tee', str(RESOLVER)], input=f'nameserver {server}\n', text=True,  # nosec B603 B607  # sudo on PATH, a fixed command, no shell
                    stdout=subprocess.DEVNULL, check=True)
     # ast-grep-ignore: subprocess-result-discarded  # best effort: mDNSResponder re-reads resolvers on its own
-    subprocess.run(['sudo', 'killall', '-HUP', 'mDNSResponder'], check=False)  # nosec B603 B607
+    subprocess.run(['sudo', 'killall', '-HUP', 'mDNSResponder'], check=False)  # nosec B603 B607  # sudo on PATH, a fixed command, no shell
 
 
 def cmd_setup(a):
     host = urllib.parse.urlparse(OPENBAO).hostname
     if a.undo:
         if RESOLVER.exists():
-            subprocess.run(['sudo', 'rm', '-f', str(RESOLVER)], check=True)  # nosec B603 B607
+            subprocess.run(['sudo', 'rm', '-f', str(RESOLVER)], check=True)  # nosec B603 B607  # sudo on PATH, a fixed command, no shell
             print(f'removed {RESOLVER}')
         for path in remove_approvals():
             print(f'removed {path}')
@@ -11735,9 +11735,9 @@ def cmd_upgrade(_a):
     print(f'now: magehand {now or "?"}', flush=True)
     # The new version's own setup, quietly: it refreshes the skill and the approvals where setup put them, and
     # says (with the `next:` line) whether `magehand setup` needs you. A version without --refresh: its skill.
-    code = subprocess.run([str(exe), 'setup', '--refresh']).returncode  # nosec B603  # noqa: PLW1510
+    code = subprocess.run([str(exe), 'setup', '--refresh']).returncode  # nosec B603  # the magehand just installed, fixed arguments  # noqa: PLW1510
     if code == 2:
-        if skill_installed() and subprocess.run([str(exe), 'skill', '--install'], stdout=subprocess.DEVNULL,  # nosec B603
+        if skill_installed() and subprocess.run([str(exe), 'skill', '--install'], stdout=subprocess.DEVNULL,  # nosec B603  # the magehand just installed, fixed arguments
                                                 check=False).returncode != 0:
             # The skill keeps the old version's text (magehand#112's review).
             print('could not refresh the skill (see above)')
@@ -14618,7 +14618,7 @@ def host_move_steps(app, entry, dest):
 
 def git_step(root, *args):
     """Run `git -C root ARGS`, or exit saying which step failed and what is left as it was."""
-    out = subprocess.run(['git', '-C', str(root), *args], capture_output=True, text=True)  # nosec B603 B607  # noqa: PLW1510
+    out = subprocess.run(['git', '-C', str(root), *args], capture_output=True, text=True)  # nosec B603 B607  # git on PATH, no shell  # noqa: PLW1510
     if out.returncode:
         said = (out.stderr or out.stdout).strip().splitlines()
         die(f'git {args[0]} failed: {said[-1] if said else "no output"}')

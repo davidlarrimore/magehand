@@ -1,0 +1,12 @@
+id: nosec-without-reason
+language: python
+severity: error
+message: This `# nosec` gives no reason, so nobody can check that what it silences is safe.
+note: >-
+  Say why on the same line: `# nosec B603  # fixed arguments, no shell`. If no true reason comes to mind, fix the
+  finding instead. A reason on the import's line doesn't cover the call. homelab#973: reviews raised this ten times in
+  one week.
+rule:
+  kind: comment
+  # The comment is markers only: a `# noqa` beside the `# nosec` is no reason, words before or after it are one.
+  regex: '^#\s*(noqa(:\s*[A-Z]+\d+([\s,]+[A-Z]+\d+)*)?\s*#\s*)?nosec\b[\s:,]*(B\d{3}[\s,]*)*(#\s*noqa(:\s*[A-Z]+\d+([\s,]+[A-Z]+\d+)*)?\s*)?$'
