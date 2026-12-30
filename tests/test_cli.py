@@ -2710,6 +2710,16 @@ class DeployDir(unittest.TestCase):
         domain = magehand.LAB.split('.', 1)[1]
         public_ok = self.ingress(f'demo.{domain}', f'{magehand.STRIP_AUTH},{magehand.PUBLIC_AUTH}', 'demo')
         self.assertEqual(self.rendered(good, prod=[public_ok]), ([], []))
+        # without sign-in it drops the visitor's Authorization header too, right after (homelab#904)
+        strip, token = magehand.STRIP_AUTH, magehand.STRIP_TOKEN
+        cookies = 'kube-system-strip-cookies@kubernetescrd'
+        for middlewares in (f'{strip},{token}', f'{strip},{token},{cookies}'):
+            self.assertEqual(self.rendered(good, prod=[self.ingress(f'demo.{domain}', middlewares, 'demo')]), ([], []))
+        for middlewares in (strip, f'{strip},{cookies}', f'{strip},{cookies},{token}'):
+            with self.subTest(middlewares=middlewares):
+                found = texts(self.rendered(good, prod=[self.ingress(f'demo.{domain}', middlewares, 'demo')]))
+                self.assertEqual(len(found), 1)
+                self.assertIn(f'without sign-in needs {token} second', found[0])
         public_bad = self.ingress(f'demo.{domain}', lab, 'demo')
         self.assertIn('a public host needs', texts(self.rendered(good, prod=[public_bad]))[0])
 

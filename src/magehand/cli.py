@@ -6712,6 +6712,7 @@ ALLOWED_KINDS = {
 LAB_AUTH = 'authentik-forward-auth@kubernetescrd'
 STRIP_AUTH = 'kube-system-strip-authentik-headers@kubernetescrd'
 PUBLIC_AUTH = 'authentik-public-forward-auth@kubernetescrd'
+STRIP_TOKEN = 'kube-system-strip-authorization@kubernetescrd'  # nosec B105  # a middleware's name
 # The cluster's admission policies, as homelab-apps keeps a copy for CI (the homelab's sync-catalog.py --apps).
 POLICY_DIR = '.github/kyverno/policies'
 POLICY_DIGEST = 'sha256:' + '0' * 64  # any digest passes the same rules: Argo CD applies the pinned one
@@ -6909,6 +6910,9 @@ def check_rendered(root, name):
                 elif hosts == {public} and (not middlewares or middlewares[0] != STRIP_AUTH or LAB_AUTH in middlewares):
                     found.append(finding('error', label, f'a public host needs {STRIP_AUTH} first (then {PUBLIC_AUTH} '
                                          f'on signed-in paths), never {LAB_AUTH}', see))
+                elif hosts == {public} and PUBLIC_AUTH not in middlewares and middlewares[1:2] != [STRIP_TOKEN]:
+                    found.append(finding('error', label, f'a public host without sign-in needs {STRIP_TOKEN} second, right '
+                                         f'after {STRIP_AUTH}: a visitor\'s Authorization header never reaches the app', see))
             if overlay == 'dev' and kind == 'Deployment' and meta.get('name') == name:
                 containers = [c.get('name') for c in ((doc.get('spec') or {}).get('template') or {}).get('spec', {})
                               .get('containers') or []]
