@@ -8145,8 +8145,10 @@ MCP_VERIFIER = 'lab_mcp_auth.py'
 MCP_VERIFIER_SEE = 'mcp "The verifier"'
 MCP_GUIDE_COPY = re.compile(r'```python\n# lab_mcp_auth\.py\n(.*?)```', re.DOTALL)
 # The guide's verifier before this one, still a right check for an app no agent acts in for a person: the sha256 of its
-# code as ast.unparse writes it. Without it, a new version would fail every such app's next build.
-MCP_VERIFIER_BEFORE = '7fd37741ea6d23897fb5ab1562746023db9f686ffdd8daefbaf96a553be7efd9'
+# code as ast.unparse writes it, in Python 3.9 and 3.10, then from 3.11 on (tuples without their parentheses). Without
+# it, a new version would fail every such app's next build.
+MCP_VERIFIER_BEFORE = ('7fd37741ea6d23897fb5ab1562746023db9f686ffdd8daefbaf96a553be7efd9',
+                       '561fccc7584175616c6d31ec8b87fc5e58812fa70ae9b05c208d4b4c91411e7d')
 MCP_SERVERS = ('MCPServer', 'FastMCP')
 
 
@@ -8225,7 +8227,7 @@ def check_mcp_server(root, app):
                              MCP_VERIFIER_SEE))
     try:
         same = (guide is None or ast.dump(ast.parse(guide)) == ast.dump(verifier[1]) or
-                hashlib.sha256(ast.unparse(verifier[1]).encode()).hexdigest() == MCP_VERIFIER_BEFORE)
+                hashlib.sha256(ast.unparse(verifier[1]).encode()).hexdigest() in MCP_VERIFIER_BEFORE)
     except SyntaxError:
         same = True  # the guide's own copy is broken: the platform's tests catch that, not this app's check
     if not same:

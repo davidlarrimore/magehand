@@ -1,6 +1,5 @@
 """Unit tests for magehand (no network, no Docker)."""
 import argparse
-import ast
 import base64
 import contextlib
 import datetime
@@ -13934,13 +13933,13 @@ class McpServerCheck(unittest.TestCase):
         self.assertIn('differs from the guide', found[0][2])
 
     def test_the_guides_earlier_verifier_still_passes(self):
-        """A new version of the guide's file must not fail every app that has the one before."""
-        earlier = MCP_GUIDE.replace('return None, LabTokenVerifier()', 'return LabTokenVerifier()')
-        digest = hashlib.sha256(ast.unparse(ast.parse(earlier)).encode()).hexdigest()
-        files = {'app/lab_mcp_auth.py': earlier + '# formatted\n', 'app/mcp.py': MCP_SERVER}
-        self.assertEqual(len(self.found(files)), 1)
-        with mock.patch.object(magehand, 'MCP_VERIFIER_BEFORE', digest):
-            self.assertEqual(self.found(files), [])
+        """A new version of the guide's file must not fail every app that has the one before (the real file, so that each
+        Python CI runs proves its own hash)."""
+        earlier = (pathlib.Path(__file__).parent / 'fixtures/lab_mcp_auth_before.py').read_text()
+        self.assertEqual(self.found({'app/lab_mcp_auth.py': earlier + '# formatted\n', 'app/mcp.py': MCP_SERVER}), [])
+        changed = earlier.replace("'require': ['exp', 'iss', 'aud', 'sub']", "'require': ['exp']")
+        self.assertNotEqual(changed, earlier)
+        self.assertEqual(len(self.found({'app/lab_mcp_auth.py': changed, 'app/mcp.py': MCP_SERVER})), 1)
 
     def test_a_server_not_built_from_it(self):
         for server in ("from mcp.server.mcpserver import MCPServer\nmcp = MCPServer('demo')\n",
