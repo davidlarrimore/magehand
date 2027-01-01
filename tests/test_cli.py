@@ -13932,6 +13932,15 @@ class McpServerCheck(unittest.TestCase):
         self.assertEqual([(lvl, w) for lvl, w, _ in found], [('error', 'app/lab_mcp_auth.py')])
         self.assertIn('differs from the guide', found[0][2])
 
+    def test_the_guides_earlier_verifier_still_passes(self):
+        """A new version of the guide's file must not fail every app that has the one before (the real file, so that each
+        Python CI runs proves its own hash)."""
+        earlier = (pathlib.Path(__file__).parent / 'fixtures/lab_mcp_auth_before.py').read_text()
+        self.assertEqual(self.found({'app/lab_mcp_auth.py': earlier + '# formatted\n', 'app/mcp.py': MCP_SERVER}), [])
+        changed = earlier.replace("'require': ['exp', 'iss', 'aud', 'sub']", "'require': ['exp']")
+        self.assertNotEqual(changed, earlier)
+        self.assertEqual(len(self.found({'app/lab_mcp_auth.py': changed, 'app/mcp.py': MCP_SERVER})), 1)
+
     def test_a_server_not_built_from_it(self):
         for server in ("from mcp.server.mcpserver import MCPServer\nmcp = MCPServer('demo')\n",
                        "from .lab_mcp_auth import lab_mcp_auth\nauth, v = lab_mcp_auth()\nmcp = MCPServer('d', auth=auth)\n"):
