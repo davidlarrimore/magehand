@@ -6001,7 +6001,8 @@ def mcp_local_values(app):
     port = next((p.get('containerPort') for p in app['container'].get('ports') or [] if p.get('name') == 'mcp'), 8080)
     issuer = f'{AUTHENTIK}/application/o/{MCP_PREFIX}{app["name"]}-dev/'
     return {'issuer': issuer, 'client_id': f'{MCP_PREFIX}{app["name"]}-dev',
-            'resource_url': f'http://localhost:{port}/mcp', 'jwks_url': f'{issuer}jwks/'}
+            'resource_url': f'http://localhost:{port}/mcp', 'jwks_url': f'{issuer}jwks/',
+            'agents': ''}   # an agent acting for a person calls the deployed app, never a local run
 
 
 def railway_local_secrets(app, names, container):
@@ -6405,7 +6406,7 @@ BLOCK_KEYS = {
                         'path_style', 'url'],
                'key_options': {'url': 'access'}},   # url exists only for access: public (ENUM_OPTION_VALUES)
     'outbound-mail': {'keys': ['host', 'port', 'username', 'password', 'from', 'to']},
-    'mcp': {'keys': ['issuer', 'client_id', 'resource_url', 'jwks_url']},
+    'mcp': {'keys': ['issuer', 'client_id', 'resource_url', 'jwks_url', 'agents']},
 }
 # key_options naming an enumerated option: the value that makes the key exist (a boolean option needs true).
 ENUM_OPTION_VALUES = {'access': 'public'}
@@ -8143,6 +8144,9 @@ def check_signin_expiry(root):
 MCP_VERIFIER = 'lab_mcp_auth.py'
 MCP_VERIFIER_SEE = 'mcp "The verifier"'
 MCP_GUIDE_COPY = re.compile(r'```python\n# lab_mcp_auth\.py\n(.*?)```', re.DOTALL)
+# The guide's verifier before this one, still a right check for an app no agent acts in for a person: the sha256 of its
+# code as ast.unparse writes it. Without it, a new version would fail every such app's next build.
+MCP_VERIFIER_BEFORE = '7fd37741ea6d23897fb5ab1562746023db9f686ffdd8daefbaf96a553be7efd9'
 MCP_SERVERS = ('MCPServer', 'FastMCP')
 
 
@@ -8220,7 +8224,8 @@ def check_mcp_server(root, app):
                              f'`# {MCP_VERIFIER}` block) to compare the copy with (--strict: every rule must run)',
                              MCP_VERIFIER_SEE))
     try:
-        same = guide is None or ast.dump(ast.parse(guide)) == ast.dump(verifier[1])
+        same = (guide is None or ast.dump(ast.parse(guide)) == ast.dump(verifier[1]) or
+                hashlib.sha256(ast.unparse(verifier[1]).encode()).hexdigest() == MCP_VERIFIER_BEFORE)
     except SyntaxError:
         same = True  # the guide's own copy is broken: the platform's tests catch that, not this app's check
     if not same:
