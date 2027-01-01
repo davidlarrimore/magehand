@@ -13889,14 +13889,14 @@ MCP_SERVER = ('from mcp.server.mcpserver import MCPServer\nfrom .lab_mcp_auth im
 class McpServerCheck(unittest.TestCase):
     """check: an app with an mcp block carries the guide's verifier unchanged and builds its server from it."""
 
-    def found(self, files, services=None):
+    def found(self, files, services=None, env=()):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             for name, text in files.items():
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_text(text)
             with mock.patch.object(magehand, 'mcp_guide_verifier', lambda: MCP_GUIDE):
-                app = check_app([], services if services is not None else {'tools': {'type': 'mcp'}})
+                app = check_app(list(env), services if services is not None else {'tools': {'type': 'mcp'}})
                 return [(f['level'], f['where'], f['text']) for f in magehand.check_mcp_server(root, app)]
 
     def test_the_guides_verifier_and_a_server_built_from_it_is_clean(self):
@@ -13940,6 +13940,11 @@ class McpServerCheck(unittest.TestCase):
         changed = earlier.replace("'require': ['exp', 'iss', 'aud', 'sub']", "'require': ['exp']")
         self.assertNotEqual(changed, earlier)
         self.assertEqual(len(self.found({'app/lab_mcp_auth.py': changed, 'app/mcp.py': MCP_SERVER})), 1)
+        # Nor for an app that lets agents in: the earlier one never reads the key.
+        for key, refused in (('client-id', 0), ('agents', 1)):
+            env = [{'name': 'MCP_X', 'valueFrom': {'configMapKeyRef': {'name': 'tools', 'key': key}}}]
+            with self.subTest(key):
+                self.assertEqual(len(self.found({'app/lab_mcp_auth.py': earlier, 'app/mcp.py': MCP_SERVER}, env=env)), refused)
 
     def test_a_server_not_built_from_it(self):
         for server in ("from mcp.server.mcpserver import MCPServer\nmcp = MCPServer('demo')\n",

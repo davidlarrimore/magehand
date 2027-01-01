@@ -8225,8 +8225,10 @@ def check_mcp_server(root, app):
         found.append(finding('error', at, "couldn't read the guide's verifier (homelab-apps docs/platform/mcp.md, its "
                              f'`# {MCP_VERIFIER}` block) to compare the copy with (--strict: every rule must run)',
                              MCP_VERIFIER_SEE))
+    # The one before never reads `agents`: an app that maps the key would refuse every agent with a 401.
+    agents = any(len(e) == 4 and e[1] in blocks and e[3] == 'agents' for e in env_plan(app))
     try:
-        same = (guide is None or ast.dump(ast.parse(guide)) == ast.dump(verifier[1]) or
+        same = (guide is None or ast.dump(ast.parse(guide)) == ast.dump(verifier[1]) or not agents and
                 hashlib.sha256(ast.unparse(verifier[1]).encode()).hexdigest() in MCP_VERIFIER_BEFORE)
     except SyntaxError:
         same = True  # the guide's own copy is broken: the platform's tests catch that, not this app's check
