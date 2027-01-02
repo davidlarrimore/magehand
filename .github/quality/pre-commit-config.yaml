@@ -6,7 +6,7 @@
 minimum_pre_commit_version: "4.0.0"
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # frozen: v0.17.6
+    rev: 580f4ecf88124e8226fb96231fe92f115d14b339  # frozen: v0.17.8
     hooks:
       - id: ruff-check
         name: ruff (the platform's bug rules)
@@ -44,6 +44,6 @@ repos:
         name: the platform's own rules (ast-grep)
         description: Bug patterns found in this lab (ast-grep/rules/); scan.py also checks Python scripts without .py.
         language: python
-        additional_dependencies: [ast-grep-cli==0.51.3]
+        additional_dependencies: [ast-grep-cli==0.51.4]
         entry: python .platform-quality/ast-grep/scan.py
         types: [python]
